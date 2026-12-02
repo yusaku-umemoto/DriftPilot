@@ -95,7 +95,9 @@ GUI_WEB_FILES = (
     "static/js/pair_drag.js",
     "static/js/row_menu.js",  # 一括比較の窓の組の行の右クリックのメニューの開け閉め(REQ-368)
     "static/js/table_sort.js",  # 構造化比較の表の見出しの並べ替えの比べ方(REQ-369)
+    "static/js/status_progress.js",  # 比較の窓の状態の行の進み具合の棒と経過の描き直し(REQ-398)
     "static/js/column_filter.js",  # 結果の表の列の絞り込みの値の一覧の窓(REQ-391)
+    "static/js/find_bar.js",  # 比較の窓の「探す」の行と、ログビューアーの探すのキー(REQ-396)
     "static/js/marks.js",
     "static/js/raw_options.js",
     "static/js/raw_rule_text.js",

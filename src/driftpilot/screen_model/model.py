@@ -33,6 +33,7 @@ from driftpilot.core import (
     MAX_PATTERNS,
     RAW_CONTEXT_DEFAULT,
     RAW_CONTEXT_MAX,
+    STAGES,
     SHOW_OUTSIDE_TABLE_REASONS,
     CompareCancelled,
     CompareOutcome,
@@ -170,6 +171,8 @@ from driftpilot.messages import (
     STATUS_ORDER_ONLY,
     auto_platform_text,
     compare_pair_progress,
+    compare_pair_progress_timed,
+    compare_stage_progress,
     compare_partner_prompt,
     compare_warning_line,
     error_output_note,
@@ -296,6 +299,30 @@ def stage_label(stage: str | PairProgress) -> str:
     if isinstance(stage, PairProgress):
         return compare_pair_progress(stage.index, stage.total, stage.command)
     return STAGE_LABEL.get(stage, stage)
+
+
+def progress_percent(stage: str | PairProgress, *, with_llm: bool = False) -> int | None:
+    """進み具合の % の数え方(1 か所。ADR-0262 決定1・3、REQ-398 §2)。
+
+    工程の名前: STAGES から done(と、AI を行わない回は llm)を除いた並びの中の、入った工程の位置 i から i ÷ 工程の数 × 100 を切り捨てる。
+    done・並びに無い工程・知らない工程は None(「直前の値のまま」の意味。100% にはしない)。
+    まとめての比較(PairProgress): (index − 1) ÷ total × 100 を切り捨てる。
+    """
+    if isinstance(stage, PairProgress):
+        if stage.total <= 0:
+            return None
+        return max(0, (stage.index - 1) * 100 // stage.total)
+    order = [s for s in STAGES if s != "done" and (with_llm or s != "llm")]
+    if stage not in order:
+        return None
+    return order.index(stage) * 100 // len(order)
+
+
+def progress_status(stage: str | PairProgress, percent: int, elapsed: str) -> str:
+    """工程の名前か PairProgress から、% と経過の入った状態の行の文を作る(工程の名前の部分は stage_label のまま。REQ-398 §3)。"""
+    if isinstance(stage, PairProgress):
+        return compare_pair_progress_timed(percent, stage.index, stage.total, stage.command, elapsed)
+    return compare_stage_progress(stage_label(stage), percent, elapsed)
 
 
 # --- 入力 ---

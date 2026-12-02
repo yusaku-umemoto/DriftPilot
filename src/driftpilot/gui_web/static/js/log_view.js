@@ -15,6 +15,7 @@ import { confirm, notice, panel } from "./dialog.js";
 import { make, text } from "./dom.js";
 import { bindTail, showTail } from "./path_tail.js"; // ファイルの名前の欄は後ろを見せる（REQ-211 §4）
 import { bindColumnWidths, makeGrip } from "./column_width.js"; // 3 つの表（2 つの一覧と出力）の列の幅の境目（REQ-365・REQ-381）
+import { composingEnter, findKeyAction, isMacPlatform } from "./find_bar.js"; // 探すのキー（Ctrl+F・⌘F・F3・⌘G と、変換中の Enter の守り。REQ-396）
 import { copyText } from "./answer_copy.js"; // コピー（クリップボードが使えないときは選択のコピー）
 import { bindLogAsk } from "./log_ask.js"; // AI の欄（質問・確認・送信・会話。REQ-382）
 import "./drop.js"; // ファイルのドロップを印の要素へ送る（REQ-205 / ADR-0147）
@@ -1146,11 +1147,36 @@ $("paste").addEventListener("click", () => pasteLog());
 $("export").addEventListener("click", () => exportDevices());
 $("find").addEventListener("input", () => runFind(true));
 $("find").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
+  // 日本語の変換を確定する Enter（isComposing が真・keyCode 229）では動かさない（REQ-396 §5）
+  if (event.key === "Enter" && !composingEnter(event)) {
     event.preventDefault();
     stepFind(event.shiftKey ? -1 : 1);
   }
 });
+// Ctrl+F（Mac は ⌘F）で「探す」の欄へ移って文字を全部選ぶ。F3（Mac は ⌘G）で次へ、Shift を付けて前へ（当たりがあるときだけ取る）。
+// 重ねて出る面（ダイアログ）が開いているときは何もしない。どこにフォーカスがあっても効くよう document の capture で受ける
+const findMac = isMacPlatform(navigator);
+document.addEventListener(
+  "keydown",
+  (event) => {
+    const action = findKeyAction(event, findMac);
+    if (action === null || document.querySelector("dialog.pilot-dialog[open]") !== null) {
+      return;
+    }
+    if (action === "open") {
+      event.preventDefault();
+      $("find").focus();
+      $("find").select();
+      return;
+    }
+    if (hits.length === 0) {
+      return;
+    }
+    event.preventDefault();
+    stepFind(action === "next" ? 1 : -1);
+  },
+  true,
+);
 $("find-next").addEventListener("click", () => stepFind(1));
 $("find-prev").addEventListener("click", () => stepFind(-1));
 $("copy-output").addEventListener("click", (event) => copyOutput(false, event.currentTarget));

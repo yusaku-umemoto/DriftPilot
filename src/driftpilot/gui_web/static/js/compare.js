@@ -24,6 +24,8 @@ import { bindColumnWidths, makeGrip } from "./column_width.js"; // 5 つの表�
 import { paintMarks } from "./marks.js"; // 変更の行で違う文字の印（REQ-226 / ADR-0165）
 import { nextSortDirection, sortOrder } from "./table_sort.js"; // 構造化比較の表の見出しの並べ替えの比べ方（REQ-369）
 import { createColumnFilter, opensFilter } from "./column_filter.js"; // 見出しの列の絞り込みの値の一覧の窓（REQ-391）
+import { createFindBar } from "./find_bar.js"; // Ctrl+F（Mac は ⌘F）で出す「探す」の行（REQ-396 / ADR-0260 決定2）
+import { createStatusLine, createStatusProgress, PROGRESS_TEXT_KEYS } from "./status_progress.js"; // 状態の行の進み具合の棒と、1 秒ごとの経過の描き直し（REQ-398 / ADR-0262）
 import { fillRawOptions, readRawOptions } from "./raw_options.js"; // 単純比較の設定の欄（REQ-227 / ADR-0166。設定の窓と同じ部品）
 import { openRuleAiWith } from "./raw_options.js"; // 右クリックから「AI に式を頼む…」の小さな窓を値を入れて開く（REQ-360）
 import { digitRule, escapeRegex, ignoreLineRule, ruleFits } from "./raw_rule_text.js"; // 右クリックから足すルールの式（REQ-366 §2〜§4）
@@ -46,6 +48,8 @@ const DIALOG_TEXTS = [
   "compare.multi.paired_by_hand", // 手で組にした組の印（REQ-269）
   "compare.multi.show_raw", // show を単純比較で出した組の印（REQ-282）
   "compare.multi.show_both", // show を表と単純比較の両方で出した組の印（REQ-282）
+  "log_view.find.count", // 「探す」の行の件数（ログビューアーの文を使い回す。REQ-396）
+  "log_view.find.none",
   "compare.raw.prompt_row", // 単純比較の表の一番上の見出しの行（元の行）の読み上げの名前（REQ-380）
   "compare.column_filter.label", // 見出しの絞り込みのボタンの読み上げの名前のひな形（{column} を列の名前に直す。REQ-391）
   "compare.raw.col.mark", // 単純比較の印の列の名前（絞り込みのボタンの読み上げの名前に使う。見出しの見た目は空のまま）
@@ -88,6 +92,15 @@ const MULTI_MIN = 160;
 const statusMain = $("status-main");
 
 let texts = {}; // messages.py から取った文
+// 状態の行の進み具合。状態の行の文は statusLine が描く（経過の部分だけ aria-hidden の部品。REQ-400）。
+// 経過入りの全文の書き込み先は、重ねた面を出している間の #busy-text だけ（Python は呼ばない）
+const statusLine = createStatusLine(statusMain);
+const statusProgress = createStatusProgress(
+  $("status-progress"),
+  () => texts,
+  statusLine,
+  () => ($("busy").hidden ? [] : [(line) => text($("busy-text"), line)]),
+);
 let view = null; // いま描いている状態
 // 描いた状態の番号と、欄を入れ直した番号・フォーカスを移した番号・描いた結果の番号・出した知らせの番号
 const shown = {
@@ -159,6 +172,13 @@ let filterHidden = new Set();
 let structuredChipsNone = false;
 let rawFilterHidden = new Set();
 let filterKey = "";
+// 単純比較の「文字で絞る」の欄（REQ-395 / ADR-0260 決定1）。rawTextSent は Python に送った（または Python から合わせた）今の文字、
+// rawTextTimer は打つのをやめて待つ時計、rawTextComposing は日本語の変換中か、rawTextPending は送っている途中の数
+let rawTextSent = "";
+let rawTextTimer = null;
+let rawTextComposing = false;
+let rawTextPending = 0;
+const RAW_TEXT_WAIT_MS = 300; // 打つのをやめてから効かせるまで（0.3 秒）
 // 構造化比較の表の並べ替え（REQ-369。画面の中だけ。Python には渡さない）。column は見出しの番号（-1 は元の順）、ariaSort は向き（aria-sort の値）。
 // structuredSortFrom は一括の比較が終わった（「全部」のタブへ移した）とき、元の順へ戻す結果の番号（これ以上の番号の結果を描くときに戻す）。無ければ null。
 // 古い結果の読み込みの答えが遅れて届いても、新しい結果より前のものでは戻さない
@@ -191,6 +211,7 @@ async function fillTexts() {
       ...labelled.map((el) => el.dataset.label),
       ...titled.map((el) => el.dataset.title),
       ...DIALOG_TEXTS,
+      ...PROGRESS_TEXT_KEYS,
     ]),
   );
   const result = await call("messages", [...keys, PAGE_LANG]);
@@ -391,12 +412,12 @@ function render(next) {
   $("raw-diff-only").disabled = !next.can_jump;
   // 列の絞り込み（REQ-391）。印の列で絞っている間は、差分のみ表示を押せなくする（上の disabled を決め直すので、この後に呼ぶ）
   renderFilters(next.column_filters || null);
-  text(statusMain, next.status.main);
   text($("status-side"), next.status.side);
   // 比較中は結果の面の真ん中にスピナーと今の段階の文を重ねる（REQ-205 / ADR-0147 決定3）。クリックは受けない。
   // AI に送る間は重ねず、AI の面の答えの欄の下に出す（ai_view.js の #ai-busy。ADR-0164 決定5）。場所は Python が決める
   $("busy").hidden = !next.busy_result;
   text($("busy-text"), next.busy_result ? next.status.main : "");
+  statusProgress.update(next.progress ?? null, next.status.main); // 状態の行の文もここで描く（REQ-400）
   renderCharacters(next);
 
   if (next.focus_revision !== shown.focus) {
@@ -787,6 +808,7 @@ async function loadAllRows() {
         );
         // 変更の行の違う文字に印を付ける（変更前は 5 列目、変更後は 6 列目。行を作ったときに 1 回だけ。REQ-226 §4.2）
         paintTableMarks("all-table", answer.all.rows, answer.all.marks, 4, 5);
+        findBar.refresh(); // 「探す」の行が開いていれば、描き直した表で同じ文字を探し直す（REQ-396）
       }
     } while (allAgain);
   } finally {
@@ -908,6 +930,7 @@ function applyCategory() {
     tr.hidden = sameHidden.has(index) || filterHidden.has(index);
   }
   reportShown();
+  findBar.refresh(); // 隠す行が変わったので、探し直す（REQ-396）
 }
 
 // --- 列の絞り込み（REQ-391 / ADR-0256 決定2〜5。値の一覧の窓は js/column_filter.js） ---
@@ -940,7 +963,8 @@ function renderFilters(filters) {
   if (raw !== null) {
     $("raw-diff-only").disabled = true; // render が決めた disabled を、絞っている間は押せないに戻す（隠す行を付け直さないときも）
   }
-  const key = JSON.stringify([structured, raw]);
+  syncRawTextFilter(raw === null ? "" : raw.query || "");
+  const key =JSON.stringify([structured, raw]);
   if (key === filterKey) {
     return;
   }
@@ -956,6 +980,57 @@ function renderFilters(filters) {
     $("structured-wrap").focus();
   }
   applyRawFilter(raw);
+}
+
+// 「文字で絞る」の欄を Python が返した今の文字（query。絞っていなければ ""）に合わせる。単純比較の行が無いときは、押せなくして空にする。
+// 欄の値を書き換えるのは、Python の文字が送った文字（rawTextSent）と違うときだけ（打っている途中の文字を、遅れて届いた答えで消さない）。
+// 変換中・送っている途中は書き換えない
+function syncRawTextFilter(query) {
+  const field = $("raw-text-filter");
+  if (rawRows.length === 0) {
+    field.disabled = true;
+    field.value = "";
+    rawTextSent = "";
+    clearTimeout(rawTextTimer);
+    rawTextTimer = null;
+    return;
+  }
+  field.disabled = false;
+  if (rawTextComposing || rawTextPending > 0 || query === rawTextSent) {
+    return;
+  }
+  clearTimeout(rawTextTimer);
+  rawTextTimer = null;
+  field.value = query;
+  rawTextSent = query;
+}
+
+// 欄の文字を Python に渡す。空白だけは空として扱い、前に送った文字と同じなら Python を呼ばない（先に送った文字を覚えてから呼ぶ）
+async function applyRawText() {
+  clearTimeout(rawTextTimer);
+  rawTextTimer = null;
+  const value = $("raw-text-filter").value;
+  const next = value.trim() === "" ? "" : value;
+  if (next === rawTextSent) {
+    return;
+  }
+  rawTextSent = next;
+  rawTextPending += 1;
+  try {
+    await act("set_raw_text_filter", next);
+  } finally {
+    rawTextPending -= 1;
+  }
+}
+
+// 打つのをやめて 0.3 秒たったら効かせる（時計は打つたびに置き直す。変換中は置かない）
+function scheduleRawText() {
+  clearTimeout(rawTextTimer);
+  rawTextTimer = null;
+  if (rawTextComposing) {
+    return;
+  }
+  rawTextTimer = setTimeout(applyRawText, RAW_TEXT_WAIT_MS);
 }
 
 // 単純比較の印の列の絞り込み。隠す行は Python が返した番号（rawFilterHidden）。
@@ -989,6 +1064,7 @@ function applyRawFilter(raw) {
   if (focused !== null && focused.hidden) {
     $("raw-wrap").focus();
   }
+  findBar.refresh(); // 隠す行が変わったので、探し直す（REQ-396）
 }
 
 // 値の一覧の窓（1 つを使い回す）。値の一覧は Python の column_values、OK は set_column_filter。窓の中の文字は textContent だけで入れる
@@ -1006,6 +1082,21 @@ const filterWindow = createColumnFilter({
   },
   apply: (table, column, search, values) => act("set_column_filter", table, column, search, values),
   label: (columnLabel) => texts["compare.column_filter.label"].replace("{column}", columnLabel),
+});
+
+// 「探す」の行（REQ-396 / ADR-0260 決定2。部品は js/find_bar.js）。見せ方だけで、Python には何も渡さない。
+// 探す表は、今選んでいるタブの表の 1 つ（コマンドの組の一覧・選んだ行の全文・AI の欄は探さない）。
+// 重ねて出る面（ダイアログ・列の絞り込みの窓・右クリックのメニュー）が開いているときは、キーを取らない
+function findTable() {
+  const tab = TABS.find((name) => $(`tab-${name}`).getAttribute("aria-selected") === "true");
+  return tab === undefined ? null : $(`${tab}-table`);
+}
+
+const findBar = createFindBar({
+  overlayOpen: () =>
+    document.querySelector("dialog.pilot-dialog[open]") !== null || filterWindow.isOpen() || rawMenuOpen() || rightMenuOpen(),
+  shownTable: findTable,
+  getTexts: () => texts,
 });
 
 // ボタンの読み上げの名前（列の名前 + 「絞り込み」）を入れ、押す・Alt+↓ で窓を開く。ボタンの事象は見出しへ伝えない（並べ替えない）。
@@ -1100,6 +1191,7 @@ function applyStructuredSort() {
     fragment.append(tr); // 引数に広げない（数万行でも引数の数の上限に当たらないように）
   }
   body.append(fragment);
+  findBar.refresh(); // 行を動かしたので、探し直す（REQ-396）
   closeRightMenu(false);
   if (focusedRow !== null) {
     focusedRow.focus({ preventScroll: true });
@@ -1229,6 +1321,7 @@ function setAsideOnly() {
 function applySetAside(pressed) {
   $("raw-set-aside").setAttribute("aria-pressed", String(pressed));
   $("raw-table").tBodies[0].classList.toggle("pilot-set-aside-only", pressed);
+  findBar.refresh(); // 見える行が変わったので、探し直す（REQ-396）
 }
 
 // 矢印のキーで次に選ぶ行。差分のみがオンなら、隠れた行（data-keep の無い行）を飛ばす
@@ -1370,6 +1463,18 @@ function drawResult(result) {
   // キャラクターの絵の場面（ADR-0174 決定2）。絵は次の render で出し分ける
   scene.noDiff = result.no_diff === true;
   scene.neverCompared = result.never_compared === true;
+  // 「探す」の行（REQ-396）: 結果が消えた（行が 1 つも無く、まとめての比較でもない）ときは閉じて文字も空にする。そうでなければ、同じ文字で探し直す
+  const emptied =
+    result.structured_rows.length === 0 &&
+    result.raw_rows.length === 0 &&
+    result.unparsed_rows.length === 0 &&
+    $("tab-all").hidden &&
+    (view === null || !view.multi);
+  if (emptied) {
+    findBar.reset();
+  } else {
+    findBar.refresh();
+  }
 }
 
 // 結果の番号が変わったら result() を呼ぶ。呼んでいる途中なら、終わってからもう1回。
@@ -1901,6 +2006,7 @@ async function chooseStructuredSource() {
   if ($("raw-diff-only").checked && !rawEls[row].dataset.keep) {
     $("raw-diff-only").checked = false;
     applyDiffOnly();
+    findBar.refresh(); // 見える行が増えたので、「探す」の行が開いていれば探し直す（REQ-396）
   }
   if (setAsideOnly() && !rawEls[row].dataset.setAside) {
     applySetAside(false);
@@ -2417,6 +2523,7 @@ async function clearAll() {
 
 // 画面だけが持つ見た目を、起動したときに戻す（列の幅・左右の境目・AI の欄を隠しているか・「変更」の欄の開き具合は利用者の配置なので変えない）
 function resetLook() {
+  findBar.reset(); // 「探す」の行は閉じて、文字も空にする（REQ-396）
   $("raw-diff-only").checked = false;
   applyDiffOnly();
   applySetAside(false);
@@ -2529,6 +2636,7 @@ function selectTab(name) {
     $(`panel-${tab}`).hidden = tab !== name;
   }
   reportShown();
+  findBar.refresh(); // 探す表が替わったので、同じ文字で探し直す（REQ-396）
 }
 
 // 今表示している差分（タブと構造化比較の表のカテゴリの絞り込み）を Python に知らせる（REQ-312 §7 / ADR-0218 決定2）。
@@ -2729,6 +2837,7 @@ for (const id of ["structured-menu", "multi-menu"]) {
   });
 }
 $("raw-diff-only").addEventListener("change", () => applyDiffOnly());
+$("raw-diff-only").addEventListener("change", () => findBar.refresh()); // 見える行が変わったので、探し直す（REQ-396）
 // 「無視した行」のボタンとはどちらか 1 つ（REQ-227 §11.4）。差分のみ表示を付けたら、ボタンは押していない状態に戻す
 $("raw-diff-only").addEventListener("change", () => {
   if ($("raw-diff-only").checked && setAsideOnly()) {
@@ -2838,6 +2947,36 @@ window.addEventListener("focus", () => {
 // 表の上の「すべて解除」（REQ-391 §5）。そのタブの表の列の絞り込みとカテゴリのチップを外す（同じ変更を隠すは「戻す」で戻す）
 $("structured-filter-clear").addEventListener("click", () => act("clear_column_filters", "structured"));
 $("raw-filter-clear").addEventListener("click", () => act("clear_column_filters", "raw"));
+// 単純比較の「文字で絞る」（REQ-395 / ADR-0260 決定1）。打つのをやめて 0.3 秒、または Enter で効かせる。
+// 日本語の変換中（compositionstart から compositionend まで。keydown は isComposing が真か keyCode が 229）は効かせない。
+// 変換を確定したら（compositionend の後）、同じ 0.3 秒の決まりで効かせる。欄を空にした（search の「×」を含む）ときはすぐ外す
+const rawTextField = $("raw-text-filter");
+rawTextField.addEventListener("compositionstart", () => {
+  rawTextComposing = true;
+  clearTimeout(rawTextTimer);
+  rawTextTimer = null;
+});
+rawTextField.addEventListener("compositionend", () => {
+  rawTextComposing = false;
+  scheduleRawText();
+});
+rawTextField.addEventListener("input", (event) => {
+  if (event.isComposing || rawTextComposing) {
+    return;
+  }
+  if (rawTextField.value === "") {
+    applyRawText();
+    return;
+  }
+  scheduleRawText();
+});
+rawTextField.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) {
+    return;
+  }
+  event.preventDefault();
+  applyRawText();
+});
 // 表のスクロールは列の絞り込みの窓を閉じる（column_filter.js が document の scroll で閉じる）。ここではタブの切り替えとクリアでも閉じる
 
 if (await fillTexts()) {

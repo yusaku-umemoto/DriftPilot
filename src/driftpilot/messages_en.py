@@ -2588,7 +2588,7 @@ def compare_same_only(count: int) -> str:
 # Column filters (REQ-391 / ADR-0256 decisions 2-5). The value list window, the 7 values of the Mark column of the raw table, and the line above the table
 COMPARE_FILTER_BLANK = "(Blanks)"
 COMPARE_FILTER_OVER = "More than 1,000 values. Narrow them down with the search."
-COMPARE_FILTER_RAW_BLOCKED = "Not available while the Mark column is filtered"
+COMPARE_FILTER_RAW_BLOCKED = "Not available while filtered. Clear filters to restore it."
 # Values of the Mark column of the raw table (keys are screen_model.column_filters.RAW_MARK_VALUES)
 COMPARE_FILTER_RAW_VALUES = {
     "changed": "Changed (~)",
@@ -2604,6 +2604,11 @@ COMPARE_FILTER_RAW_VALUES = {
 def compare_filtered(columns: Sequence[str]) -> str:
     """The line above the table while columns are filtered (REQ-391 section 5). columns are the names of the filtered columns."""
     return f"Filtered: {', '.join(columns)} ({len(columns)} {'column' if len(columns) == 1 else 'columns'})"
+
+
+def compare_filtered_no_match(columns: Sequence[str]) -> str:
+    """The line above the table while filtering by text and no row matches (REQ-395 section 4). compare_filtered plus the no-match sentence."""
+    return f"{compare_filtered(columns)}. No rows match"
 
 
 # Name and face title of the answer bubble when the character is on, plus the button and empty-area hint (ADR-0181 decisions 1, 2).
@@ -2715,6 +2720,29 @@ def compare_handed_answer_note(profile_name: str, prompt_name: str | None) -> st
     """Note shown above the AI pane answer. Names only; "-" when there is no prompt name."""
     prompt = prompt_name if prompt_name else "-"
     return f"This answer came from batch compare (AI profile: {profile_name}, prompt: {prompt}). You can keep asking questions."
+
+
+# The compare window reads the chosen files again every time it compares (ADR-0261 / REQ-397). Paths and file contents never go into the text (read_file builds the unreadable text)
+COMPARE_REREAD_CHOOSE_AGAIN = "Choose the file again."
+_REREAD_SIDE = {"before": "Before", "after": "After"}
+
+
+def compare_reread_failed(error: str) -> str:
+    """Body of the notice when a file could not be read again (ADR-0261 decision 3). The read_file error, then a new line and "Choose the file again."."""
+    return f"{error}\n{COMPARE_REREAD_CHOOSE_AGAIN}"
+
+
+def compare_reread_note(sides: Sequence[str]) -> str:
+    """Text in the status line when the file had changed on reading again (ADR-0261 decision 2). sides are the sides that had changed ("before" and "after")."""
+    names = [_REREAD_SIDE[side] for side in ("before", "after") if side in sides]
+    if len(names) == 1:
+        return f"The {names[0]} file had changed, so it was read again before comparing."
+    return f"The {' and '.join(names)} files had changed, so they were read again before comparing."
+
+
+def compare_status_with_reread(main: str, note: str) -> str:
+    """Put the read-again text after the result text (joined with " — "). When the result text is empty, only the read-again text."""
+    return f"{main} — {note}" if main else note
 
 
 def llm_full_text_preview(chars: int) -> str:
@@ -3510,6 +3538,19 @@ GUI_WEB_TEXTS.update(
 )
 
 
+# The find row of the compare window (REQ-396 / ADR-0260 decision 2). The words (Find, Previous, Next, "{current} of {total}", No match)
+# are reused from the log viewer keys (log_view.find.*); only the close button text is added here
+COMPARE_FIND_CLOSE = "Close find"  # title and aria-label of the close button of the find row
+COMPARE_FIND_CLOSE_ICON = "×"  # visible character of the close button (set via data-text because the HTML holds no text)
+
+GUI_WEB_TEXTS.update(
+    {
+        "compare.find.close": COMPARE_FIND_CLOSE,
+        "compare.find.close_icon": COMPARE_FIND_CLOSE_ICON,
+    }
+)
+
+
 # --- Simple comparison settings (ADR-0166 / REQ-227). The CLI, compare window, settings window, and HTML export use the same words ---
 # Sentences never include the user's patterns or replacement text (only counts and kinds; only the re.error message is added in parentheses)
 
@@ -4123,6 +4164,9 @@ GUI_WEB_TEXTS.update(
         "compare.column_filter.cancel": "Cancel",
         "compare.column_filter.clear": "Clear filters",
         "compare.raw.col.mark": "Mark",
+        # "Filter by text" of the raw table (REQ-395 / ADR-0260 decision 1). Placeholder and accessible name, and the name shown in the line above the table
+        "compare.raw.filter.input": "Filter by text",
+        "compare.raw.filter.text": "Text",
         "compare.structured.menu.skip_duplicate": "That column is already in the columns not compared",
         "compare.structured.menu.skip_full": "You can set up to 20 columns not to compare",
         "compare.skip_columns.title": "Columns not compared",
@@ -4538,6 +4582,46 @@ def sm_preview_summary(sent: int, total: int) -> str:
 def compare_pair_progress(index: int, total: int, command: str | None) -> str:
     """Progress text while comparing all commands (REQ-264 section 3), e.g. "Comparing (12 / 40): show ip route". An unknown command shows SM_UNKNOWN_COMMAND."""
     return f"Comparing ({index} / {total}): {command if command else SM_UNKNOWN_COMMAND}"
+
+
+# --- Percent and elapsed time in the compare window's progress (ADR-0262, REQ-398) ---
+# The mark for where the elapsed time goes. status_progress.js uses the same characters (tests/test_req398_compare_progress.py checks they match)
+COMPARE_ELAPSED_MARK = "{elapsed}"
+COMPARE_PROGRESS_SECONDS = "{n} s"
+COMPARE_PROGRESS_MINUTES = "{m} min {s} s"
+COMPARE_PROGRESS_LABEL = "Comparison progress"
+
+
+def compare_elapsed(seconds: int) -> str:
+    """Elapsed time text. Under 60 seconds: "12 s". From 60 seconds: "1 min 5 s" (REQ-398 section 3)."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return COMPARE_PROGRESS_SECONDS.format(n=seconds)
+    return COMPARE_PROGRESS_MINUTES.format(m=seconds // 60, s=seconds % 60)
+
+
+def compare_stage_progress(label: str, percent: int, elapsed: str) -> str:
+    """Status line for one comparison, e.g. "Comparing (60%, 12 s)" (REQ-398 section 3)."""
+    return f"{label} ({percent}%, {elapsed})"
+
+
+def compare_pair_progress_timed(percent: int, index: int, total: int, command: str | None, elapsed: str) -> str:
+    """Status line while comparing all commands, e.g. "Comparing (30%, 12 / 40, 25 s): show ip route" (REQ-398 section 3)."""
+    return f"Comparing ({percent}%, {index} / {total}, {elapsed}): {command if command else SM_UNKNOWN_COMMAND}"
+
+
+def compare_ai_progress(label: str, elapsed: str) -> str:
+    """Status line for AI-only runs. No percent, only the elapsed time, e.g. "Sending to AI (12 s)" (REQ-398 section 3)."""
+    return f"{label} ({elapsed})"
+
+
+GUI_WEB_TEXTS.update(
+    {
+        "compare.progress.seconds": COMPARE_PROGRESS_SECONDS,
+        "compare.progress.minutes": COMPARE_PROGRESS_MINUTES,
+        "compare.progress.label": COMPARE_PROGRESS_LABEL,
+    }
+)
 
 
 # --- Common prefixes of the commands (REQ-258) ---

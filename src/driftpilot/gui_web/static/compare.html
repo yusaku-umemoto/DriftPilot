@@ -316,6 +316,16 @@
           <button type="button" class="pilot-icon-button pilot-icon-button--text" id="ai-show" data-text="compare.ai.show_text" data-label="compare.ai.show" hidden></button>
           <button type="button" class="pilot-icon-button" id="ai-front" data-text="compare.ai.detach_icon" data-label="compare.ai.front" hidden></button>
         </div>
+        <!-- 「探す」の行（REQ-396 / ADR-0260 決定2）。Ctrl+F（Mac は ⌘F）で出す。最初は hidden。タブを切り替えても同じ行を使い回し、表示中のタブの表の見えている行の文字を探す。
+             言葉はログビューアーの「探す」と同じ鍵。閉じるボタンは本物のボタン（Esc でも閉じる） -->
+        <div class="pilot-find-bar" id="find-bar" role="search" hidden>
+          <label for="find-input" data-text="log_view.find.label"></label>
+          <input id="find-input" class="pilot-input pilot-find-input" type="search" maxlength="200" autocomplete="off" spellcheck="false">
+          <span class="pilot-note pilot-find-count" id="find-count" role="status"></span>
+          <button type="button" class="pilot-button pilot-button--secondary" id="find-prev" data-text="log_view.find.prev"></button>
+          <button type="button" class="pilot-button pilot-button--secondary" id="find-next" data-text="log_view.find.next"></button>
+          <button type="button" class="pilot-icon-button" id="find-close" data-text="compare.find.close_icon" data-label="compare.find.close"></button>
+        </div>
         <!-- 全部の組の差分（ADR-0152 決定7）。列はコマンド・操作・カテゴリ・対象・変更前・変更後。行は all_rows() で取る -->
         <div class="pilot-tabpanel pilot-fill" role="tabpanel" id="panel-all" aria-labelledby="tab-all" hidden>
           <div class="pilot-table-wrap" tabindex="0">
@@ -400,6 +410,10 @@
           <img src="character/no-diff-still.png" alt="" aria-hidden="true" class="pilot-character pilot-character--still" id="character-no-diff-raw-still" hidden>
           <div class="pilot-row">
             <p class="pilot-note pilot-lines pilot-grow" id="raw-note"></p>
+            <!-- 文字で絞る（REQ-395 / ADR-0260 決定1）。入れた文字を変更前か変更後の文に含む行だけを出す（大文字小文字を区別しない・式ではない）。
+                 打つのをやめて 0.3 秒、または Enter で効かせる。日本語の変換中は効かせない。印の列の絞り込みと重ねて効く。
+                 文は Python の messages.py の鍵（data-placeholder と data-label）。単純比較の結果が無いときは押せない -->
+            <input id="raw-text-filter" class="pilot-input pilot-raw-text-filter" type="search" maxlength="200" autocomplete="off" spellcheck="false" data-placeholder="compare.raw.filter.input" data-label="compare.raw.filter.input" disabled>
             <!-- 単純比較の設定で無視した行・同じとみなした行の数（ADR-0166 決定11-2）。押すと表をその行だけにする。もう一度押すと戻す。
                  文は Python が返す（無ければ隠す）。「差分のみ表示」とはどちらか 1 つ -->
             <button type="button" class="pilot-chip" id="raw-set-aside" aria-pressed="false" hidden></button>
@@ -627,6 +641,9 @@
     <button type="button" class="pilot-button pilot-button--secondary" id="open-settings" data-text="compare.button.settings"></button>
   </footer>
   <div class="pilot-statusbar pilot-statusbar--split" role="status">
+    <!-- 比べている間の進み具合の棒（ADR-0262 決定2・REQ-398）。入れ物はいつも場所を取り、棒だけを出す・隠す（ほかの部品が動かない）。
+         値と出す・隠すは js/status_progress.js -->
+    <span class="pilot-status-progress"><progress class="pilot-progress" id="status-progress" max="100" data-label="compare.progress.label" hidden></progress></span>
     <span class="pilot-status-main" id="status-main"></span>
     <!-- 使っている単純比較の設定の要約（ADR-0166 決定11-1）。既定なら隠す。はみ出す分は「…」で、全文は title -->
     <span class="pilot-status-note" id="raw-settings-line" hidden></span>

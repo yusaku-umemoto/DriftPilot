@@ -255,6 +255,15 @@ body {
   flex: 3 1 0;
 }
 
+/* 状態の行の左端の進み具合の棒の場所（ADR-0262 決定2・REQ-398 §4）。入れ物はいつも出して決まった幅で場所を取り、
+   棒（progress）だけを hidden にする。出しても隠しても、ほかの部品が横に動かない（pilot-ui-standard §12.5） */
+.pilot-status-progress {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 6em;
+}
+
 .pilot-status-side {
   flex: 2 1 0;
 }
@@ -1320,6 +1329,16 @@ body {
   flex: none;
   flex-wrap: nowrap;
   margin: 0 0 var(--pilot-space-2);
+}
+
+/*
+ * 単純比較の「文字で絞る」の欄（REQ-395 / ADR-0260 決定1）。決まった幅にして、文字を入れても欄を出し入れしても、ほかの部品が
+ * 横に動かないようにする（画面の決まり §12.5）。窓が狭いときは、道具の行（.pilot-row）の折り返しに従う。色・新しい変数は足さない
+ */
+.pilot-raw-text-filter {
+  flex: none;
+  box-sizing: border-box;
+  width: 14em;
 }
 
 .pilot-same-row > .pilot-button {
@@ -2889,6 +2908,72 @@ mark.pilot-mark {
   min-width: 6em;
   margin: 0;
   white-space: nowrap;
+}
+
+/*
+ * 比較の窓の「探す」の行（REQ-396 / ADR-0260 決定2）。結果のタブの並びの下の 1 行（Ctrl+F・⌘F で hidden を外す。隠すのは [hidden] の決まり）。
+ * 出すと表がその分だけ下にずれる（横にはずらさない）。件数の場所は決まった最小の幅（文が変わっても動かさない。§12.5）。文字・ボタンは折り返さず、縮めない
+ */
+.pilot-find-bar {
+  display: flex;
+  flex: none;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--pilot-space-2);
+  padding: var(--pilot-space-1) 0;
+  border-bottom: 1px solid var(--pilot-color-border);
+}
+
+.pilot-find-bar > label {
+  flex: none;
+  white-space: nowrap;
+}
+
+.pilot-find-bar > .pilot-find-input {
+  flex: 0 1 240px;
+  min-width: 8em;
+}
+
+.pilot-find-bar > .pilot-find-count {
+  flex: none;
+  min-width: 10em; /* 「見つかりません」（約 7em）と 4〜5 桁の「1234 / 5678 件」が収まる幅。件数の文が変わっても、右のボタンを動かさない */
+  font-variant-numeric: tabular-nums;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.pilot-find-bar > .pilot-button,
+.pilot-find-bar > .pilot-icon-button {
+  flex: none;
+  align-self: center;
+  white-space: nowrap;
+}
+
+/*
+ * 探した文字の当たりの印（Custom Highlight API。文字は書き換えない）。全部の当たりは薄い印（警告の枠の色）、今の当たりは濃い印（強調の色）。
+ * 差分の行の色（--pilot-color-diff）・違う文字の印（赤・緑）とは別の色。新しい色の変数は足さない
+ */
+::highlight(pilot-find) {
+  background-color: var(--pilot-color-warning-border);
+  color: var(--pilot-color-text);
+}
+
+::highlight(pilot-find-current) {
+  background-color: var(--pilot-color-accent);
+  color: var(--pilot-color-accent-text);
+}
+
+/*
+ * Custom Highlight API が使えない表示部品の代わり: 当たった行のセルの背景に印を付け、今の当たりの行は強調の色の内側の線を足す。
+ * 差分の行・選んだ行の指定（.pilot-table tbody tr[…]）より強いセレクターにする
+ */
+.pilot-table tbody tr.pilot-find-row > td {
+  background: var(--pilot-color-warning-border);
+  color: var(--pilot-color-text);
+}
+
+.pilot-table tbody tr.pilot-find-row.pilot-find-row-current > td {
+  box-shadow: inset 0 2px 0 var(--pilot-color-accent), inset 0 -2px 0 var(--pilot-color-accent);
 }
 
 .pilot-log-output-pane > .pilot-log-output-wrap {

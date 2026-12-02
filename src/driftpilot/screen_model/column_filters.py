@@ -20,6 +20,8 @@ STRUCTURED_COLUMNS = ("op", "category", "target_item", "before", "after")
 RAW_MARK_VALUES = ("changed", "added", "removed", "ignored", "equated", "moved", "same")
 # 値の一覧に出す種類の上限(超えたら検索で絞ってもらう)
 MAX_VALUES = 1000
+# 「文字で絞る」の文字の上限(REQ-395。窓の欄の maxlength と同じ)
+RAW_TEXT_MAX = 200
 # 操作の列は、件数が 0 でもいつも出す 3 つ(行の op と同じ文)
 OP_FIXED = (OP_LABEL["added"], OP_LABEL["changed"], OP_LABEL["removed"])
 # 対象と項目をつなぐ文字(js/compare.js の targetItemText と同じ。U+203A)
@@ -128,11 +130,32 @@ def structured_hidden(rows: Sequence[StructuredRow], filters: Mapping[str, Colle
     ]
 
 
-def raw_hidden(rows: Sequence[RawRow], marks: Collection[str] | None) -> list[int]:
-    """印の列の絞り込みで隠す単純比較の行の番号(昇順)。marks が None なら絞っていないので空。"""
-    if marks is None:
+def raw_text_hidden(rows: Sequence[RawRow], text: str) -> list[int]:
+    """「文字で絞る」(REQ-395 / ADR-0260 決定1)で隠す単純比較の行の番号(昇順)。
+
+    text が空、または空白だけなら絞っていないので空。そうでなければ、前後の空白を含めてそのままの文字が、変更前の文か変更後の文の
+    どちらかに(大文字と小文字を区別せず)含まれる行を残し、ほかを隠す。式ではない。片方だけの行(追加・削除)は、文のある側だけを見る。
+    """
+    if text.strip() == "":
         return []
-    return [i for i, row in enumerate(rows) if raw_mark_value(row) not in marks]
+    needle = text.casefold()
+
+    def matches(row: RawRow) -> bool:
+        if row.before_no is not None and needle in row.before_text.casefold():
+            return True
+        return row.after_no is not None and needle in row.after_text.casefold()
+
+    return [i for i, row in enumerate(rows) if not matches(row)]
+
+
+def raw_hidden(rows: Sequence[RawRow], marks: Collection[str] | None, text: str = "") -> list[int]:
+    """単純比較で隠す行の番号(昇順)。印の列で隠す行と、文字で隠す行(raw_text_hidden)を合わせたもの。
+
+    隠す行を求める所(窓に返す hidden・表示中の差分への質問・前の差分/次の差分・選んだ行の確かめ)は、全部この関数を通す。
+    marks が None なら印では絞っていない。text が空なら文字では絞っていない。
+    """
+    by_mark = set() if marks is None else {i for i, row in enumerate(rows) if raw_mark_value(row) not in marks}
+    return sorted(by_mark | set(raw_text_hidden(rows, text)))
 
 
 def find_visible_diff(rows: Sequence[RawRow], hidden: Collection[int], current: int, step: int) -> int | None:

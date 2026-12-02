@@ -2558,7 +2558,7 @@ def compare_same_only(count: int) -> str:
 # 列の絞り込み(REQ-391 / ADR-0256 決定2〜5)。値の一覧の窓・単純比較の印の列の 7 つの値・表の上の 1 行
 COMPARE_FILTER_BLANK = "（空白）"
 COMPARE_FILTER_OVER = "1,000 種類を超えています。検索で絞ってください"
-COMPARE_FILTER_RAW_BLOCKED = "印の列で絞っている間は使えません"
+COMPARE_FILTER_RAW_BLOCKED = "絞り込み中は使えません。すべて解除で戻せます"
 # 単純比較の印の列の値(鍵は screen_model.column_filters.RAW_MARK_VALUES)
 COMPARE_FILTER_RAW_VALUES = {
     "changed": "変更（~）",
@@ -2574,6 +2574,11 @@ COMPARE_FILTER_RAW_VALUES = {
 def compare_filtered(columns: Sequence[str]) -> str:
     """表の上の 1 行(列を絞っているとき。REQ-391 §5)。columns は絞っている列の名前。"""
     return f"絞り込み中: {'・'.join(columns)}（{len(columns)} 列）"
+
+
+def compare_filtered_no_match(columns: Sequence[str]) -> str:
+    """表の上の 1 行(文字で絞って、当たる行が 0 のとき。REQ-395 §4)。compare_filtered の後ろに文を足した形。"""
+    return f"{compare_filtered(columns)}。当たる行がありません"
 
 
 # キャラクターがオンのときの答えの吹き出しの名前と顔の title、ボタンと空の面の案内(ADR-0181 決定1・2)。
@@ -2685,6 +2690,27 @@ def compare_handed_answer_note(profile_name: str, prompt_name: str | None) -> st
     """AI の面の答えの上に出す注記(ADR-0170 決定5)。名前だけで、接続先とキーは入れない。プロンプトの名前が無ければ「-」。"""
     prompt = prompt_name if prompt_name else "-"
     return f"一括比較で届いた答えです（AI プロファイル: {profile_name}、プロンプト: {prompt}）。続けて質問できます"
+
+
+# 比較の窓は、比べるたびに選んだファイルを読み直す(ADR-0261 / REQ-397)。パス・ファイルの中身は文に入れない(読めない文は read_file が作る)
+COMPARE_REREAD_CHOOSE_AGAIN = "ファイルを選び直してください"
+_REREAD_SIDE = {"before": "変更前", "after": "変更後"}
+
+
+def compare_reread_failed(error: str) -> str:
+    """読み直せなかったときの知らせの本文(ADR-0261 決定3)。read_file の誤りの文の後ろに、改行して「ファイルを選び直してください」を添える。"""
+    return f"{error}\n{COMPARE_REREAD_CHOOSE_AGAIN}"
+
+
+def compare_reread_note(sides: Sequence[str]) -> str:
+    """読み直したら中身が変わっていたときの、状態の行の文(ADR-0261 決定2)。sides は変わっていた側("before"・"after")。"""
+    names = "と".join(_REREAD_SIDE[side] for side in ("before", "after") if side in sides)
+    return f"{names}のファイルが変わっていたので、読み直して比べました"
+
+
+def compare_status_with_reread(main: str, note: str) -> str:
+    """結果の文の後ろに、読み直しの文を続ける(全角の空白でつなぐ)。結果の文が空なら読み直しの文だけ。"""
+    return f"{main}　{note}" if main else note
 
 
 def llm_full_text_preview(chars: int) -> str:
@@ -3477,6 +3503,19 @@ GUI_WEB_TEXTS.update(
 )
 
 
+# 比較の窓の「探す」の行(REQ-396 / ADR-0260 決定2)。言葉は「探す」「前へ」「次へ」「{current} / {total} 件」「見つかりません」を
+# ログビューアーの鍵(log_view.find.*)から使い回し、ここは閉じるボタンの文だけを足す
+COMPARE_FIND_CLOSE = "探すのを閉じる"  # 「探す」の行の閉じるボタンの title と aria-label
+COMPARE_FIND_CLOSE_ICON = "×"  # 閉じるボタンの見た目の文字(HTML に文を書かない決まりのため、data-text で入れる)
+
+GUI_WEB_TEXTS.update(
+    {
+        "compare.find.close": COMPARE_FIND_CLOSE,
+        "compare.find.close_icon": COMPARE_FIND_CLOSE_ICON,
+    }
+)
+
+
 # --- 単純比較の設定(ADR-0166 / REQ-227)。CLI・比較の窓・設定の窓・HTML の出力で同じ言葉を使う ---
 # 文に利用者の式と置き換える文字は入れない(件数と種類だけ。re.error の文だけは括弧で添える)
 
@@ -4065,6 +4104,9 @@ GUI_WEB_TEXTS.update(
         "compare.column_filter.cancel": "キャンセル",
         "compare.column_filter.clear": "すべて解除",
         "compare.raw.col.mark": "印",
+        # 単純比較の「文字で絞る」(REQ-395 / ADR-0260 決定1)。欄の見本の文と読み上げの名前、表の上の 1 行に出す名前
+        "compare.raw.filter.input": "文字で絞る",
+        "compare.raw.filter.text": "文字",
         "compare.structured.menu.skip_duplicate": "その列はもう比べない列に入っています",
         "compare.structured.menu.skip_full": "比べない列は 20 個までです",
         "compare.skip_columns.title": "比べない列",
@@ -4470,6 +4512,46 @@ def sm_preview_summary(sent: int, total: int) -> str:
 def compare_pair_progress(index: int, total: int, command: str | None) -> str:
     """まとめて比べているときの進み具合の文(REQ-264 §3)。例: 「比較しています（12 / 40）: show ip route」。コマンドが分からない組は SM_UNKNOWN_COMMAND。"""
     return f"比較しています（{index} / {total}）: {command if command else SM_UNKNOWN_COMMAND}"
+
+
+# --- 比較の窓の進み具合の % と経過時間(ADR-0262・REQ-398) ---
+# 経過を入れる場所の印。JS(status_progress.js)も同じ文字を使う(tests/test_req398_compare_progress.py が同じことを確かめる)
+COMPARE_ELAPSED_MARK = "{elapsed}"
+COMPARE_PROGRESS_SECONDS = "{n} 秒"
+COMPARE_PROGRESS_MINUTES = "{m} 分 {s} 秒"
+COMPARE_PROGRESS_LABEL = "比較の進捗"
+
+
+def compare_elapsed(seconds: int) -> str:
+    """経過時間の文。60 秒未満は「12 秒」、60 秒からは「1 分 5 秒」(REQ-398 §3)。"""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return COMPARE_PROGRESS_SECONDS.format(n=seconds)
+    return COMPARE_PROGRESS_MINUTES.format(m=seconds // 60, s=seconds % 60)
+
+
+def compare_stage_progress(label: str, percent: int, elapsed: str) -> str:
+    """1 組の比較の状態の行。例: 「比較しています（60%・12 秒）」(REQ-398 §3)。"""
+    return f"{label}（{percent}%・{elapsed}）"
+
+
+def compare_pair_progress_timed(percent: int, index: int, total: int, command: str | None, elapsed: str) -> str:
+    """まとめての比較の状態の行。例: 「比較しています（30%・12 / 40・25 秒）: show ip route」(REQ-398 §3)。"""
+    return f"比較しています（{percent}%・{index} / {total}・{elapsed}）: {command if command else SM_UNKNOWN_COMMAND}"
+
+
+def compare_ai_progress(label: str, elapsed: str) -> str:
+    """AI だけの回の状態の行。% は出さず経過だけ足す。例: 「AI に送っています（12 秒）」(REQ-398 §3)。"""
+    return f"{label}（{elapsed}）"
+
+
+GUI_WEB_TEXTS.update(
+    {
+        "compare.progress.seconds": COMPARE_PROGRESS_SECONDS,
+        "compare.progress.minutes": COMPARE_PROGRESS_MINUTES,
+        "compare.progress.label": COMPARE_PROGRESS_LABEL,
+    }
+)
 
 
 # --- コマンドの共通の頭(REQ-258) ---

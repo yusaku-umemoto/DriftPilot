@@ -285,6 +285,7 @@ from driftpilot.messages import (
     COMPARE_API_ERROR_NOTE,
     COMPARE_API_ERROR_TITLE,
     COMPARE_AUTO_SENDING,
+    COMPARE_ELAPSED_MARK,
     COMPARE_CLEAR_BUSY,
     COMPARE_CLEAR_NOTHING,
     COMPARE_DROP_FOLDER,
@@ -346,14 +347,19 @@ from driftpilot.messages import (
     auto_send_settings_unreadable,
     batch_llm_nothing_to_send,
     batch_llm_over_limit,
+    compare_ai_progress,
     compare_ai_target,
+    compare_elapsed,
     compare_filter_all,
     compare_handed_answer_note,
     compare_paste_title,
     compare_raw_folded,
+    compare_reread_failed,
+    compare_reread_note,
     compare_save_note,
     compare_saved_no_profile,
     compare_send_pairs,
+    compare_status_with_reread,
     compare_warning_line,
     export_saved,
     export_saved_unmasked,
@@ -451,6 +457,8 @@ from driftpilot.screen_model.model import (
     segment_items,
     segment_number,
     segment_views,
+    progress_percent,
+    progress_status,
     stage_label,
     structured_marks,
     suggested_filename,
@@ -519,12 +527,14 @@ from driftpilot.messages import (
     COMPARE_FILTER_RAW_VALUES,
     GUI_WEB_TEXTS,
     compare_filtered,
+    compare_filtered_no_match,
     compare_same_hidden,
     compare_same_only,
 )
 from driftpilot.screen_model.column_filters import (
     OP_FIXED,
     RAW_MARK_VALUES,
+    RAW_TEXT_MAX,
     STRUCTURED_COLUMNS,
     find_visible_diff,
     next_selection,
@@ -748,6 +758,19 @@ _Target = tuple[str, str | None, int | None]
 _Row = tuple[int | None, int | None]
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Reread:
+    """比べ始める前に、ファイルから選んだ側を読み直す予定(ADR-0261 / REQ-397)。ロックの中(_begin)で作り、ロックの外(_begin_after_read)で使う。
+
+    sources は予定を作ったときの両側の入力そのもの(読んでいる間に入力が替わったかを「同じものか」で確かめる)。
+    sides は読み直す側(パスのある側。選んだ直後の側は入れない)。auto は自動の比較から来た予定か(読めないときの知らせを 1 回に絞る)。
+    """
+
+    sources: dict[Side, SideSource]
+    sides: tuple[Side, ...]
+    auto: bool
+
+
 @dataclasses.dataclass(frozen=True)
 class _AskMeta:
     """表示中の差分への質問の持ち物(REQ-312)。送信前の確認と組で持ち、答えが届いたときに対象を覚える。
@@ -817,6 +840,21 @@ def _structured_labels() -> dict[str, str]:
 def _prompt_name(settings: LlmSettings) -> str:
     """最初の依頼の文に入れるプロンプトの名前(送ったときの設定の名前。無ければ「-」。ADR-0179 決定1)。"""
     return settings.prompt_profile_name or COMPARE_FIRST_REQUEST_NO_PROMPT
+
+
+@dataclasses.dataclass
+class _Progress:
+    """比べている間の進み具合の持ち物(ADR-0262・REQ-398)。ロックの中でだけ読み書きする。
+
+    started は始めた時刻(_clock)、with_llm は AI を行う回か(% の工程の数え方)、percent は今の % (AI だけの回は None)、
+    plain は工程の名前だけの文、template は経過の印({elapsed})入りの文(最初の工程が届くまでは両方 None)。
+    """
+
+    started: float
+    with_llm: bool
+    percent: int | None
+    plain: str | None = None
+    template: str | None = None
 
 
 class _Asking:
@@ -1104,6 +1142,8 @@ class CompareApi(Api):
         # メモリだけに持ち、設定・ui-state.json・保存・報告書・出力には書かない。新しい結果・クリアで消える(_reset_filters)
         self._column_filters: dict[str, frozenset[str]] = {}
         self._raw_mark_filter: frozenset[str] | None = None
+        # 単純比較の「文字で絞る」(REQ-395 / ADR-0260 決定1)の今の文字(空なら絞っていない)。_raw_mark_filter と同じ扱い
+        self._raw_text_filter: str = ""
         self._llm_text: str | None = None  # LLM 解析の欄の文(作業フォルダの無視の注記を前に足したもの。頭の行は除く)
         self._llm_copy: str | None = None  # 最初の答えのコピーの文(<red> を外した答え。答えが無ければ None)
         self._result_status = ""  # 表示中の結果の状態の文(入力を元に戻したときにステータスへ戻す)
@@ -1112,6 +1152,13 @@ class CompareApi(Api):
         self._run_kind = RUN_COMPARE  # 走っている(最後に始めた)比較の理由
         self._llm_notes: list[str] = []
         self._status = ["", ""]  # ステータスの左(状態の文)と右(件数の文)
+        self._progress: _Progress | None = None  # 比べている間の進み具合(比べていないときは None。REQ-398)
+        # 読み直したら中身が変わっていたときの、状態の行の文(ADR-0261 決定2)。結果の文の後ろに続ける。次の比較・入力の変更・結果を消す・
+        # 保存した結果を開くで消える。_result_status には入れない(元に戻したときに戻す文は結果の文だけ)
+        self._reread_note: str | None = None
+        # 読み直せなかったときの、最後に知らせた (パス, 誤りの文)(側ごと。自動の比較で同じ知らせを続けて出さない。ADR-0261 決定3)。
+        # その側を読めた・選び直した・入れ替えたときに消す
+        self._reread_failed: dict[Side, tuple[Path, str]] = {}
         self._banner: list[str] = []
         self._segment_title = COMPARE_SEGMENTS
         # 待っている送信前のプレビュー: (番号, 計画, 比較した入力, 要求, 1回目の LLM の結果, 送り先のプロファイル, 全体の上限)
@@ -1324,10 +1371,19 @@ class CompareApi(Api):
         return self._call(self._filter_category, form, value)
 
     def clear_column_filters(self, form: Any, table: Any) -> dict[str, Any]:
-        """表の上の「すべて解除」(REQ-391 §5)。structured なら全部の列とカテゴリのチップの絞り込みを、raw なら印の列の絞り込みを外す。
-        同じ変更を隠す(REQ-389)には触らない。
+        """表の上の「すべて解除」(REQ-391 §5)。structured なら全部の列とカテゴリのチップの絞り込みを、raw なら印の列の絞り込みと
+        文字の絞り込み(REQ-395)の両方を外す。同じ変更を隠す(REQ-389)には触らない。
         """
         return self._call(self._clear_column_filters, form, table)
+
+    def set_raw_text_filter(self, form: Any, text: Any) -> dict[str, Any]:
+        """単純比較のタブの「文字で絞る」(REQ-395 / ADR-0260 決定1)。text を変更前か変更後の文に含む行だけを見せる。
+
+        大文字と小文字を区別せず、式ではない(前後の空白もそのままの文字)。空・空白だけなら絞りを外す。印の列の絞り込み(REQ-391)と重ねて効く。
+        text が文字でない・200 字を超えるときは、絞り込みを変えずに今の状態を返す(誤りの知らせは出さない)。
+        単純比較の行が無いときも何も変えない。見せ方だけを変える(設定・ui-state.json・保存・報告書・出力は変えない)。
+        """
+        return self._call(self._set_raw_text_filter, form, text)
 
     def ask_shown(self, form: Any, question: Any) -> dict[str, Any]:
         """「表示中の差分に質問」。今表示している差分だけに質問を送る(REQ-312 §4 / ADR-0218 決定2〜5)。
@@ -1933,7 +1989,22 @@ class CompareApi(Api):
         """
         self._column_filters = {}
         self._raw_mark_filter = None
+        self._raw_text_filter = ""
         self._sync_shown_category()
+
+    def _raw_filtering(self) -> bool:
+        """ロックの中で呼ぶ。単純比較の表を絞っているか(印の列、または文字。REQ-395 §2)。"""
+        return self._raw_mark_filter is not None or self._raw_text_filter != ""
+
+    def _raw_hidden_rows(self) -> list[int]:
+        """ロックの中で呼ぶ。単純比較で隠す行の番号(昇順。印の列 ∪ 文字)。
+
+        窓に返す hidden・表示中の差分への質問・前の差分/次の差分・選んだ行の確かめは、全部ここを通す(REQ-395 §2)。
+        """
+        view = self._outcome
+        if view is None:
+            return []
+        return raw_hidden(view.raw_rows, self._raw_mark_filter, self._raw_text_filter)
 
     def _chip(self) -> str | None:
         """ロックの中で呼ぶ。カテゴリの列を 1 つだけに絞っているときのそのカテゴリ(チップ)。絞っていない・2 つ以上なら None。"""
@@ -1951,11 +2022,11 @@ class CompareApi(Api):
             self._shown = (tab, self._chip())
 
     def _drop_hidden_shown_row(self) -> None:
-        """ロックの中で呼ぶ。印の列の絞り込みで、1 行だけを聞く対象の行(_shown_row)が隠れたら、選んでいない状態にする。"""
+        """ロックの中で呼ぶ。印の列・文字の絞り込みで、1 行だけを聞く対象の行(_shown_row)が隠れたら、選んでいない状態にする。"""
         view = self._outcome
-        if self._shown_row is None or view is None or self._raw_mark_filter is None:
+        if self._shown_row is None or view is None or not self._raw_filtering():
             return
-        hidden = set(raw_hidden(view.raw_rows, self._raw_mark_filter))
+        hidden = set(self._raw_hidden_rows())
         for k, row in enumerate(view.raw_rows):
             if (row.before_no, row.after_no) == self._shown_row and k in hidden:
                 self._shown_row = None
@@ -2063,8 +2134,21 @@ class CompareApi(Api):
                 self._sync_shown_category()
             elif table == "raw":
                 self._raw_mark_filter = None
+                self._raw_text_filter = ""
             else:
                 raise _BadRequest
+            return self._ok()
+
+    def _set_raw_text_filter(self, form: Any, text: Any) -> dict[str, Any]:
+        with self._lock:
+            self._take(form)
+            if not isinstance(text, str) or len(text) > RAW_TEXT_MAX:
+                return self._ok()  # 絞り込みは変えずに今の状態を返す(誤りの知らせは出さない)
+            view = self._outcome
+            if view is None or not view.raw_rows:
+                return self._ok()
+            self._raw_text_filter = "" if text.strip() == "" else text
+            self._drop_hidden_shown_row()
             return self._ok()
 
     def _filters_view(self) -> dict[str, Any] | None:
@@ -2073,7 +2157,8 @@ class CompareApi(Api):
         {rows_revision(どの表に対する値か), structured, raw}。structured は絞っていなければ None:
         {hidden(列の絞り込みで隠す行の番号。カテゴリの列も含む), active(絞っている列の鍵), chip(カテゴリを 1 つだけ選んでいるときのその値),
         chips_none(カテゴリを 2 つ以上選んでいるか), text(表の上の文)}。raw は絞っていなければ None:
-        {hidden(隠す行の番号), text, blocked_reason(差分のみ表示・無視した行…が使えない理由)}。
+        {hidden(隠す行の番号。印の列 ∪ 文字), text, blocked_reason(差分のみ表示・無視した行…が使えない理由), query(「文字で絞る」の今の文字。
+        空なら文字では絞っていない。REQ-395)}。
         """
         view = self._outcome
         if view is None:
@@ -2091,11 +2176,20 @@ class CompareApi(Api):
                 "text": compare_filtered([labels[column] for column in active]),
             }
         raw = None
-        if self._raw_mark_filter is not None:
+        if self._raw_filtering():
+            hidden = self._raw_hidden_rows()
+            names = []
+            if self._raw_mark_filter is not None:
+                names.append(GUI_WEB_TEXTS["compare.raw.col.mark"])
+            if self._raw_text_filter != "":
+                names.append(GUI_WEB_TEXTS["compare.raw.filter.text"])
+            # 当たる行が 0 の文は、文字で絞っているときだけ足す(印だけで 0 行のときの今の動きは変えない)
+            none_visible = self._raw_text_filter != "" and len(hidden) >= len(view.raw_rows)
             raw = {
-                "hidden": raw_hidden(view.raw_rows, self._raw_mark_filter),
-                "text": compare_filtered([GUI_WEB_TEXTS["compare.raw.col.mark"]]),
+                "hidden": hidden,
+                "text": compare_filtered_no_match(names) if none_visible else compare_filtered(names),
                 "blocked_reason": COMPARE_FILTER_RAW_BLOCKED,
+                "query": self._raw_text_filter,
             }
         if structured is None and raw is None:
             return None
@@ -2111,11 +2205,11 @@ class CompareApi(Api):
         return skipped
 
     def _raw_skip(self, raw: Any) -> tuple[int, ...] | None:
-        """ロックの中で呼ぶ。表示中の差分への質問で送らない行の差分の位置(印の列の絞り込みで隠した行の差分。無ければ None)。"""
+        """ロックの中で呼ぶ。表示中の差分への質問で送らない行の差分の位置(印の列・文字の絞り込みで隠した行の差分。無ければ None)。"""
         view = self._outcome
-        if view is None or self._raw_mark_filter is None:
+        if view is None or not self._raw_filtering():
             return None
-        hidden = set(raw_hidden(view.raw_rows, self._raw_mark_filter))
+        hidden = set(self._raw_hidden_rows())
         skip = raw_skip_positions(view.raw_rows, hidden, raw.diffs)
         return skip or None
 
@@ -2516,8 +2610,10 @@ class CompareApi(Api):
         self._stale = state.stale
         if state.status is not None:
             self._status[0] = state.status
+            self._reread_note = None  # 入力や設定を変えた(または元に戻した)ら、読み直しの文は出さない(ADR-0261 決定2)
 
-    def _set_source(self, side: Side, source: SideSource) -> None:
+    def _swap_in_source(self, side: Side, source: SideSource) -> None:
+        """入力の中身を source に替え、選び直したときに捨てるものを捨てる(_set_source と読み直し _replace_reread の共通の部分)。"""
         self._voice_cancel_recording()  # 入力を変えたら、録音中の音声入力は取り消す(ADR-0233 決定3)
         self._sources[side] = source
         self._summaries[side] = input_summary(source)
@@ -2526,15 +2622,47 @@ class CompareApi(Api):
         self._handed = None  # 入力を変えたら一括比較の答えは捨てる(知らせは出さない。ADR-0170 決定4)
         self._back = None  # 結果を返す元の組も捨てる。その後に元の入力へ戻しても返さない(REQ-362 / ADR-0242 決定1)
         self._full_text = False  # 入力を変えたら「差分＋全文を送る」は外す(ADR-0158 決定1)
+        self._reread_note = None
+
+    def _set_source(self, side: Side, source: SideSource) -> None:
+        self._swap_in_source(side, source)
+        self._reread_failed.pop(side, None)  # 選び直したら、読めなかった知らせの覚えは消す(ADR-0261 決定3)
         # 入力を変えたら区間は「自動」に戻す(区間数は次の比較の結果で分かる)
         self._side_views[side] = None
         self._form[f"{side}_segment"] = 0
         self._fill += 1
         self._refresh_save()
 
+    def _replace_reread(self, side: Side, source: SideSource) -> None:
+        """ロックの中で呼ぶ。読み直したら中身が変わっていた側を、読み直した入力に替える(ADR-0261 決定2)。
+
+        捨てるものは _set_source と同じ。ただし区間の選択(区間の一覧と選んでいる位置)には触らない。
+        選んでいた番号が読み直した文の区間の数を超えたかは、比べ終わったとき(_on_done)に分かる。
+        """
+        self._swap_in_source(side, source)
+        self._fill += 1  # 行数の要約を入れ直させる
+        self._refresh_save()
+
     def _name(self, side: Side) -> str:
         source = self._sources[side]
         return source.name if source is not None else ""
+
+    def _progress_view(self) -> dict[str, Any] | None:
+        """ロックの中で呼ぶ。view.progress(REQ-398 §3)。比べていない(または追加の質問の間)は None。"""
+        progress = self._progress
+        if progress is None or self._worker is None:
+            return None
+        elapsed_ms = max(0, int((_clock() - progress.started) * 1000))
+        template = progress.template if progress.template is not None and self._status[0] == progress.plain else None
+        return {"percent": progress.percent, "elapsed_ms": elapsed_ms, "template": template}
+
+    def _status_main(self, pane: str, progress: dict[str, Any] | None) -> str:
+        """ロックの中で呼ぶ。状態の行の左の文。比較の窓だけ、経過の印を描いた時点の経過に置き換える。
+        別の窓の AI の面は 1 秒ごとに描き直さないので、止まった秒を出さないよう今の文のままにする(REQ-398 計画)。"""
+        template = progress["template"] if progress is not None else None
+        if template is None or pane != PANE_COMPARE:
+            return self._status[0]
+        return template.replace(COMPARE_ELAPSED_MARK, compare_elapsed(progress["elapsed_ms"] // 1000), 1)
 
     def _render(self, pane: str = PANE_COMPARE) -> dict[str, Any]:
         """画面に描く状態。結果の行と入力の本文は入れない。
@@ -2547,6 +2675,7 @@ class CompareApi(Api):
         busy_place = self._busy_place()
         is_show = self._form["kind"] == "show"
         worker = self._worker
+        progress = self._progress_view()
         detached = self._ai_window is not None
         # 確認を出す窓(1つだけ)。AI の窓が無いときは比較の窓
         confirms_here = pane == (PANE_AI if detached else PANE_COMPARE)
@@ -2632,7 +2761,11 @@ class CompareApi(Api):
             "auto_send": self._auto_send_band(),
             "focus": self._focus,
             "focus_revision": self._focus_revision,
-            "status": {"main": self._status[0], "side": self._status[1]},
+            "status": {"main": self._status_main(pane, progress), "side": self._status[1]},
+            # 比べている間の進み具合 {percent, elapsed_ms, template}(ADR-0262・REQ-398)。比べていないときは null。
+            # percent は % (AI だけの回は null=動いている形)、elapsed_ms は描いた時点の経過、template は経過の印({elapsed})入りの
+            # 状態の行の文(状態の行が別の文に替わっていれば null)。窓の JS が 1 秒ごとに経過を描き直す
+            "progress": progress,
             "result_revision": self._result_revision,
             "preview": preview,
             "notice": self._notice_for(pane, detached),
@@ -3062,7 +3195,7 @@ class CompareApi(Api):
         # 窓の下の文は、差分ありの内訳を添えた pywebview の文(REQ-113 §3。wx は status_text のまま)
         self._result_status = view.status_text_web
         self._stale = False
-        self._status = [view.status_text_web, view.counts_text]
+        self._status = [self._noted(view.status_text_web), view.counts_text]
         if view.sides is not None:
             for side in SIDES:
                 side_view = view.sides[side]
@@ -3098,8 +3231,12 @@ class CompareApi(Api):
         self._result_revision += 1
         self._result_status = view.status_text_web
         self._stale = False
-        self._status = [view.status_text_web, view.counts_text]
+        self._status = [self._noted(view.status_text_web), view.counts_text]
         self._set_llm(view, self._llm_notes, llm)
+
+    def _noted(self, main: str) -> str:
+        """ロックの中で呼ぶ。結果の文 main の後ろに、読み直しの文(あれば)を続けた、窓の下の左の文(ADR-0261 決定2)。"""
+        return compare_status_with_reread(main, self._reread_note) if self._reread_note else main
 
     def _same_rows(self, mv: MultiView) -> bool:
         """ロックの中で呼ぶ。今出している一覧の行が、mv と同じ数か(AI の後に答えだけ出し直せるか)。"""
@@ -3115,7 +3252,7 @@ class CompareApi(Api):
         self._result_revision += 1  # 表の番号(_rows_revision)は進めない
         self._result_status = mv.overall
         self._stale = False
-        self._status[0] = mv.overall  # 件数の文(右)は残す
+        self._status[0] = self._noted(mv.overall)  # 件数の文(右)は残す
         self._set_whole_llm(mv, self._llm_notes if self._opened is None else [])
 
     def _set_llm(self, view: OutcomeView, notes: list[str], llm: LlmAnalysis | None = None) -> None:
@@ -3135,6 +3272,7 @@ class CompareApi(Api):
         区間の選択肢・区間の選択・入力・要約には触らない(開く前の入力のまま)。フォーカスも移さない。
         """
         self._opened = band
+        self._reread_note = None
         self._outcome = view
         self._reset_same()  # 保存した結果を開くと、隠していた同じ変更を戻す(REQ-389 §5)
         self._reset_filters()  # 列の絞り込みも外す(REQ-391 §2)
@@ -3191,7 +3329,7 @@ class CompareApi(Api):
         assert mv is not None
         entry = mv.entries[self._pair]
         self._result_changed()
-        main = self._status[0] if self._busy() else mv.overall
+        main = self._status[0] if self._busy() else self._noted(mv.overall)
         notes = self._llm_notes if self._opened is None else []
         previous = self._outcome
         if entry.outcome is None:
@@ -3338,6 +3476,7 @@ class CompareApi(Api):
         - 直接書いた値あり: 入れ替えない。帯「いつも効く設定が保存されました。…」と、ボタン「いつも効く設定を読み込む」
         """
         started = False
+        plan: _Reread | None = None
         with self._lock:
             if self._closing:
                 return
@@ -3353,9 +3492,17 @@ class CompareApi(Api):
             previous = self._settings_key()
             self._replace_raw_with(loaded, None)
             if self._settings_key() != previous:
-                _notice, started = self._auto_begin()
+                _notice, started, plan = self._auto_begin()
             # 帯は、比べ始めたとき(_start が前の帯を消す)より後に入れる
             self._raw_follow = {"text": RAW_FOLLOW_LOADED, "load": False}
+        if plan is not None:
+            # ファイルから選んだ側を読み直してから比べ始める(ロックの外で読む。ADR-0261)。読めなければ後から出す知らせに入れる
+            notice, started = self._begin_after_read(plan)
+            with self._lock:
+                if notice is not None:
+                    self._late_notice = {"id": self._next_serial(), **notice}
+                if started:
+                    self._raw_follow = {"text": RAW_FOLLOW_LOADED, "load": False}  # _start が消した帯を入れ直す
         if started:
             self._session.gate_changed(self)
 
@@ -3414,6 +3561,7 @@ class CompareApi(Api):
 
     def _form_changed(self, form: Any) -> dict[str, Any]:
         started = False
+        plan: _Reread | None = None
         with self._lock:
             previous = self._settings_key()  # 前回の値(run・browse・paste・swap の _take でも変わる)
             blocked = self._raw.options is None  # 単純比較の設定の誤りで止まっていたか
@@ -3424,14 +3572,19 @@ class CompareApi(Api):
             unblocked = blocked and self._raw.options is not None and not self._input_unchanged()
             if self._settings_key() != previous or unblocked:
                 # 比較中は _can_run が偽なので始めない(終わった後にやり直さない)。選択待ちで区間を選んだときも、ここで1回だけ
-                notice, started = self._auto_begin()
-            result = self._reply(notice)
+                notice, started, plan = self._auto_begin()
+            result = self._reply(notice) if plan is None else {}
+        if plan is not None:
+            notice, started = self._begin_after_read(plan)  # ファイルから選んだ側を、ロックの外で読み直してから比べ始める(ADR-0261)
+            with self._lock:
+                result = self._reply(notice)
         if started:
             self._session.gate_changed(self)
         return result
 
     def _swap(self, form: Any) -> dict[str, Any]:
         started = False
+        plan: _Reread | None = None
         with self._lock:
             self._take(form)
             self._handed = None  # 入れ替えを押したら一括比較の答えは捨てる(知らせは出さない。ADR-0170 決定4)
@@ -3449,11 +3602,21 @@ class CompareApi(Api):
             self._fill += 1
             self._clear_follow_up()
             self._full_text = False  # 入力が変わったので「差分＋全文を送る」は外す(ADR-0158 決定1)
-            notice, started = self._auto_begin()
-            if not started:
-                # 向きの違う結果を残さない(オフのときと、オンでも始められなかったとき)
-                self._clear_result()
-            result = self._reply(notice)
+            self._reread_note = None
+            self._reread_failed = {}  # 入れ替えたら、読めなかった知らせの覚えは消す(ADR-0261 決定3)
+            notice, started, plan = self._auto_begin()
+            if plan is None:
+                if not started:
+                    # 向きの違う結果を残さない(オフのときと、オンでも始められなかったとき)
+                    self._clear_result()
+                result = self._reply(notice)
+        if plan is not None:
+            # ファイルから選んだ側を、ロックの外で読み直してから比べ始める(ADR-0261)。始められなければ、同じ決まりで結果を消す
+            notice, started = self._begin_after_read(plan)
+            with self._lock:
+                if not started and not self._busy():
+                    self._clear_result()
+                result = self._reply(notice)
         if started:
             self._session.gate_changed(self)
         return result
@@ -3490,6 +3653,7 @@ class CompareApi(Api):
         self._first_full_text = {}
         self._can_save = False
         self._result_status = ""
+        self._reread_note = None
         self._stale = False
         self._status = ["", ""]
         self._banner = []
@@ -3515,20 +3679,28 @@ class CompareApi(Api):
             with self._lock:
                 return self._ok(notice=self._notice(str(exc), COMPARE_READ_FAILED_TITLE))
         started = False
+        plan: _Reread | None = None
         with self._lock:
             notice = None
             if not self._busy():
                 left = self._leave_opened()  # 開いた結果の表示を消したその入力では、自動の比較を始めない(REQ-120)
                 self._set_source(side, source)
                 if not left:
-                    notice, started = self._auto_begin()  # form は受け取った今の値
-            result = self._reply(notice)
+                    # form は受け取った今の値。選んだ今の側は読んだばかりなので、読み直さない(もう片方にパスがあれば読み直す。ADR-0261)
+                    notice, started, plan = self._auto_begin(skip=(side,))
+            if plan is None:
+                result = self._reply(notice)
+        if plan is not None:
+            notice, started = self._begin_after_read(plan)
+            with self._lock:
+                result = self._reply(notice)
         if started:
             self._session.gate_changed(self)
         return result
 
     def _paste(self, form: Any, side: Any, text: Any) -> dict[str, Any]:
         started = False
+        plan: _Reread | None = None
         with self._lock:
             self._take(form)
             side = self._side(side)
@@ -3539,8 +3711,13 @@ class CompareApi(Api):
                 left = self._leave_opened()  # 開いた結果の表示を消したその入力では、自動の比較を始めない(REQ-120)
                 self._set_source(side, pasted(text, side))
                 if not left:
-                    notice, started = self._auto_begin()  # form は受け取った今の値
-            result = self._reply(notice)
+                    notice, started, plan = self._auto_begin(skip=(side,))  # form は受け取った今の値。貼り付けた側は読み直さない
+            if plan is None:
+                result = self._reply(notice)
+        if plan is not None:
+            notice, started = self._begin_after_read(plan)  # もう片方にパスがあれば、ロックの外で読み直してから比べ始める(ADR-0261)
+            with self._lock:
+                result = self._reply(notice)
         if started:
             self._session.gate_changed(self)
         return result
@@ -3585,19 +3762,29 @@ class CompareApi(Api):
             self._drop_notice(str(exc), COMPARE_READ_FAILED_TITLE)
             return
         started = False
+        plan: _Reread | None = None
         with self._lock:
             if self._busy() or self._closing:
                 return
             left = self._leave_opened()  # 開いた結果の表示を消したその入力では、自動の比較を始めない(REQ-120)
             if len(sources) == len(SIDES):
+                dropped: tuple[Side, ...] = SIDES
                 for side, source in zip(SIDES, sources, strict=True):
                     self._set_source(side, source)
             else:
-                self._set_source("before" if self._sources["before"] is None else "after", sources[0])
-            # 2つを同時に入れても、判断は入れ終わった後の1回だけ。form は Python が持っている最後の値
-            notice, started = (None, False) if left else self._auto_begin()
+                only: Side = "before" if self._sources["before"] is None else "after"
+                dropped = (only,)
+                self._set_source(only, sources[0])
+            # 2つを同時に入れても、判断は入れ終わった後の1回だけ。form は Python が持っている最後の値。落とした側は読んだばかりなので読み直さない
+            notice, started, plan = (None, False, None) if left else self._auto_begin(skip=dropped)
             if notice is not None:
                 self._late_notice = {"id": self._next_serial(), **notice}
+        if plan is not None:
+            # 落とさなかった側にパスがあれば、ロックの外で読み直してから比べ始める(ADR-0261)。読めなければ後から出す知らせに入れる
+            notice, started = self._begin_after_read(plan)
+            if notice is not None:
+                with self._lock:
+                    self._late_notice = {"id": self._next_serial(), **notice}
         if started:
             self._session.gate_changed(self)
         self._changed()
@@ -3605,45 +3792,147 @@ class CompareApi(Api):
     # --- 実行(wx の _on_run と同じ順) ---
 
     def _run(self, form: Any) -> dict[str, Any]:
+        plan: _Reread | None = None
         with self._lock:
             self._take(form)
-            notice, started = self._begin()
-            result = self._reply(notice)
+            notice, started, plan = self._begin()
+            if plan is None:
+                result = self._reply(notice)
+        if plan is not None:
+            notice, started = self._begin_after_read(plan)  # ファイルから選んだ側を、ロックの外で読み直してから比べ始める(ADR-0261)
+            with self._lock:
+                result = self._reply(notice)
         if started:
             self._session.gate_changed(self)
         return result
 
-    def _auto_begin(self) -> tuple[dict[str, Any] | None, bool]:
-        """ロックの中で呼ぶ。入力を変えた後の自動の比較(ADR-0076 決定2)。返すのは (知らせ, 始めたか)。
+    def _auto_begin(self, *, skip: tuple[Side, ...] = ()) -> tuple[dict[str, Any] | None, bool, _Reread | None]:
+        """ロックの中で呼ぶ。入力を変えた後の自動の比較(ADR-0076 決定2)。返すのは (知らせ, 始めたか, 読み直しの予定)。
 
         「比較実行」を押せて、[gui] auto_compare がオンのときだけ、「比較実行」と同じ処理(_begin)で始める。
         設定は決めるたびに読む(設定の窓で変えると次の判断から効く。読めなければ始めない)。
+        skip はその操作で読んだばかりの側(読み直さない)。
         """
         if not self._can_run():
-            return None, False
+            return None, False, None
         if self._raw.options is None:
-            return None, False  # 単純比較の設定に誤りがある間は始めない(誤りは欄の帯に出ている)
+            return None, False, None  # 単純比較の設定に誤りがある間は始めない(誤りは欄の帯に出ている)
         where = self._where
         if not auto_compare_enabled(env=where["env"], platform=where["platform"], home=where["home"]):
-            return None, False
-        return self._begin()
+            return None, False, None
+        return self._begin(auto=True, skip=skip)
 
-    def _begin(self) -> tuple[dict[str, Any] | None, bool]:
-        """ロックの中で呼ぶ。「比較実行」の処理。返すのは (知らせ, 始めたか)。
+    def _begin(
+        self, *, auto: bool = False, skip: tuple[Side, ...] = ()
+    ) -> tuple[dict[str, Any] | None, bool, _Reread | None]:
+        """ロックの中で呼ぶ。「比較実行」の処理の前半。返すのは (知らせ, 始めたか, 読み直しの予定)。
 
         AI は呼ばない(「AI に送る」のボタンと自動送信だけが呼ぶ。ADR-0080 決定1)。門が取れなければ始めない。
+        ファイルから選んだ側(パスのある側。skip の側を除く)があれば、比べ始めずに読み直しの予定を返す(ADR-0261 決定1)。
+        読むのはロックを持たずにしたいので、呼んだ側がロックを出た後に _begin_after_read へ渡す(そこで入力が替わっていないかを確かめて比べ始める)。
+        貼り付けた側だけ(読む側が無い)なら、その場で比べ始める。
         """
         if not self._can_run():
-            return None, False
+            return None, False, None
         if self._raw.options is None:
             # 単純比較の設定に誤りがあれば比べない(誤りの文を知らせる。REQ-227 §11.3)
-            return self._notice("\n".join(self._raw.problems), RAW_OPTIONS_INVALID_TITLE), False
+            return self._notice("\n".join(self._raw.problems), RAW_OPTIONS_INVALID_TITLE), False, None
+        reading = tuple(side for side in SIDES if side not in skip and (src := self._sources[side]) is not None and src.path is not None)
+        if reading:
+            sources = {side: source for side in SIDES if (source := self._sources[side]) is not None}
+            return None, False, _Reread(sources, reading, auto)
+        return None, self._begin_now(), None
+
+    def _begin_now(self, *, reread: tuple[Side, ...] = (), retried: tuple[Side, ...] = ()) -> bool:
+        """ロックの中で呼ぶ。今の入力で比べ始める(_can_run と単純比較の設定は呼ぶ側が確かめた後)。始めたら True。
+
+        reread は読み直して替えた側、retried は区間の番号が無くなって「自動」に戻した側(空でなければ比べ直す回。_retry_auto_segment)。
+        """
         inp = self._current_input()
         assert inp is not None
         self._llm_notes = []
         # 新しく比較を始めたら「差分＋全文を送る」は外す(前の config のつもりで別の config を送らない。ADR-0158 決定1)
         self._full_text = False
-        return None, self._start(inp, build_request(inp), None, None, RUN_COMPARE)
+        return self._start(inp, build_request(inp), None, None, RUN_COMPARE, reread=reread, retried=retried)
+
+    @staticmethod
+    def _segment_gone(
+        inp: ScreenInput,
+        outcome: CompareOutcome | MultiCompareOutcome,
+        reread: tuple[Side, ...],
+        retried: tuple[Side, ...],
+    ) -> Side | None:
+        """読み直して替えた側で、選んでいた区間の番号が読み直した文に無くて、区間を選ぶ工程の誤りになったら、その側。違えば None。
+
+        「自動」に戻して比べ直した側(retried)は見ない(誤りは 1 回に 1 側しか返らないので、両側とも番号が無くなったときは側ごとに 1 回ずつ戻す)。ほかの誤り・読み直していない側・区間を「自動」にしていた側は見ない(ADR-0261 決定2)。
+        """
+        if not reread or not isinstance(outcome, CompareOutcome) or outcome.status != "error":
+            return None
+        error = outcome.error
+        if error is None or error.code != "selection_error":
+            return None
+        side = error.detail.get("side")
+        if side not in reread or side in retried or inp.segment(side) is None:
+            return None
+        return side
+
+    def _retry_auto_segment(self, side: Side, reread: tuple[Side, ...], retried: tuple[Side, ...]) -> bool:
+        """ロックの中で呼ぶ。その側の区間を「自動」に戻し、今の欄の入力で比べ直す(側ごとに 1 回まで)。始めたら True。
+
+        始められないとき(窓を閉じている途中・一括比較が走っている・単純比較の設定に誤り)は、区間を戻しただけで False
+        (呼んだ側が誤りの結果をそのまま出す。区間を戻したので、入力が比べたときと違う形になる)。
+        比べ直す前にファイルは読み直さない。自動で AI に送らない(_on_done が retried で見る)。
+        """
+        self._form[f"{side}_segment"] = 0
+        self._fill += 1
+        if self._closing or not self._can_run() or self._raw.options is None:
+            return False
+        return self._begin_now(reread=reread, retried=(*retried, side))
+
+    def _begin_after_read(self, plan: _Reread) -> tuple[dict[str, Any] | None, bool]:
+        """ロックの外で呼ぶ。読み直しの予定の側を read_file で読み(変更前、変更後の順。読む間はロックを持たない)、比べ始める。
+        返すのは (知らせ, 始めたか)。ADR-0261。
+
+        - 読んでいる間に入力が替わった(どちらかの側の入力が、予定に入れたものと同じものでなくなった)ときは、読んだ物を捨てて比べ始めない。
+          替わった後の入力は、替えた操作が自分で自動の比較を判断する(古い読みで上書きしない)
+        - 読めない側があれば(InputReadError)、何も替えず比べない。知らせは read_file の誤りの文の後ろに「ファイルを選び直してください」を添える。
+          自動の比較では、同じ側・同じパス・同じ誤りの知らせを続けて出さない(「比較実行」はいつも出す)
+        - 読めて中身(文と読み込みの知らせ)が前と同じ側は何も変えない。違う側は _replace_reread で替え、区間の選択は残す
+        - 窓を閉じている途中・ほかの比較が始まっている・一括比較が走っている・単純比較の設定に誤りができた・保存した結果を開いたときは比べ始めない
+        """
+        read: dict[Side, SideSource] = {}
+        failure: tuple[Side, Path, str] | None = None
+        for side in plan.sides:
+            path = plan.sources[side].path
+            assert path is not None
+            try:
+                read[side] = read_file(path)
+            except InputReadError as exc:
+                failure = (side, path, str(exc))
+                break
+        with self._lock:
+            if any(self._sources[side] is not plan.sources[side] for side in SIDES):
+                return None, False  # 読んでいる間に入力が替わった
+            for side in read:
+                self._reread_failed.pop(side, None)  # 読めた側は、読めなかった知らせの覚えを消す
+            if failure is not None:
+                if self._closing or self._opened is not None:
+                    return None, False
+                side, path, text = failure
+                if plan.auto and self._reread_failed.get(side) == (path, text):
+                    return None, False  # 自動の比較で、同じ読めない状態を続けて知らせない
+                self._reread_failed[side] = (path, text)
+                return self._notice(compare_reread_failed(text), COMPARE_READ_FAILED_TITLE), False
+            if not self._can_run() or self._raw.options is None:
+                return None, False
+            changed = tuple(
+                side
+                for side in plan.sides
+                if read[side].text != plan.sources[side].text or read[side].notes != plan.sources[side].notes
+            )
+            for side in changed:
+                self._replace_reread(side, read[side])
+            return None, self._begin_now(reread=changed)
 
     def _llm_plan(self) -> tuple[LlmPlan, LlmSettings] | str:
         """ロックの中で呼ぶ。LLM の設定を読んで送り方と設定を返す(作業フォルダの無視の注記は _llm_notes に置く)。
@@ -3859,6 +4148,8 @@ class CompareApi(Api):
         max_total_diffs: int | None = None,
         first_request: str | None = None,
         ask: _AskMeta | None = None,
+        reread: tuple[Side, ...] = (),
+        retried: tuple[Side, ...] = (),
     ) -> bool:
         """ロックの中で呼ぶ。門を取れたら比較を始めて True。kind は始めた理由(RUN_*)。
 
@@ -3869,6 +4160,8 @@ class CompareApi(Api):
         first_request は最初の依頼の文(ADR-0179 決定1)。送信前の確認の1回目なら確認と組で持ち、承認した2回目と自動送信で
         答えが届いたら窓に持つ。
         ask は表示中の差分への質問の持ち物(REQ-312。答えが届いたら対象と、組を選んで聞いた組を覚える)。
+        reread は読み直したら中身が変わっていた側(ADR-0261。比べ終わったら状態の行に文を出し、区間の番号が無くなったかを見る)。
+        retried は区間の番号が無くなって「自動」に戻した側(空でなければ比べ直した回。自動で AI に送らない。側ごとに 1 回まで)。
         """
         if not self._session.acquire(self):
             return False  # 一括比較が走っている
@@ -3881,6 +4174,8 @@ class CompareApi(Api):
         self._clear_follow_up()  # 比較し直すと、追加の質問のやり取りは消える(ADR-0081 決定5)
         if kind not in AI_ONLY_RUNS:
             self._reset_shown()  # 比べ直すと、画面が次に知らせるまで構造化比較のタブ・絞り込み無しとみなす(REQ-312 §2)
+            if kind != RUN_AUTO_SEND:
+                self._reread_note = None  # 読み直しの文は次の比較で消える(AI だけの回・自動送信は同じ結果を送るだけなので残す。ADR-0261 決定2)
         self._late_notice = None
         if kind not in AI_ONLY_RUNS:
             # 比べ直したら、設定を受けたときの帯(読み込みました・足しました)と「組の設定と違います」の帯は消す(REQ-361。
@@ -3898,7 +4193,19 @@ class CompareApi(Api):
             post=self._post,
             on_progress=self._on_progress,
             on_done=lambda outcome: self._on_done(
-                inp, request, outcome, plan, kind, settings, destination, full_text, max_total_diffs, first_request, ask
+                inp,
+                request,
+                outcome,
+                plan,
+                kind,
+                settings,
+                destination,
+                full_text,
+                max_total_diffs,
+                first_request,
+                ask,
+                reread=reread,
+                retried=retried,
             ),
             on_cancelled=self._on_cancelled,
             on_failed=self._on_failed,
@@ -3915,6 +4222,14 @@ class CompareApi(Api):
             self._status[0] = COMPARE_AI_PREPARING if kind == RUN_PREVIEW else COMPARE_AUTO_SENDING
         else:
             self._status[1] = ""
+        # 進み具合(REQ-398)。経過は _start ごとに 0 から数える。AI だけの回は % を出さず経過だけ足す
+        if kind == RUN_AUTO_SEND or kind in AI_ONLY_RUNS:
+            plain = self._status[0]
+            self._progress = _Progress(
+                _clock(), True, None, plain, compare_ai_progress(plain, COMPARE_ELAPSED_MARK)
+            )
+        else:
+            self._progress = _Progress(_clock(), llm is not None, 0)
         self._worker.start()
         return True
 
@@ -4044,11 +4359,20 @@ class CompareApi(Api):
             if self._run_kind != RUN_AUTO_SEND and self._run_kind not in AI_ONLY_RUNS:
                 # 自動送信の間は「AI に送っています」、「AI で解析」の間は _start で決めた文のまま(工程の名前を出さない)
                 self._status[0] = stage_label(stage)
+                progress = self._progress
+                if progress is not None:
+                    # % は工程に入った時点の値。done・知らない工程は None で、直前の値のまま(REQ-398 §2)
+                    percent = progress_percent(stage, with_llm=progress.with_llm)
+                    if percent is not None:
+                        progress.percent = percent
+                    progress.plain = self._status[0]
+                    progress.template = progress_status(stage, progress.percent or 0, COMPARE_ELAPSED_MARK)
         self._changed()
 
     def _finish(self) -> bool:
         """ロックの中で呼ぶ。門を返し、実行中でなくする。窓を閉じた後なら True(結果は捨てる)。"""
         self._worker = None
+        self._progress = None  # 結果・中止・誤りの文に替わった後は % も経過も出さない(REQ-398 §3)
         self._session.release(self)
         if self._closing:
             return True
@@ -4068,6 +4392,8 @@ class CompareApi(Api):
         max_total_diffs: int = DEFAULT_MAX_TOTAL_DIFFS,
         first_request: str | None = None,
         ask: _AskMeta | None = None,
+        reread: tuple[Side, ...] = (),
+        retried: tuple[Side, ...] = (),
     ) -> None:
         back: tuple[BatchOrigin, CompareRequest, CompareOutcome | MultiCompareOutcome] | None = None
         with self._lock:
@@ -4082,7 +4408,15 @@ class CompareApi(Api):
             if not self._finish():
                 # 一括比較の組から受け取った入力のまま比べ終わったら、結果を元の組の行へ返す(REQ-362)。送るのはロックの外
                 back = self._back_for(inp, request, outcome, kind)
-                if kind == RUN_AUTO_SEND and not is_current(inp, self._current_input()):
+                gone = self._segment_gone(inp, outcome, reread, retried)
+                restarted = gone is not None and self._retry_auto_segment(gone, reread, retried)
+                if reread and not restarted:
+                    self._reread_note = compare_reread_note(reread)  # 結果を出すとき、状態の行に続ける(ADR-0261 決定2)
+                if restarted:
+                    # 読み直した文で、選んでいた区間の番号が無くなった。誤りの結果は出さず、その側を「自動」に戻して 1 回だけ比べ直している
+                    # (前の結果は表示したまま。この比べ直しでは自動で AI に送らない。ADR-0261 決定2 / 判断の記録 2)
+                    back = None
+                elif kind == RUN_AUTO_SEND and not is_current(inp, self._current_input()):
                     pass  # 送っている間に入力を変えた。届いた答えは捨てる(保存の可否は _finish で見直した)
                 elif isinstance(outcome, MultiCompareOutcome):
                     self._first_full_text = {}  # まとめての比較の最初の解析では全文を送らない(ADR-0158 決定9)
@@ -4101,7 +4435,7 @@ class CompareApi(Api):
                     self._llm_holder = ask.holder if ask is not None else None
                     self._keep_thinking(_done_thought(thought, self._held_llm(outcome)), TARGET_ANALYSIS)
                     # 確かめた回は自動送信しない(ADR-0170 決定3)
-                    auto_send = kind == RUN_COMPARE and not check
+                    auto_send = kind == RUN_COMPARE and not check and not retried  # 比べ直した回は自動で送らない(ADR-0261)
                     self._done_multi(
                         inp,
                         request,
@@ -4173,7 +4507,7 @@ class CompareApi(Api):
                     elif check and attached is None:
                         # 差分が違うので使わなかった。★ 自動送信がオンでも、この比較の後には送らない(ADR-0170 決定3)
                         self._late_notice = self._ai_late_notice(COMPARE_HANDED_ANSWER_UNUSED, COMPARE_HANDED_ANSWER_TITLE)
-                    elif kind == RUN_COMPARE and not check:
+                    elif kind == RUN_COMPARE and not check and not retried:
                         self._auto_send()  # 比較の結果を先に出してから、裏で送る(自動送信の結果からは始めない)
         self._session.gate_changed(self)
         if back is not None:
@@ -4981,8 +5315,8 @@ class CompareApi(Api):
 
     # --- 比べない列(REQ-367 §3) ---
 
-    def _change_skip(self, columns: tuple[str, ...]) -> tuple[dict[str, Any] | None, bool]:
-        """ロックの中で呼ぶ。比べない列を columns にして、変わっていれば欄を変えたときと同じ扱いにする。返すのは (知らせ, 始めたか)。
+    def _change_skip(self, columns: tuple[str, ...]) -> tuple[dict[str, Any] | None, bool, _Reread | None]:
+        """ロックの中で呼ぶ。比べない列を columns にして、変わっていれば欄を変えたときと同じ扱いにする。返すのは (知らせ, 始めたか, 読み直しの予定)。
 
         自動の比較がオンなら比べ直す(_form_changed と同じ。オフなら「入力か設定を変えました」の状態の文のまま)。保存はしない。
         """
@@ -4995,10 +5329,11 @@ class CompareApi(Api):
             self._reset_shown()
         if self._settings_key() != previous:
             return self._auto_begin()
-        return None, False
+        return None, False, None
 
     def _skip_column(self, form: Any, name: Any) -> dict[str, Any]:
         started = False
+        plan: _Reread | None = None
         with self._lock:
             self._take(form)
             if not isinstance(name, str) or _SKIP_COLUMN_NAME.fullmatch(name) is None:
@@ -5008,14 +5343,20 @@ class CompareApi(Api):
                 return self._ok(skip_column="duplicate")
             if len(self._skip_columns) >= SKIP_COLUMN_MAX:
                 return self._ok(skip_column="full")
-            notice, started = self._change_skip((*self._skip_columns, upper))
-            result = self._ok(skip_column="added", **({"notice": notice} if notice is not None else {}))
+            notice, started, plan = self._change_skip((*self._skip_columns, upper))
+            if plan is None:
+                result = self._ok(skip_column="added", **({"notice": notice} if notice is not None else {}))
+        if plan is not None:
+            notice, started = self._begin_after_read(plan)  # ファイルから選んだ側を、ロックの外で読み直してから比べ始める(ADR-0261)
+            with self._lock:
+                result = self._ok(skip_column="added", **({"notice": notice} if notice is not None else {}))
         if started:
             self._session.gate_changed(self)
         return result
 
     def _unskip_column(self, form: Any, name: Any) -> dict[str, Any]:
         started = False
+        plan: _Reread | None = None
         with self._lock:
             self._take(form)
             if not isinstance(name, str) or _SKIP_COLUMN_NAME.fullmatch(name) is None:
@@ -5023,8 +5364,13 @@ class CompareApi(Api):
             upper = name.upper()
             if upper not in self._skip_columns:
                 return self._ok()
-            notice, started = self._change_skip(tuple(c for c in self._skip_columns if c != upper))
-            result = self._reply(notice)
+            notice, started, plan = self._change_skip(tuple(c for c in self._skip_columns if c != upper))
+            if plan is None:
+                result = self._reply(notice)
+        if plan is not None:
+            notice, started = self._begin_after_read(plan)
+            with self._lock:
+                result = self._reply(notice)
         if started:
             self._session.gate_changed(self)
         return result
@@ -5598,9 +5944,9 @@ class CompareApi(Api):
                 raise _BadRequest
             if isinstance(step, bool) or step not in (1, -1):
                 raise _BadRequest
-            if self._raw_mark_filter is not None:
-                # 印の列で絞っている間は、見えている差分の行の間だけで動く(REQ-391 §4)
-                return self._ok(row=find_visible_diff(rows, set(raw_hidden(rows, self._raw_mark_filter)), current, step))
+            if self._raw_filtering():
+                # 印の列・文字で絞っている間は、見えている差分の行の間だけで動く(REQ-391 §4・REQ-395 §4)
+                return self._ok(row=find_visible_diff(rows, set(self._raw_hidden_rows()), current, step))
             return self._ok(row=find_diff(rows, current, step))
 
     # --- 保存(ADR-0017。自動保存はしない) ---
