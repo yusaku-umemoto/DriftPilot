@@ -2,7 +2,7 @@
 
 [Back to the guide](README.md)
 
-The screenshots on this page were taken on a Mac with version 0.2.3 and the sample files in [`examples/`](../../examples/README.md). The Windows app looks the same inside the window.
+The screenshots on this page were taken on a Mac with version 0.2.12 and the sample files in [`examples/`](../../examples/README.md). The Windows app looks the same inside the window.
 
 - [Start the app](#start-the-app)
 - [1. Compare two files](#1-compare-two-files)
@@ -11,9 +11,10 @@ The screenshots on this page were taken on a Mac with version 0.2.3 and the samp
 - [4. Terminal logs with several commands](#4-terminal-logs-with-several-commands)
 - [5. AI analysis](#5-ai-analysis)
 - [6. Batch compare](#6-batch-compare)
-- [7. Save and export](#7-save-and-export)
-- [8. Settings](#8-settings)
-- [9. Update DriftPilot](#9-update-driftpilot)
+- [7. Log viewer](#7-log-viewer)
+- [8. Save and export](#8-save-and-export)
+- [9. Settings](#9-settings)
+- [10. Update DriftPilot](#10-update-driftpilot)
 
 ## Start the app
 
@@ -21,7 +22,7 @@ The screenshots on this page were taken on a Mac with version 0.2.3 and the samp
 - **Mac:** open `DriftPilot.app` from Applications. The first time, "cannot verify the developer" may appear: open **System Settings → Privacy & Security** and click **Open Anyway**.
 - **From source:** `driftpilot gui`.
 
-The app has three kinds of windows: the **compare window** (opens first), the **batch compare** window and the **settings** window. The AI area can also be moved to its own window.
+The app has four kinds of windows: the **compare window** (opens first), the **batch compare** window for whole folders, the **log viewer** for reading one log, and the **settings** window. The large buttons at the top right of the compare window open the batch compare window and the log viewer.
 
 ## 1. Compare two files
 
@@ -32,10 +33,13 @@ The app has three kinds of windows: the **compare window** (opens first), the **
    - **Paste…** — paste a config or a terminal log copied from your terminal.
    - **Drag and drop** — drop one or two files onto the window. When you drop two files, the older one (or the one named like `before` / `pre` / `old`) becomes **Before**.
 2. The number of lines and sections of each file appears on the right (`39 lines / 1 section`). **⇅** swaps Before and After.
-3. Click **Compare**. When both files are set, the comparison starts automatically (you can turn this off in **Settings… → Compare and automation**).
-4. The result appears in the tabs below, and the status line at the bottom shows the counts, for example `Differences found (Structured: 5 / Simple: 13)`.
+3. When both files are set, the comparison starts automatically (you can turn this off in **Settings… → Compare and automation**). Click **Compare** to compare again. The files are read again each time, so changes you made outside DriftPilot are included.
+4. While comparing, the status line at the bottom shows the progress and the elapsed time. **Cancel** stops it.
+5. The result appears in the tabs below, and the status line at the bottom shows the counts, for example `Differences found (Structured: 5 / Simple: 13)`.
 
-DriftPilot detects the device type from the content (Cisco family and Arista, FortiGate, Fujitsu Si-R) and shows it in **Compare settings**, for example `Auto (config, Cisco family / Arista), Both`.
+**Clear** removes the selected files, the result and the AI conversation, and returns to the start screen.
+
+DriftPilot detects the device type from the content (see [Supported devices](#supported-devices)) and shows it in **Compare settings**, for example `Auto (config, Cisco family / Arista), Both`.
 
 Files are read in UTF-8, UTF-16 or Shift_JIS. Text copied in odd forms is restored before comparing (RTF, HTML `<pre>`, line numbers or the same prefix on every line, a common indent, FortiGate lines wrapped by the terminal), and a note tells you when this happened.
 
@@ -51,27 +55,52 @@ Differences by meaning, one row per change:
 
 | Column | Meaning |
 |---|---|
-| **Operation** | Added / Removed / Changed |
+| **Operation** | `+` added, `−` removed, `~` changed |
 | **Category** | `interfaces`, `bgp`, `acls`, `global` (SNMP, NTP, logging …), `vendor_specific` and so on |
-| **Target** | The interface, ACL or neighbor that changed (for example `GigabitEthernet0/0/2`, `LAN-IN`) |
-| **Item** | The setting inside the target (for example `entries > 25`, `neighbors > 198.51.100.1`) |
+| **Target / item** | The interface, ACL or neighbor that changed, and the setting inside it (for example `GigabitEthernet0/0/2`, `LAN-IN › entries > 25`) |
 | **Before** / **After** | The value before and after the change. An empty cell means "not set". |
 
 - The chips above the table (**All 5**, **global 2**, **acls 1** …) filter by category.
-- Select a row to see the full values under the table.
+- **▼** in a column header filters by the values in that column, like a filter in Excel. **Clear filters** puts everything back.
+- Click a header to sort. Drag the edge of a header to change the width, or double-click it to fit the content.
+- Right-click a row to:
+  - **Show the original line in the Simple compare tab**
+  - **Hide the same change** / **Show only the same change** — useful when the same change appears on many interfaces. **Show all** puts them back.
+  - **Do not compare this column in this window** (when show output is compared as a table)
+
+Filters and hidden rows change only what you see. The result, saved files and exports stay the same.
 
 ### Simple compare
 
 The familiar side-by-side, line-by-line diff (see the first screenshot).
 
 - **Show differences only** folds unchanged lines (`… 14 lines omitted`).
+- **Filter by text** shows only the lines that contain the text (upper and lower case are the same). **▼** in the mark column filters by added, removed, changed and so on.
 - **Previous difference** / **Next difference** jump between changes.
-- Added lines are marked `+`, removed lines `-`. Select a row to see both lines in full in the boxes below the table, with the changed characters marked.
+- Added lines are marked `+`, removed lines `-`, partly changed lines `~`. Select a row to see both lines in full in the boxes below the table, with the changed characters marked.
 - Use this tab to check exact text, such as password lines, which the structured compare shows only as "configured".
+- For a terminal log, the command line that starts with the prompt (for example `edge-rtr-01#show running-config`) is shown at the top.
+
+Timestamps and counters that change every time can be turned into rules with a **right-click**:
+
+| Right-click menu | What it does |
+|---|---|
+| **Remove the selected text with a regular expression…** | Asks the AI to write the expression. The lines are masked, and you confirm before they are sent. |
+| **Make the selected text a replacement rule as is** | Replaces the selected text before comparing |
+| **Make a replacement rule with the numbers in the selected text as \d+** | Makes places that differ only in numbers equal |
+| **Make this line a rule for lines to ignore** | Does not compare lines like this one |
+| **Show the rules that apply to this line** | Shows which rules matched |
+| **Ask AI about this difference** | Lets you ask a question in the AI area |
+
+When there are rules, **Active rules** appears above the table. Open it to see how many lines each rule matched and to turn rules on or off.
 
 ### Lines not structured
 
 Lines that the structured compare could not read, counted as `(Before 0 / After 0)`. They are still compared in the simple compare, so nothing is dropped silently. If many lines appear here, the device type may be wrong: check **Compare settings**.
+
+### Find text in a table
+
+Press **Ctrl+F** (**⌘F** on a Mac) to open the find row above the table. It searches the rows shown in the current tab and marks the matches. **Enter** goes to the next match, **Shift+Enter** to the previous one, and **Esc** closes it.
 
 ## 3. Change the compare settings
 
@@ -81,39 +110,60 @@ Click **Change** next to **Compare settings** (see the screenshot above):
 |---|---|
 | **Compare mode** | **Both** (default) / **Structured** / **Simple** |
 | **Type** | **Auto** (default) / config / show |
-| **Device type** | **Auto** (default), Cisco family and Arista, FortiGate (`fortinet`), Fujitsu Si-R (`fujitsu_sir`). For `show` output, type the platform name (for example `cisco_ios`). |
+| **Device type** | **Auto** (default) or one of the [supported devices](#supported-devices). For `show` output, type the platform name (for example `cisco_ios`). |
 | **show command** | For `show` output, the exact command (for example `show ip interface brief`). With a device type and a show command, the output is compared as a table. |
-| **Simple comparison settings** | Ignore lines that match a regular expression, replace text before comparing, ignore spaces / blank lines / case, detect moved lines, and the diff algorithm. The defaults are in **Settings… → Simple comparison**. |
+| **Simple comparison settings for this window only** | Ignore lines that match a regular expression, replace text before comparing, ignore spaces / blank lines / case, detect moved lines, and the diff algorithm. They are discarded when the window closes. **Add to the always-applied settings** keeps them (see [Simple comparison](#simple-comparison)). |
+
+### Supported devices
+
+| Device type | Devices |
+|---|---|
+| **Cisco family / Arista** | Indented configs: Cisco IOS, IOS-XE, NX-OS, IOS-XR and ASA, Arista EOS, HPE Aruba (AOS-Switch, AOS-CX), Huawei VRP, NEC IX, Allied Telesis AW+ and others |
+| **FortiGate** | FortiGate, FortiSwitch |
+| **Si-R** | Fujitsu Si-R |
+| **Yamaha RTX** | Yamaha RTX |
+| **Juniper Junos** | Junos, in the brace form or the `set` form |
+| **Palo Alto PAN-OS** | PAN-OS, in the XML, `set` or brace form |
+| **Check Point Gaia** | `show configuration` of Gaia |
+| **F5 BIG-IP** | tmsh configs of BIG-IP |
+
+How much of a config can be read by meaning depends on the device. Lines that could not be read appear in **Lines not structured** and are compared in the simple compare. Devices that are not in this table can still be compared line by line.
 
 ## 4. Terminal logs with several commands
 
 <img src="../images/guide-multi-en.png" alt="Two terminal logs compared: the Command pairs list on the left and the All command results tab in the middle" width="800">
 
-When a file is a terminal log with several commands (for example a saved SSH session with `show ip interface brief` and `show running-config`), DriftPilot finds the device prompt (such as `edge-rtr-01#`) and splits the log into one section per command. The line count shows it: `9 lines / 2 sections`.
+When a file is a terminal log with several commands (for example a saved SSH session with `show ip interface brief` and `show running-config`), DriftPilot finds the device prompt (such as `edge-rtr-01#`) and splits the log into one section per command. The line count shows it: `32 lines / 3 sections`.
 
 - **Command pairs** (left) lists each command that appears on both sides, with its status and number of differences. Commands are paired by name, in order.
 - **All command results** shows every difference of every pair in one table, with the command in the first column. Select a pair on the left to see only that pair in the other tabs.
 - **Select sections** (top) lets you compare just one section of each file instead (**Auto** compares all pairs).
 - **Choose partner…** pairs a command with another section by hand (for example when the same command was typed twice, or `show run | section bgp` against `show run`). **Unpair** separates a pair. Only the changed pair is compared again.
 - Sections that are error output from a mistyped command (`% Invalid input detected`, Si-R `<ERROR> … : Unknown command` and so on) are listed as **Error output (not compared)** and are not paired or sent to the AI.
-- The checkboxes on the left choose which pairs are sent to the AI (**Select or clear all**); the count appears as **Pairs to send: 2 / 2**.
+- When the next command was typed before the prompt came back and two commands ended up on one line (`edge-rtr-01#ter len 0 show run`), DriftPilot reads it as the output of `show run` and tells you so. This applies only when a command that sets the terminal output (such as `terminal length`) is followed by a command such as `show`.
+- The checkboxes on the left choose which pairs are sent to the AI (the checkbox in the header selects or clears all); the count appears as **Pairs to send: 3 / 3**.
+- Right-click a pair and choose **Exclude this section from the comparison** to leave it out.
 - A log that contains several devices can be split into one file per device with **Split by device and open in Batch compare…**. You choose the output folder; the batch window opens with the pairs, and the comparison starts when you click **Run**.
 
 ## 5. AI analysis
 
 You need an AI profile first ([Settings → AI profiles](#ai-profiles)).
 
-1. After comparing, choose an **AI profile** and a **Prompt** at the bottom of the AI area on the right.
-2. Click **Analyze with AI**.
-3. **Confirm what will be sent to AI** always appears first:
+There are two ways to ask:
+
+- **The preset question:** choose an **AI profile** and a **Prompt** at the bottom of the AI area on the right, then click **Analyze with preset question**. The AI explains the key points and the impact, for example.
+- **Your own question:** type it in the box (Shift+Enter to send, Enter for a new line). The arrow button at the bottom right of the box also sends it. The AI looks only at the differences in the tab shown now. Rows hidden by a filter are not sent. **Question target** shows what you are asking about.
+
+In both cases **Confirm what will be sent to AI** appears first:
 
 <img src="../images/guide-ai-confirm-en.png" alt="The Confirm what will be sent to AI dialog, with editable instructions and the masked differences, where SNMP community names are shown as secret markers" width="800">
 
-   - **Instructions (editable)** — the prompt. You can change it for this send only; **Reset** puts it back.
-   - **Differences (masked, read only)** — exactly what will be sent. In the example, the SNMP community names became `<secret:1>` and `<secret:2>`.
-   - The first line tells you how many differences are sent (`Sending 5 of 5 differences`).
-   - Click **Send** or **Don't send**.
-4. The answer appears in the AI area. Type a follow-up question in the box below it (Shift+Enter to send, Enter for a new line). You can also send it with the arrow button at the bottom right of the box.
+- **Instructions (editable)** — the prompt. You can change it for this send only; **Reset** puts it back.
+- **Differences (masked, read only)** — exactly what will be sent. In the example, the SNMP community names became `<secret:1>` and `<secret:2>`.
+- The first line tells you how many differences are sent (`Sending 5 of 5 differences`).
+- Click **Send** or **Don't send**.
+
+The answer appears in the AI area. You can go on asking in the box below it.
 
 What DriftPilot does before sending:
 
@@ -127,8 +177,9 @@ Built-in prompts: **Key points and impact** (default), **Incident investigation*
 Other options:
 
 - **Send differences + full text** also sends both files (masked). More kinds of secret may be involved, so it is off by default.
-- **Send to the AI automatically after comparing** (Settings → Compare and automation) skips the confirmation. It is off by default.
-- **↗** opens the AI area in a separate window, so the result can use the whole width.
+- **Send to the AI automatically after comparing** (Settings → Compare and automation) skips the confirmation for the preset question. It is off by default. Your own questions are always confirmed, even when this is on.
+- **»** hides the AI area and **↗** opens it in a separate window, so the result can use the whole width.
+- If PartsPilot is installed, you can speak instead of typing with the microphone button in the box (see [Voice input](#voice-input)).
 - The number of differences sent is limited (100 per pair and 1,000 in total by default; Settings → Compare and automation).
 - The length of the text sent is also limited (600,000 characters by default; the full text of **Send differences + full text** can be up to this value minus 50,000 characters; Settings → Compare and automation). If the text is longer, DriftPilot does not send part of it and tells you nothing was sent.
 
@@ -136,7 +187,7 @@ Other options:
 
 <img src="../images/gui-batch-en.png" alt="The batch compare window comparing three device pairs: Fujitsu Si-R, Cisco and FortiGate" width="800">
 
-Open it with **Batch compare…** in the compare window.
+Open it with **Batch compare…** at the top right of the compare window.
 
 1. Choose a **Before folder** and an **After folder** with **Browse…** (or drop folders or files onto the window), or **Open…** a pair file (YAML) that you saved before. Files with exactly the same name are paired.
 2. Each pair gets a row with its **Device type**, detected automatically for each file (`Auto: Si-R`, `Auto: Cisco`, `Auto: FortiGate`). You can change it per pair from the drop-down.
@@ -147,14 +198,30 @@ Open it with **Batch compare…** in the compare window.
 4. Uncheck pairs you do not want to compare. **Pair settings…** / **All pairs settings…** change the compare settings of one pair or of all pairs. **Unpair** separates a pair. **Rebuild pairs** pairs the folders again.
 5. Click **Run (3 pairs)**. **Cancel** stops after the current pair.
 6. The table shows each pair's **Status** and counts (**Structured differences**, **Simple differences**, **Unparsed lines**). The **Pairs with differences** tab shows only the pairs that changed. The status line shows the totals (`No differences 0 / Differences found 3 / Needs selection 0 / Failed 0`).
-7. Double-click a pair (or select it and click **Open in compare window**) to look at it in detail and to ask the AI follow-up questions.
+7. Double-click a pair (or select it and click **Open in compare window**) to look at it in detail and to ask the AI follow-up questions. If you compare again there, the new result also goes back to the row in the batch window.
+8. Right-click a pair for **Compare this pair again** and **Choose the device type and compare again…**.
 
 AI in the batch window:
 
-- Choose the **AI profile** and **Prompt**, then **Review contents…** to see what would be sent for all pairs, or **Analyze with AI** to send after one confirmation list.
+- Choose the **AI profile** and **Prompt**, then **Review contents…** to see what would be sent for all pairs, or **Analyze with preset question** to send after one confirmation. You can edit the instructions in the confirmation for this send only.
 - The answer's key points appear in the **AI key points** column.
 
-## 7. Save and export
+## 7. Log viewer
+
+<img src="../images/guide-log-viewer-en.png" alt="The log viewer showing a log of two devices, split into a device list, a command list and the output" width="800">
+
+This window splits one log by device and by command so that you can read it. Open it with **Log viewer…** at the top right of the compare window. Use it when you have only one file, or when you want to look inside a long log.
+
+1. Load a log with **Open…** or **Paste…**, or drop a file onto the window.
+2. Choose a device at the top left and a command at the bottom left. The output appears in the middle. Sections from mistyped commands are marked **Error output**.
+3. **Find** (**Ctrl+F**, or **⌘F** on a Mac) searches the output. **Copy output** and **Copy with the command line** copy it.
+4. **Write one file per device…** splits the log into one file for each device.
+
+Up to this point everything stays on your computer and nothing is sent.
+
+**Ask the AI** on the right answers questions about the log. The checkboxes with the **AI** mark choose which devices and commands are sent (with no checks, the section shown is sent). Secret values are masked with the same rules as in the compare window, and you confirm before every send.
+
+## 8. Save and export
 
 | Button | What it does |
 |---|---|
@@ -166,13 +233,13 @@ AI in the batch window:
 
 Files are never overwritten.
 
-## 8. Settings
+## 9. Settings
 
 Open with **Settings…**. The badge at the top right tells you whether AI analysis is ready (for example **No API key** or **AI analysis is available**).
 
 ### AI profiles
 
-<img src="../images/guide-settings-ai-en.png" alt="The AI profiles tab of the settings window, with the model gpt-4o-mini and no API key set yet" width="800">
+<img src="../images/guide-settings-ai-en.png" alt="The AI profiles tab of the settings window, with the model, the base URL and where the API key is read from" width="800">
 
 Where AI requests are sent. You can keep several profiles (for example one for a cloud service and one for a local AI) and switch between them.
 
@@ -182,6 +249,8 @@ Where AI requests are sent. You can keep several profiles (for example one for a
 4. Under **API key for this profile**, paste the key and click **Save to key store** (Mac Keychain or Windows Credential Manager). **Sources (higher is preferred)** shows where the key is read from: the environment variable `DRIFTPILOT_LLM_API_KEY` (or `DRIFTPILOT_LLM_API_KEY_` + the name you enter in **Environment variable name**, for this profile only), the key store, or the settings file.
 5. **AI connection test** sends one short fixed text to check the connection (a very small charge may apply).
 6. **Use this profile** makes it the one in use (marked **In use**).
+
+When you choose Codex CLI or Claude Code CLI, DriftPilot starts it with options that turn off features such as opening files, running commands and searching the web. The AI answers from the text DriftPilot gives it and its own knowledge.
 
 **Export profiles…** / **Import profiles…** move profiles between computers (API keys are not included). **Open folder** opens the settings folder.
 
@@ -195,13 +264,22 @@ Where AI requests are sent. You can keep several profiles (for example one for a
 
 ### Compare and automation
 
+<img src="../images/guide-settings-auto-en.png" alt="The Compare and automation tab with automatic compare, automatic sending, the character and the limits on what is sent to the AI" width="800">
+
 Automatic compare when both files are set, automatic sending to the AI after comparing (off by default), the character (Mirarin) in the window, the limits on how many differences are sent (per pair and in total), and the limit on the length of the text sent to the AI.
 
 **Maximum characters sent to the AI** is counted in characters. The default is 600,000 (an integer from 100,000 to 2,000,000). The full text of **Send differences + full text** can be up to this value minus 50,000 characters. Longer text costs more and takes longer per request; lower this if the AI refuses because the text is too long. After you click **Save**, the new value applies from the next text sent.
 
 ### Simple comparison
 
-The defaults of the simple-compare options (ignore lines, replacements, spaces, blank lines, case, moved lines, algorithm). They apply to new comparisons in the app; the command line does not read them.
+<img src="../images/guide-settings-raw-en.png" alt="The Simple comparison tab with the always-applied settings: lines to ignore, replacements, spaces and so on" width="800">
+
+The **always-applied simple comparison settings**: lines to ignore, replacements, spaces, blank lines, case, moved lines and the algorithm. Saving applies them to open compare windows at once. The command line does not read them.
+
+- **Add from an example…** has common expressions for times, elapsed times, uptime and so on.
+- With **Ask AI for a rule…**, you paste the lines you want to make equal and the AI writes the regular expression. The lines are masked, and you confirm before they are sent. You see the result on your lines before you add it.
+- **How to write regular expressions** is a short explanation.
+- Replacements also apply to the values when show output is compared as a table.
 
 ### Settings file
 
@@ -214,11 +292,15 @@ Extra masked words, creating the settings file (`config.toml`), and diagnostics 
 - **Screen colors:** **Match system settings** / **Light mode** / **Dark mode**.
 - **Language:** **English** / **日本語** / **Match system setting**. Click **Save** and restart DriftPilot to apply. The language also changes the command line and the AI's answers.
 
+### Voice input
+
+If PartsPilot (another app in the Pilot series) is installed, you can speak into the AI box. Here you choose whether to use it, how the button works, and where PartsPilot is. **Correct with an LLM using the context** (off by default) sends what you said, together with the conversation so far, to the AI you are talking to, and corrects it.
+
 ### Update
 
 <img src="../images/guide-settings-update-en.png" alt="The Update tab with the current version, Check for updates, and the automatic update check option" width="800">
 
-See [Update DriftPilot](#9-update-driftpilot).
+See [Update DriftPilot](#10-update-driftpilot).
 
 ### Where settings are stored
 
@@ -226,7 +308,7 @@ See [Update DriftPilot](#9-update-driftpilot).
 - **Mac:** `~/Library/Application Support/DriftPilot/`.
 - **API keys:** Windows Credential Manager or the Mac Keychain. **Delete…** in the AI profiles tab removes them.
 
-## 9. Update DriftPilot
+## 10. Update DriftPilot
 
 **Settings… → Update → Check for updates.** If a new version exists, click **Update**: DriftPilot downloads it, checks its signature, closes, replaces itself and opens the new version. Your settings and API keys stay.
 

@@ -16,6 +16,7 @@ The command line does everything the app does except the windows: compare two fi
 - [Batch compare (folders and manifests)](#batch-compare-folders-and-manifests)
 - [AI analysis](#ai-analysis)
 - [Other commands](#other-commands)
+- [Call it from other software (pilot-call)](#call-it-from-other-software-pilot-call)
 - [Language](#language)
 - [Recipes](#recipes)
 
@@ -39,9 +40,9 @@ alias driftpilot=/Applications/DriftPilot.app/Contents/MacOS/driftpilot-cli
 .\driftpilot-cli.exe compare before.cfg after.cfg
 ```
 
-`driftpilot --help` lists all commands. `driftpilot <command> --help` shows every option of one command. `driftpilot --version` prints the version (`driftpilot 0.2.3`).
+`driftpilot --help` lists all commands. `driftpilot <command> --help` shows every option of one command. `driftpilot --version` prints the version (`driftpilot 0.2.12`).
 
-All the examples on this page use the sample files in [`examples/`](../../examples/README.md) and were run with version 0.2.3. The outputs are copied from real runs (long lines are shortened with `…`).
+All the examples on this page use the sample files in [`examples/`](../../examples/README.md) and were run with version 0.2.12. The outputs are copied from real runs (long lines are shortened with `…`).
 
 ## Quick reference (for scripts and AI agents)
 
@@ -55,7 +56,7 @@ All the examples on this page use the sample files in [`examples/`](../../exampl
 | Network | None, unless you pass `--llm` (AI analysis) or run `llm-check`. `--llm-dry-run` never sends. |
 | Files | Nothing is written unless you pass `--save`, `--output`, `--summary`, `--write-manifest` or `--output` of the table commands. Existing files are **never overwritten**; the command stops with exit code 2 instead. A `--save DIR` folder must already exist. |
 | Input | Files only; standard input (`-`) is not supported. UTF-8 (with or without BOM), UTF-16 with BOM and Shift_JIS (cp932) are read. Text copied in odd forms is restored before comparing: RTF, HTML `<pre>`, line numbers or the same prefix on every line, a common indent, and FortiGate lines wrapped by the terminal. A warning tells you when this happened. |
-| Default comparison | `--mode both` (structured + simple), `--kind config`, Cisco-family parser. Use `--platform auto` to detect FortiGate / Si-R. |
+| Default comparison | `--mode both` (structured + simple), `--kind config`, Cisco-family parser. Use `--platform auto` to detect FortiGate, Si-R and the others. |
 | Secrets in results | Text and JSON results and saved files contain the original values, including passwords. Treat them like the configs. Only what is sent to the AI is masked. |
 
 Minimal commands:
@@ -77,11 +78,11 @@ Output (exit code 1, differences found):
 
 ```text
 == structured ==
-[added] acls LAN-IN / entries > 25: None -> {'seq': 25, 'text': 'permit tcp 192.0.2.0 0.0.0.255 any eq 22'}
-[added] bgp / neighbors > 198.51.100.1: None -> {'kind': 'address', 'remote_as': 64501, 'peer_group': None, 'description': 'ISP-B', …, 'password_configured': True, 'options': []}
-[added] global / snmp > communities: None -> {'name': 'Example-RO-2026', 'access': 'RO', 'acl': None, 'view': None}
-[removed] global / snmp > communities: {'name': 'Example-RO-2025', 'access': 'RO', 'acl': None, 'view': None} -> None
-[added] interfaces GigabitEthernet0/0/2: None -> {'type': 'routed', 'parent_interface': None, 'description': 'Uplink to ISP-B', 'shutdown': False, 'vrf': None, 'ip_address': IPv4Interface('198.51.100.2/30'), …}
+[added] acls LAN-IN / entries > 25: (not set) -> seq: 25, text: permit tcp 192.0.2.0 0.0.0.255 any eq 22
+[added] bgp / neighbors > 198.51.100.1: (not set) -> kind: address, remote_as: 64501, description: ISP-B, password_configured: true
+[added] global / snmp > communities: (not set) -> name: Example-RO-2026, access: RO
+[removed] global / snmp > communities: name: Example-RO-2025, access: RO -> (not set)
+[added] interfaces GigabitEthernet0/0/2: (not set) -> type: routed, description: Uplink to ISP-B, ip_address: 198.51.100.2/30
 Lines that could not be structured: Before 0 / After 0
 == raw ==
 + 18: interface GigabitEthernet0/0/2
@@ -99,12 +100,12 @@ Lines that could not be structured: Before 0 / After 0
 + 41: snmp-server community Example-RO-2026 RO
 Enabled rules: none
 == segmentation ==
-Before: cisco/before.cfg  Prompt: none (not split) (none)
+Before: cisco/before.cfg  Prompt: none (no prompt was found, so the file was not split) (none)
   * 1. (unknown command)  39 lines
-After: cisco/after.cfg  Prompt: none (not split) (none)
+After: cisco/after.cfg  Prompt: none (no prompt was found, so the file was not split) (none)
   * 1. (unknown command)  48 lines
 Check for defaults: Before Unknown / After Unknown
-Note: Unknown retrieval command: cannot tell whether Before and After are a normal version or a version with defaults
+Note: Unknown retrieval command: it is not known whether Before and After are a normal version or a version with defaults
 ```
 
 Comparing a file with itself prints `No differences` under `== structured ==` and returns exit code 0.
@@ -132,10 +133,15 @@ Options of `compare`:
 
 | `--platform` | Parser | Use it for |
 |---|---|---|
-| (not given) | Cisco family (indented configs) | Cisco IOS / IOS-XE / NX-OS-style, Arista EOS and other indented configs |
+| (not given) | Cisco family (indented configs) | Indented configs: Cisco IOS, IOS-XE, NX-OS, IOS-XR and ASA, Arista EOS, HPE Aruba, Huawei VRP, NEC IX, Allied Telesis AW+ and others |
 | `auto` | Decided from the content | Mixed devices, or when you do not know. Prints `Device type: Auto (FortiGate)` and so on. |
-| `fortinet` | FortiGate | `show full-configuration` / `show` output of FortiOS |
+| `fortinet` | FortiGate | `show full-configuration` / `show` output of FortiOS (also FortiSwitch) |
 | `fujitsu_sir` | Flat config | Fujitsu Si-R |
+| `yamaha` | Yamaha config | Yamaha RTX |
+| `juniper_junos` | Junos tree | Juniper Junos (brace form or `set` form) |
+| `paloalto_panos` | PAN-OS tree | Palo Alto PAN-OS (XML, `set` or brace form) |
+| `checkpoint_gaia` | Gaia `set` lines | `show configuration` of Check Point Gaia |
+| `f5_bigip` | tmsh config | F5 BIG-IP |
 | an ntc-templates name such as `cisco_ios` | show tables | Only for show output, together with `--kind show --show-command …` |
 
 ```bash
@@ -145,8 +151,8 @@ driftpilot compare fortigate/before.conf fortigate/after.conf --platform auto --
 ```text
 Device type: Auto (FortiGate)
 == structured ==
-[added] vendor_specific / fortinet > firewall > policies > 1 > service: None -> 'HTTP'
-[changed] vendor_specific / fortinet > interfaces > port1 > allowaccess: ['ping', 'https'] -> ['ping', 'https', 'ssh']
+[added] vendor_specific / fortinet > firewall > policies > 1 > service: (not set) -> HTTP
+[changed] vendor_specific / fortinet > interfaces > port1 > allowaccess: ping, https -> ping, https, ssh
 Lines that could not be structured: Before 0 / After 0
 …
 ```
@@ -158,12 +164,12 @@ driftpilot compare fujitsu-sir/before.txt fujitsu-sir/after.txt --platform auto 
 ```text
 Device type: Auto (Si-R)
 == structured ==
-[added] interfaces lan 2: None -> {'type': 'svi', …, 'ip_address': IPv4Interface('198.51.100.6/30'), …}
-[added] vendor_specific / fujitsu_sir > interfaces > lan 2: None -> {'ip_broadcast_type': 3, …}
+[added] interfaces lan 2: (not set) -> type: svi, ip_address: 198.51.100.6/30
+[added] vendor_specific / fujitsu_sir > interfaces > lan 2: (not set) -> ip_broadcast_type: 3
 …
 ```
 
-Without `--platform auto` (or `fortinet` / `fujitsu_sir`), FortiGate and Si-R files are read with the Cisco-family parser and the structured result is not meaningful. When in doubt, pass `--platform auto`.
+Without `--platform`, files of FortiGate, Si-R and other devices are also read with the Cisco-family parser and the structured result is not meaningful. When in doubt, pass `--platform auto`.
 
 ## Read the text output
 
@@ -171,9 +177,9 @@ The text output has up to four blocks:
 
 | Block | Content |
 |---|---|
-| `== structured ==` | One line per change: `[operation] category target / item: before -> after`. Operations are `added`, `removed` and `changed`. `None` means "not set". Lines like `Lines that could not be structured: Before 0 / After 0` show how many lines the parser could not read (they are still in the simple compare). |
+| `== structured ==` | One line per change: `[operation] category target / item: before -> after`. Operations are `added`, `removed` and `changed`. A missing value is shown as `(not set)`. Lines like `Lines that could not be structured: Before 0 / After 0` show how many lines the parser could not read (they are still in the simple compare). |
 | `== raw ==` | The line-by-line differences: `+ N: text` (added, line N of After), `- N: text` (removed, line N of Before). With `--detect-moves`, moved blocks are shown as moved. |
-| `== segmentation ==` | How each file was split. `*` marks the part that was compared. `Prompt:` is the device prompt that DriftPilot found (`none (not split)` for a plain config). |
+| `== segmentation ==` | How each file was split. `*` marks the part that was compared. `Prompt:` is the device prompt that DriftPilot found (`none (no prompt was found, so the file was not split)` for a plain config). |
 | Notes | `Check for defaults` tells whether each file looks like a normal config or one with default values (`show running-config all` / `full-configuration`), which helps avoid comparing two different kinds. |
 
 ## JSON output and saved results
@@ -209,7 +215,7 @@ driftpilot compare before.cfg after.cfg --platform auto --format json \
 ```bash
 mkdir -p results
 driftpilot compare before.cfg after.cfg --save results/
-# Note (standard error): the comparison result was saved to results/20261113-190143_compare.json. …
+# Note (standard error): the comparison result was saved to results/20261203-221448_compare.json. …
 ```
 
 ## Simple-compare options
@@ -238,11 +244,11 @@ driftpilot compare before.cfg after.cfg --mode raw \
 == raw ==
 + 18: interface GigabitEthernet0/0/2
 …
-Simple comparison settings: Ignore lines: 1
+Simple comparison settings: Ignore lines: 1, Replacements: 1, Ignore trailing whitespace
 Ignored lines: Before 1, After 2. Lines treated as equal: 0 pairs
 ```
 
-The defaults that you set in the app (**Settings… → Simple comparison**) are **not** used by the command line; pass the options each time.
+The always-applied settings of the app (**Settings… → Simple comparison**) are **not** used by the command line; pass the options each time.
 
 ## Terminal logs with several commands
 
@@ -251,54 +257,57 @@ A terminal log (a saved SSH session) often contains several commands. DriftPilot
 ```text
 edge-rtr-01#show ip interface brief
 Interface              IP-Address      OK? Method Status                Protocol
-GigabitEthernet0/0/2   unassigned      YES unset  administratively down down
+GigabitEthernet0/0/0   192.0.2.1       YES NVRAM  up                    up
+GigabitEthernet0/0/1   198.51.100.1    YES NVRAM  up                    up
+edge-rtr-01#show ip ospf neighbor
 …
-edge-rtr-01#show running-config | section snmp
-snmp-server community Example-RO-2025 RO
+edge-rtr-01#show running-config
 …
 ```
 
 If you compare two such logs without choosing, the command stops with exit code **3** and lists the parts:
 
 ```bash
-driftpilot compare before.log after.log
+driftpilot compare logs/before.log logs/after.log
 ```
 
 ```text
 Error: There are multiple segments. Choose one with --before-segment / --after-segment or similar
 == segmentation ==
-Before has 2 segments. Please select one:
-Before: before.log  Prompt: 'edge-rtr-01#' (auto)
-    1. show ip interface brief  4 lines
-    2. show running-config | section snmp  2 lines
+Before has 3 segments. Choose the segment to compare with --before-segment, --after-segment, or similar:
+Before: logs/before.log  Prompt: 'edge-rtr-01#' (auto)
+    1. show ip interface brief  3 lines
+    2. show ip ospf neighbor  3 lines
+    3. show running-config  19 lines
 …
 ```
 
 Choose one part on each side, by number or by part of the command:
 
 ```bash
-driftpilot compare before.log after.log --before-segment 2 --after-segment 2
-driftpilot compare before.log after.log --before-command "section snmp" --after-command "section snmp"
+driftpilot compare logs/before.log logs/after.log --before-segment 3 --after-segment 3
+driftpilot compare logs/before.log logs/after.log --before-command "running-config" --after-command "running-config"
 ```
 
-Or compare every command at once. Parts are paired by command; configuration commands (such as `show running-config`) are compared as configs and the others as show output:
+Or compare every command at once. Parts are paired by command; configuration commands (such as `show running-config`) are compared as configs and the others as show output. With a platform name in `--platform` (for example `cisco_ios`), show output that can be read is compared as a table; without it, line by line:
 
 ```bash
-driftpilot compare before.log after.log --all-segments
+driftpilot compare logs/before.log logs/after.log --all-segments --platform cisco_ios
 ```
 
 ```text
 === 1. show ip interface brief (Before segment 1 / After segment 1) ===
 == show structured ==
-Fell back to the raw comparison: The platform and the command are not specified
-== raw ==
-- 4: GigabitEthernet0/0/2   unassigned      YES unset  administratively down down
-+ 4: GigabitEthernet0/0/2   198.51.100.2    YES manual up                    up
+[changed] GigabitEthernet0/0/1: status: 'up' -> 'down', proto: 'up' -> 'down'
 …
-=== 2. show running-config | section snmp (Before segment 2 / After segment 2) ===
+=== 2. show ip ospf neighbor (Before segment 2 / After segment 2) ===
+== show structured ==
+[changed] 192.0.2.254: state: 'FULL/DR' -> 'FULL/BDR'
+…
+=== 3. show running-config (Before segment 3 / After segment 3) ===
 == structured ==
-[added] global / snmp > communities: None -> {'name': 'Example-RO-2026', …}
-[removed] global / snmp > communities: {'name': 'Example-RO-2025', …} -> None
+[added] global / ntp_servers: (not set) -> 203.0.113.20
+[removed] global / ntp_servers: 203.0.113.10 -> (not set)
 …
 ```
 
@@ -313,17 +322,17 @@ Fell back to the raw comparison: The platform and the command are not specified
 For `show` output, DriftPilot can read the output into a table with [ntc-templates](https://github.com/networktocode/ntc-templates) and compare row by row. Give the platform and the exact show command:
 
 ```bash
-driftpilot compare before.log after.log \
+driftpilot compare logs/before.log logs/after.log \
   --before-command "ip interface brief" --after-command "ip interface brief" \
   --kind show --platform cisco_ios --show-command "show ip interface brief"
 ```
 
 ```text
 == show structured ==
-[changed] GigabitEthernet0/0/2: ip_address: 'unassigned' -> '198.51.100.2', status: 'administratively down' -> 'up', proto: 'down' -> 'up'
+[changed] GigabitEthernet0/0/1: status: 'up' -> 'down', proto: 'up' -> 'down'
 == raw ==
-- 4: GigabitEthernet0/0/2   unassigned      YES unset  administratively down down
-+ 4: GigabitEthernet0/0/2   198.51.100.2    YES manual up                    up
+- 3: GigabitEthernet0/0/1   198.51.100.1    YES NVRAM  up                    up
++ 3: GigabitEthernet0/0/1   198.51.100.1    YES NVRAM  down                  down
 …
 ```
 
@@ -345,13 +354,13 @@ Paired files: 3 (file names match exactly, including the extension)
   branch-rt01.txt
   core-sw01.cfg
   edge-fw01.conf
-Unpaired files: 0
+Files on one side only: 0
   Only in Before: 0
   Only in After: 0
-The comparison has not been run. Add --confirm to run it for these pairs, or --write-manifest PATH to save them as a manifest file
+The comparison has not been run. To run it for these pairs, add --confirm. To save them as a manifest file, add --write-manifest PATH
 ```
 
-This only lists the pairs (exit code 0). Then either run them:
+This only lists the pairs (exit code 0). The device type is detected from the content of each pair. Then either run them:
 
 ```bash
 driftpilot batch --pair-by-name before after --confirm > results.jsonl
@@ -364,8 +373,6 @@ or save the pairs as a manifest file that you can edit and run later:
 driftpilot batch --pair-by-name before after --write-manifest pairs.yaml
 ```
 
-> **Device type in batch:** `--pair-by-name --confirm` uses the default (Cisco-family) parser for every pair. If the folders contain FortiGate or Si-R files, write a manifest and add `platform: auto` under `defaults` (below). The app's batch window detects the device type automatically.
-
 ### Manifest file (YAML)
 
 The file that `--write-manifest` writes:
@@ -375,6 +382,7 @@ schema_version: '1'
 defaults:
   mode: both
   kind: config
+  platform: auto
 jobs:
 - id: branch-rt01.txt
   before:
@@ -395,7 +403,7 @@ schema_version: '1'
 defaults:                 # applies to every job unless the job sets its own value
   mode: both              # structured | raw | both
   kind: config            # config | show | auto
-  platform: auto          # auto | fortinet | fujitsu_sir | (ntc-templates name for show)
+  platform: auto          # auto | fortinet | fujitsu_sir | yamaha | … | (ntc-templates name for show)
   raw_options:            # simple-compare options (a job's raw_options replaces these as a whole)
     ignore_lines:
       - '^\s*!'
@@ -422,9 +430,9 @@ jobs:
     show_command: show ip interface brief
     before: {path: logs/before.log, command: ip interface brief}   # choose a part by command text
     after: {path: logs/after.log, command: ip interface brief}
-  - id: edge-rtr01-snmp
-    before: {path: logs/before.log, segment: 2}                    # or by position
-    after: {path: logs/after.log, segment: 2}
+  - id: edge-rtr01-config
+    before: {path: logs/before.log, segment: 3}                    # or by position
+    after: {path: logs/after.log, segment: 3}
 ```
 
 - Allowed keys: top level `schema_version`, `defaults`, `jobs`; in `defaults` and in each job `mode`, `kind`, `platform`, `show_command`, `prompt`, `rules`, `enable_rule`, `before`, `after`, `raw_options`; in each job also `id` and `label`; in `before` / `after` `path`, `command`, `segment`. Unknown keys are errors.
@@ -558,7 +566,7 @@ What is masked: values on lines with secret words (passwords, keys, SNMP communi
 |---|---|
 | `selfcheck` | Checks that the bundled parts and data are present. No network, writes nothing. `--format json` is available. |
 | `mask-patterns` | Prints the table of what is masked before sending to the AI (`--format markdown\|json`, `--output PATH`) |
-| `patterns` | Prints what the config parser supports (`--platform fortinet\|fujitsu_sir` for those parsers) |
+| `patterns` | Prints what the config parser supports (`--platform fortinet` and so on for the other parsers) |
 | `show-commands` | Prints the table of show commands that DriftPilot knows how to compare |
 | `coverage`, `coverage-show`, `mask-coverage` | Measure how much of your own configs the parser / templates / masking table cover (for checking real configs locally; `--help` for details) |
 | `gui` | Opens the app (source installs) |
@@ -566,17 +574,52 @@ What is masked: values on lines with secret words (passwords, keys, SNMP communi
 `selfcheck` output:
 
 ```text
-Version: OK (driftpilot 0.2.3, Python 3.14.8)
+Version: OK (driftpilot 0.2.12, Python 3.14.8)
 Bundled tables: OK (platform_rules.yaml: 2 entries, defaults.yaml)
-Pattern tables: OK (Cisco family …: 352 entries; fortinet …: 246 entries; fujitsu_sir …: 76 entries)
+Pattern tables: OK (Cisco family …: 432 entries; checkpoint_gaia …: 27 entries; f5_bigip …: 37 entries; fortinet …: 269 entries; fujitsu_sir …: 76 entries; juniper_junos …: 42 entries; paloalto_panos …: 23 entries; yamaha …: 20 entries)
 show templates: OK (979, …)
-Component version info: OK (driftpilot 0.2.3, ntc_templates 9.3.0, hier_config 3.7.1, textfsm 2.1.0)
+Component version info: OK (driftpilot 0.2.12, ntc_templates 9.3.0, hier_config 3.7.1, textfsm 2.1.0)
 Signature check: OK (Ed25519, main 5c50466f5b7455a6, backup 80db1dccd1059a79)
 Window components (web): OK (pywebview 6.2.1)
 AI components: OK (openai 3.32.0)
 Key store: OK (Mac Keychain)
 All OK
 ```
+
+## Call it from other software (pilot-call)
+
+`pilot-call` is the entry point for other software, such as the other apps in the Pilot series, that runs DriftPilot as a child process. Its form stays the same even when the options or the output of the commands for people change. It uses no network and never calls an AI.
+
+```bash
+driftpilot pilot-call capabilities                       # print what it can do as one line of JSON
+driftpilot pilot-call compare --request request.json     # compare two files
+driftpilot pilot-call config-facts --request request.json # turn one config into a list of paths and values
+```
+
+The request is a JSON file:
+
+```json
+{
+  "schema": "pilot.call-request",
+  "schema_version": "1",
+  "operation": "compare",
+  "caller": {"product": "example", "correlation_id": "example-0001"},
+  "inputs": [
+    {"role": "before", "path": "/path/to/before.cfg"},
+    {"role": "after", "path": "/path/to/after.cfg"}
+  ],
+  "output_dir": "/path/to/empty-folder",
+  "llm": "off",
+  "secret_on_stdin": false,
+  "params": {"platform": "auto"}
+}
+```
+
+- Standard output has one JSON object per line: `accepted` when the request is accepted, then `result` or `error` at the end.
+- `compare` writes two files into `output_dir` (an empty folder): `result.json` is the result without masking, and `masked_payload.txt` is the masked differences that you can pass to an AI.
+- Exit codes: `0` no differences, `1` differences found, `2` error, `3` needs a selection, `130` stopped.
+- Closing standard input stops it, so keep it open until it ends.
+- `records-list`, `records-export`, `records-delete` and `records-import` handle the records of failed updates.
 
 ## Language
 
@@ -611,9 +654,7 @@ PowerShell: check `$LASTEXITCODE` after the command.
 **Compare last night's backups with today's**
 
 ```bash
-driftpilot batch --pair-by-name backups/2026-11-12 backups/2026-11-13 --write-manifest pairs.yaml
-# add "platform: auto" under defaults in pairs.yaml, then:
-driftpilot batch pairs.yaml --output results.jsonl --summary summary.json
+driftpilot batch --pair-by-name backups/2026-11-12 backups/2026-11-13 --confirm --output results.jsonl --summary summary.json
 jq '.counts' summary.json
 ```
 

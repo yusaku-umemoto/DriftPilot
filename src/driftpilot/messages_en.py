@@ -220,6 +220,14 @@ def save_caution() -> str:
 _CONFLICT_ITEM = {"untagged_vlan": "untagged VLAN", "channel_group": "trunk group"}
 
 
+# The longest remaining command shown in the joined-command notice (a longer one is cut to this many characters plus "…". ADR-0263 decision 3)
+JOINED_COMMAND_WIDTH = 60
+
+
+def _clip_command(command: str) -> str:
+    return command if len(command) <= JOINED_COMMAND_WIDTH else command[:JOINED_COMMAND_WIDTH] + "…"
+
+
 def warning_message(w: SafetyWarning) -> str:
     if w.kind == "empty_category":
         return (
@@ -266,6 +274,13 @@ def warning_message(w: SafetyWarning) -> str:
             f"In {_SIDE_LABEL[w.side or 'before']}, paging marks (--More--) were removed at {w.detail['count']} "
             f"{_plural(w.detail['count'], 'place', 'places')} before comparing. "
             "If the log was stopped partway, some settings are missing."
+        )
+    if w.kind == "joined_command":
+        # ADR-0263 decision 3. Only the dropped command and the remaining command are shown (no prompt or host name). A long command is cut in the screen text only
+        command = _clip_command(str(w.detail["command"]))
+        return (
+            f"In the {_SIDE_LABEL[w.side or 'before'].lower()} log, two commands were on one line ({w.detail['quiet']} and {command}), "
+            f"so it was compared as the output of {command}."
         )
     if w.kind == "input_form":
         return _input_form_message(w)

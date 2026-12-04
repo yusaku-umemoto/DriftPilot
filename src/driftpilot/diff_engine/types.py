@@ -13,6 +13,7 @@ DiffOp = Literal["added", "removed", "changed"]
 # input_hint は入力の様子から当てた案内(折り返しの疑いなど。直していない。ADR-0138 決定7。REQ-189)。
 # platform_auto は機種を自動にしたときの判定なし・食い違いの知らせ(ADR-0151 決定2)。
 # top_level_merged は XR と見立てた config で、最上位の同じ見出し・同じ行を 1 つにまとめたこと(ADR-0211 決定4)。
+# joined_command は、出力の無いコマンドの後ろに show などがくっついた行(`ter len 0 show run`)を、後ろのコマンドの区間として比べたこと(ADR-0263 決定3)。
 # どれも分岐に使わない列挙のため、足しても schema_version は上げない
 WarningKind = Literal[
     "empty_category",
@@ -21,6 +22,7 @@ WarningKind = Literal[
     "duplicate_line",
     "platform_mismatch",
     "pager_marks",
+    "joined_command",
     "input_form",
     "input_hint",
     "platform_auto",

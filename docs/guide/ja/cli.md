@@ -16,6 +16,7 @@
 - [一括比較（フォルダーとマニフェスト）](#一括比較フォルダーとマニフェスト)
 - [AI での解析](#ai-での解析)
 - [そのほかのコマンド](#そのほかのコマンド)
+- [ほかのソフトから呼ぶ（pilot-call）](#ほかのソフトから呼ぶpilot-call)
 - [言語](#言語)
 - [使い方の例](#使い方の例)
 
@@ -39,9 +40,9 @@ alias driftpilot=/Applications/DriftPilot.app/Contents/MacOS/driftpilot-cli
 .\driftpilot-cli.exe compare before.cfg after.cfg
 ```
 
-`driftpilot --help` でコマンドの一覧、`driftpilot <コマンド> --help` でそのコマンドの全部のオプションが出ます。`driftpilot --version` は版を出します（`driftpilot 0.2.3`）。
+`driftpilot --help` でコマンドの一覧、`driftpilot <コマンド> --help` でそのコマンドの全部のオプションが出ます。`driftpilot --version` は版を出します（`driftpilot 0.2.12`）。
 
-このページの例は、[`examples/`](../../../examples/README.md) の例のファイルを使い、0.2.3 で `DRIFTPILOT_LANG=ja` にして動かした実際の出力です（長い行は `…` で縮めています）。
+このページの例は、[`examples/`](../../../examples/README.md) の例のファイルを使い、0.2.12 で `DRIFTPILOT_LANG=ja` にして動かした実際の出力です（長い行は `…` で縮めています）。
 
 ## 早見表（スクリプト・AI エージェント向け）
 
@@ -55,7 +56,7 @@ alias driftpilot=/Applications/DriftPilot.app/Contents/MacOS/driftpilot-cli
 | ネットワーク | `--llm`（AI 解析）か `llm-check` のときだけ使います。`--llm-dry-run` は送りません |
 | ファイル | `--save`・`--output`・`--summary`・`--write-manifest`（表のコマンドの `--output`）を付けたときだけ書きます。**既にあるファイルは上書きしません**（終了コード 2 で止まります。`/dev/null` も「既にあります」になるので、捨てるときは `--quiet` と標準出力のリダイレクトを使います）。`--save DIR` のフォルダーは先に作っておきます |
 | 入力 | ファイルだけ（標準入力の `-` は使えません）。UTF-8（BOM の有無を問わず）・BOM 付きの UTF-16・Shift_JIS（cp932）を読みます。おかしな形で写した文字も、比べる前に戻します（RTF、HTML の `<pre>`、行番号や全行に同じ印が付いたもの、共通の字下げ、端末で折り返された FortiGate の行）。戻したときは注意で知らせます |
-| 既定の比較 | `--mode both`（構造化比較と単純比較）・`--kind config`・Cisco 系の読み方。FortiGate・Si-R を見分けるには `--platform auto` を付けます |
+| 既定の比較 | `--mode both`（構造化比較と単純比較）・`--kind config`・Cisco 系の読み方。FortiGate・Si-R などを見分けるには `--platform auto` を付けます |
 | 結果の秘密 | 文字・JSON の結果と保存したファイルには、パスワードなどの元の値がそのまま入ります。config と同じように扱ってください。伏せるのは AI に送る中身だけです |
 
 一番短い使い方:
@@ -77,11 +78,11 @@ driftpilot compare cisco/before.cfg cisco/after.cfg
 
 ```text
 == structured ==
-[added] acls LAN-IN / entries > 25: None -> {'seq': 25, 'text': 'permit tcp 192.0.2.0 0.0.0.255 any eq 22'}
-[added] bgp / neighbors > 198.51.100.1: None -> {'kind': 'address', 'remote_as': 64501, 'peer_group': None, 'description': 'ISP-B', …, 'password_configured': True, 'options': []}
-[added] global / snmp > communities: None -> {'name': 'Example-RO-2026', 'access': 'RO', 'acl': None, 'view': None}
-[removed] global / snmp > communities: {'name': 'Example-RO-2025', 'access': 'RO', 'acl': None, 'view': None} -> None
-[added] interfaces GigabitEthernet0/0/2: None -> {'type': 'routed', 'parent_interface': None, 'description': 'Uplink to ISP-B', 'shutdown': False, 'vrf': None, 'ip_address': IPv4Interface('198.51.100.2/30'), …}
+[added] acls LAN-IN / entries > 25: （未設定） -> seq: 25, text: permit tcp 192.0.2.0 0.0.0.255 any eq 22
+[added] bgp / neighbors > 198.51.100.1: （未設定） -> kind: address, remote_as: 64501, description: ISP-B, password_configured: true
+[added] global / snmp > communities: （未設定） -> name: Example-RO-2026, access: RO
+[removed] global / snmp > communities: name: Example-RO-2025, access: RO -> （未設定）
+[added] interfaces GigabitEthernet0/0/2: （未設定） -> type: routed, description: Uplink to ISP-B, ip_address: 198.51.100.2/30
 構造化不可の行数: 変更前 0 / 変更後 0
 == raw ==
 + 18: interface GigabitEthernet0/0/2
@@ -99,12 +100,12 @@ driftpilot compare cisco/before.cfg cisco/after.cfg
 + 41: snmp-server community Example-RO-2026 RO
 有効なルール: なし
 == segmentation ==
-変更前: cisco/before.cfg  プロンプト: なし(切り分けなし) (none)
+変更前: cisco/before.cfg  プロンプト: なし（プロンプトが見つからず、分けていません） (none)
   * 1. (コマンド不明)  39 行
-変更後: cisco/after.cfg  プロンプト: なし(切り分けなし) (none)
+変更後: cisco/after.cfg  プロンプト: なし（プロンプトが見つからず、分けていません） (none)
   * 1. (コマンド不明)  48 行
 既定値込みの判定: 変更前 不明 / 変更後 不明
-注意: 取得コマンド不明: 変更前・変更後とも、通常版か既定値込み版か判定できません
+注意: 取得コマンド不明: 変更前・変更後とも、通常版か既定値込み版か分かりません
 ```
 
 同じファイルどうしを比べると、`== structured ==` の下に `差分なし` と出て、終了コードは 0 です。
@@ -132,10 +133,15 @@ driftpilot compare cisco/before.cfg cisco/after.cfg
 
 | `--platform` | 読み方 | 使う場面 |
 |---|---|---|
-| （付けない） | Cisco 系（字下げの config） | Cisco IOS・IOS-XE・NX-OS 風、Arista EOS などの字下げの config |
+| （付けない） | Cisco 系（字下げの config） | Cisco IOS・IOS-XE・NX-OS・IOS-XR・ASA、Arista EOS、HPE Aruba、Huawei VRP、NEC IX、アライドテレシス AW+ などの字下げの config |
 | `auto` | 中身から決める | 機種が混ざっているとき、分からないとき。`機種: 自動（FortiGate）` のように出ます |
-| `fortinet` | FortiGate | FortiOS の `show full-configuration`・`show` の出力 |
+| `fortinet` | FortiGate | FortiOS の `show full-configuration`・`show` の出力（FortiSwitch も） |
 | `fujitsu_sir` | 平らな config | 富士通 Si-R |
+| `yamaha` | ヤマハの config | ヤマハ RTX |
+| `juniper_junos` | Junos の木 | Juniper Junos（波括弧の形・`set` の形） |
+| `paloalto_panos` | PAN-OS の木 | Palo Alto PAN-OS（XML・`set`・波括弧の形） |
+| `checkpoint_gaia` | Gaia の `set` の行 | Check Point Gaia の `show configuration` |
+| `f5_bigip` | tmsh の config | F5 BIG-IP |
 | `cisco_ios` などの ntc-templates の名前 | show の表 | show の出力だけ。`--kind show --show-command …` と一緒に使います |
 
 ```bash
@@ -145,12 +151,12 @@ driftpilot compare fortigate/before.conf fortigate/after.conf --platform auto --
 ```text
 機種: 自動（FortiGate）
 == structured ==
-[added] vendor_specific / fortinet > firewall > policies > 1 > service: None -> 'HTTP'
-[changed] vendor_specific / fortinet > interfaces > port1 > allowaccess: ['ping', 'https'] -> ['ping', 'https', 'ssh']
+[added] vendor_specific / fortinet > firewall > policies > 1 > service: （未設定） -> HTTP
+[changed] vendor_specific / fortinet > interfaces > port1 > allowaccess: ping, https -> ping, https, ssh
 …
 ```
 
-`--platform auto`（か `fortinet`・`fujitsu_sir`）を付けないと、FortiGate や Si-R のファイルも Cisco 系として読むので、構造化比較の結果は意味を持ちません。迷ったら `--platform auto` を付けてください。
+`--platform` を付けないと、FortiGate や Si-R などのファイルも Cisco 系として読むので、構造化比較の結果は意味を持ちません。迷ったら `--platform auto` を付けてください。
 
 ## 文字の出力の読み方
 
@@ -158,9 +164,9 @@ driftpilot compare fortigate/before.conf fortigate/after.conf --platform auto --
 
 | 塊 | 中身 |
 |---|---|
-| `== structured ==` | 1 行に 1 つの変更。`[操作] 分類 対象 / 項目: 変更前 -> 変更後`。操作は `added`（追加）・`removed`（削除）・`changed`（変更）。`None` は「未設定」。`構造化不可の行数: 変更前 0 / 変更後 0` は、読めなかった行の数です（その行も単純比較では比べています） |
+| `== structured ==` | 1 行に 1 つの変更。`[操作] 分類 対象 / 項目: 変更前 -> 変更後`。操作は `added`（追加）・`removed`（削除）・`changed`（変更）。値が無い所は `（未設定）` です。`構造化不可の行数: 変更前 0 / 変更後 0` は、読めなかった行の数です（その行も単純比較では比べています） |
 | `== raw ==` | 行の差分。`+ N: 行`（変更後の N 行目に追加）、`- N: 行`（変更前の N 行目を削除）。`--detect-moves` を付けると、動いた塊を移動として出します |
-| `== segmentation ==` | 各ファイルをどう分けたか。`*` が比べた部分。`プロンプト:` は見つけた機器のプロンプト（ふつうの config なら `なし(切り分けなし)`） |
+| `== segmentation ==` | 各ファイルをどう分けたか。`*` が比べた部分。`プロンプト:` は見つけた機器のプロンプト（ふつうの config なら `なし（プロンプトが見つからず、分けていません）`） |
 | 注意 | `既定値込みの判定` は、各ファイルがふつうの config か、既定値込み（`show running-config all`・`full-configuration`）かの見立てです。違う種類どうしを比べてしまうのを防ぎます |
 
 ## JSON の出力と結果の保存
@@ -196,7 +202,7 @@ driftpilot compare before.cfg after.cfg --platform auto --format json \
 ```bash
 mkdir -p results
 driftpilot compare before.cfg after.cfg --save results/
-# 標準エラー: 注意: 比較結果を results/20261113-191259_compare.json に保存しました。入力の設定値をそのまま含みます。…
+# 標準エラー: 注意: 比較結果を results/20261203-221448_compare.json に保存しました。入力の設定値を伏せずにそのまま含みます。…
 ```
 
 ## 単純比較のオプション
@@ -221,7 +227,7 @@ driftpilot compare before.cfg after.cfg --mode raw \
   --ignore-space trailing
 ```
 
-画面で決めた既定（「設定… → 単純比較」）は、コマンドでは**読みません**。毎回オプションで渡してください。
+画面で決めた、いつも効く設定（「設定… → 単純比較」）は、コマンドでは**読みません**。毎回オプションで渡してください。
 
 ## 複数のコマンドが入った端末のログ
 
@@ -230,54 +236,57 @@ driftpilot compare before.cfg after.cfg --mode raw \
 ```text
 edge-rtr-01#show ip interface brief
 Interface              IP-Address      OK? Method Status                Protocol
-GigabitEthernet0/0/2   unassigned      YES unset  administratively down down
+GigabitEthernet0/0/0   192.0.2.1       YES NVRAM  up                    up
+GigabitEthernet0/0/1   198.51.100.1    YES NVRAM  up                    up
+edge-rtr-01#show ip ospf neighbor
 …
-edge-rtr-01#show running-config | section snmp
-snmp-server community Example-RO-2025 RO
+edge-rtr-01#show running-config
 …
 ```
 
 このようなログどうしを、選ばずに比べると、終了コード **3** で止まり、区間の一覧を出します。
 
 ```bash
-driftpilot compare before.log after.log
+driftpilot compare logs/before.log logs/after.log
 ```
 
 ```text
 エラー: 区間が複数あります。--before-segment / --after-segment などで区間を指定してください
 == segmentation ==
-変更前は 2 区間あります。選択してください:
-変更前: before.log  プロンプト: 'edge-rtr-01#' (auto)
-    1. show ip interface brief  4 行
-    2. show running-config | section snmp  2 行
+変更前は 3 区間あります。比べる区間を --before-segment・--after-segment などで選んでください:
+変更前: logs/before.log  プロンプト: 'edge-rtr-01#' (auto)
+    1. show ip interface brief  3 行
+    2. show ip ospf neighbor  3 行
+    3. show running-config  19 行
 …
 ```
 
 両方で 1 つずつ、番号かコマンドの一部で選びます。
 
 ```bash
-driftpilot compare before.log after.log --before-segment 2 --after-segment 2
-driftpilot compare before.log after.log --before-command "section snmp" --after-command "section snmp"
+driftpilot compare logs/before.log logs/after.log --before-segment 3 --after-segment 3
+driftpilot compare logs/before.log logs/after.log --before-command "running-config" --after-command "running-config"
 ```
 
-または全部のコマンドをまとめて比べます。区間はコマンドで組にし、設定のコマンド（`show running-config` など）は config として、ほかは show の出力として比べます。
+または全部のコマンドをまとめて比べます。区間はコマンドで組にし、設定のコマンド（`show running-config` など）は config として、ほかは show の出力として比べます。`--platform` に機種の名前（例: `cisco_ios`）を付けると、読める show は表で比べます。付けなければ行で比べます。
 
 ```bash
-driftpilot compare before.log after.log --all-segments
+driftpilot compare logs/before.log logs/after.log --all-segments --platform cisco_ios
 ```
 
 ```text
 === 1. show ip interface brief (変更前 区間 1 / 変更後 区間 1) ===
 == show structured ==
-raw 比較にフォールバックしました: 機種とコマンドが指定されていません
-== raw ==
-- 4: GigabitEthernet0/0/2   unassigned      YES unset  administratively down down
-+ 4: GigabitEthernet0/0/2   198.51.100.2    YES manual up                    up
+[changed] GigabitEthernet0/0/1: status: 'up' -> 'down', proto: 'up' -> 'down'
 …
-=== 2. show running-config | section snmp (変更前 区間 2 / 変更後 区間 2) ===
+=== 2. show ip ospf neighbor (変更前 区間 2 / 変更後 区間 2) ===
+== show structured ==
+[changed] 192.0.2.254: state: 'FULL/DR' -> 'FULL/BDR'
+…
+=== 3. show running-config (変更前 区間 3 / 変更後 区間 3) ===
 == structured ==
-[added] global / snmp > communities: None -> {'name': 'Example-RO-2026', …}
-[removed] global / snmp > communities: {'name': 'Example-RO-2025', …} -> None
+[added] global / ntp_servers: （未設定） -> 203.0.113.20
+[removed] global / ntp_servers: 203.0.113.10 -> （未設定）
 …
 ```
 
@@ -292,17 +301,17 @@ raw 比較にフォールバックしました: 機種とコマンドが指定�
 show の出力は、[ntc-templates](https://github.com/networktocode/ntc-templates) で表に読み、行ごとに比べられます。機種と、show コマンドをそのまま渡します。
 
 ```bash
-driftpilot compare before.log after.log \
+driftpilot compare logs/before.log logs/after.log \
   --before-command "ip interface brief" --after-command "ip interface brief" \
   --kind show --platform cisco_ios --show-command "show ip interface brief"
 ```
 
 ```text
 == show structured ==
-[changed] GigabitEthernet0/0/2: ip_address: 'unassigned' -> '198.51.100.2', status: 'administratively down' -> 'up', proto: 'down' -> 'up'
+[changed] GigabitEthernet0/0/1: status: 'up' -> 'down', proto: 'up' -> 'down'
 == raw ==
-- 4: GigabitEthernet0/0/2   unassigned      YES unset  administratively down down
-+ 4: GigabitEthernet0/0/2   198.51.100.2    YES manual up                    up
+- 3: GigabitEthernet0/0/1   198.51.100.1    YES NVRAM  up                    up
++ 3: GigabitEthernet0/0/1   198.51.100.1    YES NVRAM  down                  down
 …
 ```
 
@@ -317,17 +326,20 @@ driftpilot batch --pair-by-name before after
 ```
 
 ```text
+変更前: /path/to/before
+変更後: /path/to/after
+
 対になったファイル: 3 件(ファイル名が拡張子まで完全一致するもの)
   branch-rt01.txt
   core-sw01.cfg
   edge-fw01.conf
-対にならなかったファイル: 0 件
+片方だけのファイル: 0 件
   変更前にしかない: 0 件
   変更後にしかない: 0 件
-比較は実行していません。この対で実行するには --confirm、組のファイルとして保存するには --write-manifest PATH を付けてください
+比較は実行していません。この組で実行するには --confirm、組のファイルとして保存するには --write-manifest PATH を付けてください
 ```
 
-これは組を並べるだけです（終了コード 0）。続けて実行するか:
+これは組を並べるだけです（終了コード 0）。機種は組ごとに中身から見分けます。続けて実行するか:
 
 ```bash
 driftpilot batch --pair-by-name before after --confirm > results.jsonl
@@ -340,8 +352,6 @@ driftpilot batch --pair-by-name before after --confirm > results.jsonl
 driftpilot batch --pair-by-name before after --write-manifest pairs.yaml
 ```
 
-> **一括比較の機種:** `--pair-by-name --confirm` は、全部の組を既定（Cisco 系）の読み方で比べます。フォルダーに FortiGate や Si-R のファイルがあるときは、マニフェストを書き出し、`defaults` に `platform: auto` を足してから実行してください（下の例）。画面の一括比較の窓は、機種を自動で見分けます。
-
 ### マニフェストのファイル（YAML）
 
 `--write-manifest` が書くファイル:
@@ -351,6 +361,7 @@ schema_version: '1'
 defaults:
   mode: both
   kind: config
+  platform: auto
 jobs:
 - id: branch-rt01.txt
   before:
@@ -371,7 +382,7 @@ schema_version: '1'
 defaults:                 # 組で値を書かなければ、全部の組に効く
   mode: both              # structured | raw | both
   kind: config            # config | show | auto
-  platform: auto          # auto | fortinet | fujitsu_sir |（show のときは ntc-templates の名前）
+  platform: auto          # auto | fortinet | fujitsu_sir | yamaha | … |（show のときは ntc-templates の名前）
   raw_options:            # 単純比較のオプション（組に書くと、丸ごと置き換わる）
     ignore_lines:
       - '^\s*!'
@@ -398,9 +409,9 @@ jobs:
     show_command: show ip interface brief
     before: {path: logs/before.log, command: ip interface brief}   # 区間をコマンドの文字で選ぶ
     after: {path: logs/after.log, command: ip interface brief}
-  - id: edge-rtr01-snmp
-    before: {path: logs/before.log, segment: 2}                    # 番号で選ぶ
-    after: {path: logs/after.log, segment: 2}
+  - id: edge-rtr01-config
+    before: {path: logs/before.log, segment: 3}                    # 番号で選ぶ
+    after: {path: logs/after.log, segment: 3}
 ```
 
 - 書けるキー: 一番上は `schema_version`・`defaults`・`jobs`。`defaults` と各組は `mode`・`kind`・`platform`・`show_command`・`prompt`・`rules`・`enable_rule`・`before`・`after`・`raw_options`。各組はさらに `id`・`label`。`before`・`after` の中は `path`・`command`・`segment`。知らないキーはエラーです
@@ -534,7 +545,7 @@ driftpilot compare before.cfg after.cfg --platform auto --llm
 |---|---|
 | `selfcheck` | 同梱の部品とデータがそろっているかを確かめる。ネットワークを使わず、何も書きません。`--format json` もあります |
 | `mask-patterns` | AI に送る前に伏せるものの表を出す（`--format markdown\|json`・`--output PATH`） |
-| `patterns` | config の読み方が対応しているものを出す（`--platform fortinet\|fujitsu_sir` でそれぞれの読み方） |
+| `patterns` | config の読み方が対応しているものを出す（`--platform fortinet` などで、その機種の読み方） |
 | `show-commands` | 比べ方を知っている show コマンドの表を出す |
 | `coverage`・`coverage-show`・`mask-coverage` | 自分の config を、読み方・テンプレート・伏せる表がどれだけ読めるかを測る（実機の config を手元で確かめる用。くわしくは `--help`） |
 | `gui` | 画面を開く（ソースから入れたとき） |
@@ -542,17 +553,52 @@ driftpilot compare before.cfg after.cfg --platform auto --llm
 `selfcheck` の出力:
 
 ```text
-版: OK（driftpilot 0.2.3・Python 3.14.8）
+版: OK（driftpilot 0.2.12・Python 3.14.8）
 同梱の表: OK（platform_rules.yaml 2 件・defaults.yaml）
-パターン表: OK（Cisco 系 … 352 件、fortinet … 246 件、fujitsu_sir … 76 件）
+パターン表: OK（Cisco 系 … 432 件、checkpoint_gaia … 27 件、f5_bigip … 37 件、fortinet … 269 件、fujitsu_sir … 76 件、juniper_junos … 42 件、paloalto_panos … 23 件、yamaha … 20 件）
 show のテンプレート: OK（979 個・…）
-部品の版の情報: OK（driftpilot 0.2.3・ntc_templates 9.3.0・hier_config 3.7.1・textfsm 2.1.0）
+部品の版の情報: OK（driftpilot 0.2.12・ntc_templates 9.3.0・hier_config 3.7.1・textfsm 2.1.0）
 署名の確かめ: OK（Ed25519・main 5c50466f5b7455a6・backup 80db1dccd1059a79）
 画面の部品（web）: OK（pywebview 6.2.1）
 AI の部品: OK（openai 3.32.0）
 キーの保管庫: OK（Mac キーチェーン）
 すべて OK
 ```
+
+## ほかのソフトから呼ぶ（pilot-call）
+
+`pilot-call` は、ほかのソフト（Pilot シリーズなど）が子プロセスとして呼ぶための入口です。人向けのコマンドのオプションや出力が変わっても、この入口の形は変わりません。通信はせず、AI も呼びません。
+
+```bash
+driftpilot pilot-call capabilities                       # できることを JSON の 1 行で出す
+driftpilot pilot-call compare --request request.json     # 2 つのファイルを比べる
+driftpilot pilot-call config-facts --request request.json # 1 つの config を「道すじ・値」の一覧にする
+```
+
+依頼は JSON のファイルで渡します。
+
+```json
+{
+  "schema": "pilot.call-request",
+  "schema_version": "1",
+  "operation": "compare",
+  "caller": {"product": "example", "correlation_id": "example-0001"},
+  "inputs": [
+    {"role": "before", "path": "/path/to/before.cfg"},
+    {"role": "after", "path": "/path/to/after.cfg"}
+  ],
+  "output_dir": "/path/to/empty-folder",
+  "llm": "off",
+  "secret_on_stdin": false,
+  "params": {"platform": "auto"}
+}
+```
+
+- 標準出力は 1 行に 1 つの JSON です。受け付けると `accepted`、最後に `result` か `error` を出します
+- `compare` は、`output_dir`（空のフォルダー）に 2 つのファイルを書きます。`result.json` は伏せていない結果、`masked_payload.txt` は AI に渡せるように伏せた差分です
+- 終了コードは `0` 差分なし・`1` 差分あり・`2` エラー・`3` 選択待ち・`130` 止めた
+- 標準入力を閉じると止まります。終わるまで開いたままにしてください
+- `records-list`・`records-export`・`records-delete`・`records-import` は、更新に失敗したときの記録を扱います
 
 ## 言語
 
@@ -587,9 +633,7 @@ PowerShell では、コマンドの後に `$LASTEXITCODE` を見ます。
 **昨夜のバックアップと今日のバックアップを比べる**
 
 ```bash
-driftpilot batch --pair-by-name backups/2026-11-12 backups/2026-11-13 --write-manifest pairs.yaml
-# pairs.yaml の defaults に「platform: auto」を足してから:
-driftpilot batch pairs.yaml --output results.jsonl --summary summary.json
+driftpilot batch --pair-by-name backups/2026-11-12 backups/2026-11-13 --confirm --output results.jsonl --summary summary.json
 jq '.counts' summary.json
 ```
 

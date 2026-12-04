@@ -14,6 +14,9 @@ structured が失敗したとき(REQ-97。FortiGate を機種なしで読み、�
 ページ送りの印(ADR-0134 決定2): 区間を選べた後、切り分けで印を外した側ごとに pager_marks の警告を足す。
 比べ方・種類によらず、platform_mismatch と同じ経路で structured の warnings と結果の warnings に入れる。
 
+くっついたコマンドの行(ADR-0263 決定3。REQ-401): 選んだ区間が `ter len 0 show run` のような行から外した形だったとき、側ごとに
+joined_command の警告を足す(pager_marks の次)。pager_marks はファイル全体の数だが、これは選んだ区間だけを見る。
+
 入力の形(ADR-0138 決定7。REQ-185): 要求の側の notes(読み込みで文字コードなどを戻した知らせ)ごとに input_form の警告を足す。
 pager_marks と同じ経路で、読み込みは切り分けより前の工程なので先頭に置く。区間を選べなかったときは出ない。
 
@@ -328,6 +331,7 @@ def run_compare(
         *hints,
         *mismatch,
         *_pager_marks(splits),
+        *_joined_commands({side: segmentation[side].selected for side in SIDES}),
         *_raw_ignored_many(raw if raw is not None else (show.raw if show is not None else None), before, after),
     ]
     if extra and structured is not None:
@@ -642,6 +646,19 @@ def _pager_marks(splits: dict[SideName, SplitResult]) -> list[SafetyWarning]:
         SafetyWarning("pager_marks", side, None, {"count": splits[side].pager_marks})
         for side in SIDES
         if splits[side].pager_marks > 0
+    ]
+
+
+def _joined_commands(selected: Mapping[SideName, Segment | None]) -> list[SafetyWarning]:
+    """くっついたコマンドの行(`ter len 0 show run`)を後ろのコマンドの区間として比べた側ごとの警告(ADR-0263 決定3。REQ-401)。
+
+    pager_marks はファイル全体の数だが、これは選んだ区間だけを見る。まとめての比較では、組の区間の番号で呼ばれるので、その組の区間だけを見る。
+    detail は外したコマンド(quiet)と残ったコマンド(command)だけ。プロンプト・ホスト名は入れない。
+    """
+    return [
+        SafetyWarning("joined_command", side, None, {"quiet": segment.quiet_command, "command": segment.command})
+        for side in SIDES
+        if (segment := selected.get(side)) is not None and segment.quiet_command
     ]
 
 

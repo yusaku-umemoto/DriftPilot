@@ -218,6 +218,14 @@ def save_caution() -> str:
 _CONFLICT_ITEM = {"untagged_vlan": "untagged の VLAN", "channel_group": "束ねる先（trunk）"}
 
 
+# くっついたコマンドの知らせで、残ったコマンドを画面の文に出す最大の字数(これを超えたら先頭だけ出して「…」を付ける。ADR-0263 決定3)
+JOINED_COMMAND_WIDTH = 60
+
+
+def _clip_command(command: str) -> str:
+    return command if len(command) <= JOINED_COMMAND_WIDTH else command[:JOINED_COMMAND_WIDTH] + "…"
+
+
 def warning_message(w: SafetyWarning) -> str:
     if w.kind == "empty_category":
         return (
@@ -260,6 +268,13 @@ def warning_message(w: SafetyWarning) -> str:
         return (
             f"{_SIDE_LABEL[w.side or 'before']}のログから、ページ送りの印(--More--)を {w.detail['count']} か所外して"
             "比較しました。途中で表示を止めたログだと、設定の一部が欠けています。"
+        )
+    if w.kind == "joined_command":
+        # ADR-0263 決定3。出すのは外したコマンドと残ったコマンドだけ(プロンプト・ホスト名は入れない)。長い残りのコマンドは画面の文の中だけ切る
+        command = _clip_command(str(w.detail["command"]))
+        return (
+            f"{_SIDE_LABEL[w.side or 'before']}のログで、コマンドの行がくっついていたので（{w.detail['quiet']} と {command}）、"
+            f"{command} の出力として比べました。"
         )
     if w.kind == "input_form":
         return _input_form_message(w)

@@ -20,6 +20,8 @@ F5 BIG-IP の形のプロンプト(tmsh の `<人>@(<名前>)(…)(tmos)# ` と 
 ほかのどの規則よりも先に見る(ADR-0235 決定 4。REQ-352)。括弧の中の状態(`Active`・`Standby`・`In Sync`)は機器の切り替えで変わるので、
 区切りは同じホスト名の F5 の形の行(状態・パーティション・場所・人は問わない)。出力が空でも残す語の判定は、F5 で区切ったときだけ頭の `tmsh` と `-q` などを飛ばして見る。
 設定モードの運用コマンドの頭の `$`(`(config)# $show ip arp`)は、区間のコマンドから外す(ADR-0207 決定1〜3)。
+出力の無いコマンドの後ろに show などがくっついた行(`sw1#ter len 0 show run`)は、後ろのコマンドを区間のコマンドにし、外したコマンドは
+`Segment.quiet_command` に持つ(ADR-0263。REQ-401。外し方は `joined_commands.strip_quiet_commands`)。プロンプトが 1 回だけのログの判定も、外した後のコマンドで見る。
 採ったプロンプトが設定モードの形(`Router(config)# `)のときは、モードを外したホスト名(`Router`)の
 ほかのモードのプロンプトと `Router# `・`Router> ` も区切りにする(ADR-0209 決定7)。
 """
@@ -29,6 +31,8 @@ import re
 from dataclasses import dataclass, field
 from collections.abc import Sequence
 from typing import Literal
+
+from driftpilot.segmentation.joined_commands import strip_quiet_commands
 
 # 端末制御文字: ESC シーケンス、ベル、バックスペース、復帰。ESC が落ちた状態で残る "[D[K" も消す
 CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x07\x08\r]|\[D\[K")
@@ -140,6 +144,9 @@ class Segment:
     # この区間を始めたプロンプトの行(ページ送りの印・色の印を外した後。ADR-0251 決定1。REQ-380)。見せるためだけに持つ。
     # 比べる文(text)・区間どうしの比較・保存には入れない。区切りなし・前置きだけの区間・プロンプトの行が無い区間は None
     prompt_line: str | None = field(default=None, compare=False, metadata={"saved": False})
+    # 出力の無いコマンドの後ろに show などがくっついた行(`sw1#ter len 0 show run`)から外した、頭のコマンドの文字(`ter len 0`。ADR-0263 決定3。REQ-401)。
+    # 外したときだけ入る。比べる文・区間どうしの比較・保存には入れない(prompt_line と同じ)
+    quiet_command: str | None = field(default=None, compare=False, metadata={"saved": False})
 
     @property
     def text(self) -> str:
@@ -189,6 +196,19 @@ def _first_word(command: str | None) -> str:
     """コマンドの頭の語を小文字で返す。コマンドが無ければ空の文字列。"""
     parts = (command or "").split(None, 1)
     return parts[0].lower() if parts else ""
+
+
+def _unjoined(command: str, prompt: str) -> str:
+    """プロンプトが 1 回だけのログの判定のために、コマンドの頭の出力の無いコマンドを外した後のコマンドを返す(ADR-0263 決定2)。
+
+    採ったプロンプトがまだ無いので、途中のプロンプトは、その行の頭のプロンプトと同じ文字のときだけ外す。外せないときは元のコマンド。
+    """
+    return strip_quiet_commands(_display_command(command), (prompt,))[1]
+
+
+def _keep_word(command: str | None, prompt: str) -> str:
+    """プロンプトが 1 回だけのログの、出力が空でも残す語の判定に使う頭の語(小文字)。出力の無いコマンドを外した後のコマンドで見る(ADR-0263 決定2)。"""
+    return _first_word(_unjoined(command or "", prompt))
 
 
 def _fortigate_match(line: str) -> re.Match | None:
@@ -554,7 +574,7 @@ def _detect(lines: list[str]) -> tuple[tuple[str, ...], str]:
             return tuple(_by_count(f5[host])), "f5"
     first_line = next((line for line in lines if line.strip()), None)
     m5 = _f5_match(first_line) if first_line is not None else None
-    if m5 and _f5_keep_word(m5[2]) in KEEP_EMPTY_COMMANDS:
+    if m5 and _f5_keep_word(_unjoined(m5[2], m5[1])) in KEEP_EMPTY_COMMANDS:
         host, prefix, _ = m5
         return (prefix, *(q for q in _by_count(f5.get(host, collections.Counter())) if q != prefix)), "single-f5"
     freq: collections.Counter = collections.Counter()
@@ -620,7 +640,7 @@ def _detect(lines: list[str]) -> tuple[tuple[str, ...], str]:
             return tuple(_by_count(hw[host])), "huawei"
     first = next((line for line in lines if line.strip()), None)
     m = _huawei_match(first) if first is not None else None
-    if m and _first_word(m[3]) in KEEP_EMPTY_COMMANDS:
+    if m and _keep_word(m[3], m[2]) in KEEP_EMPTY_COMMANDS:
         _, host, prefix, _ = m
         return (prefix, *(q for q in _by_count(hw.get(host, collections.Counter())) if q != prefix)), "single-huawei"
     return (), "none"
@@ -649,29 +669,29 @@ def _detect_single_prompt(
     if m and _within_limit(m.group("prefix")):
         prefix = m.group("prefix")
         host = _host(prefix)
-        if host and _host_head_ok(host) and _first_word(m.group("rest")) in KEEP_EMPTY_COMMANDS:
+        if host and _host_head_ok(host) and _keep_word(m.group("rest"), prefix) in KEEP_EMPTY_COMMANDS:
             adopted = [prefix, *(q for q in freq if q != prefix and _host(q) == host)]
             adopted += [q for q in _ax_bang_forms(ax, host) if q not in adopted]
             return tuple(adopted), "single-other"
     m = _fortigate_match(first)
-    if m and _first_word(m.group("rest")) in KEEP_EMPTY_COMMANDS:
+    if m and _keep_word(m.group("rest"), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
         host = m.group("host")
         prefix = m.group("prefix")
         return (prefix, *(q for q in _by_count(forms.get(host, collections.Counter())) if q != prefix)), "single-other"
     m = _xr_match(first)
-    if m and _first_word(_xr_command(m)) in KEEP_EMPTY_COMMANDS:
+    if m and _keep_word(_xr_command(m), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
         prefix = m.group("prefix")
         return (prefix, *(q for q in _by_count(xr.get(m.group("host"), collections.Counter())) if q != prefix)), "single-xr"
     m = BRACKET_PROMPT.match(first)
-    if m and _first_word(m.group("rest")) in KEEP_EMPTY_COMMANDS:
+    if m and _keep_word(m.group("rest"), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
         prefix = m.group("prefix")
         return (prefix, *(q for q in _by_count(br.get(m.group("host"), collections.Counter())) if q != prefix)), "single-other"
     m = ASA_PROMPT.match(first)
-    if m and _first_word(_asa_command(m)) in KEEP_EMPTY_COMMANDS:
+    if m and _keep_word(_asa_command(m), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
         prefix = m.group("prefix")
         return (prefix, *(q for q in _by_count(asa.get(m.group("host"), collections.Counter())) if q != prefix)), "single-asa"
     m = AX_PROMPT.match(first)
-    if m and _host_head_ok(m.group("host")) and _first_word(_strip_dollar(m.group("rest"))) in KEEP_EMPTY_COMMANDS:
+    if m and _host_head_ok(m.group("host")) and _keep_word(_strip_dollar(m.group("rest")), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
         prefix = m.group("prefix")
         return (prefix, *(q for q in _by_count(ax.get(m.group("host"), collections.Counter())) if q != prefix)), "single-other"
     return (), "none"
@@ -789,22 +809,24 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
     # XR・ASA の形で設定モードのプロンプト(`...(config-if)#`)。この行のコマンドは頭の `do ` を外す
     do_mode_prompts = frozenset(p for p in prompts if strip_do_ok and (_is_xr_mode_prompt(p) or _is_asa_mode_prompt(p)))
 
-    sections: list[tuple[str | None, list[str], str | None]] = []
+    # 区間: (コマンド, 本文の行, 区間を始めた行, 外した出力の無いコマンドの文字)
+    sections: list[tuple[str | None, list[str], str | None, str | None]] = []
     cmd: str | None = None
     pline: str | None = None  # 今の区間を始めたプロンプトの行(REQ-380)
+    quiet: str | None = None  # 今の区間のコマンドから外した出力の無いコマンドの文字(ADR-0263。REQ-401)
     buf: list[str] = []
 
     def flush() -> None:
-        nonlocal cmd, buf, pline
-        name, body, started = cmd, buf, pline
-        cmd, buf, pline = None, [], None
+        nonlocal cmd, buf, pline, quiet
+        name, body, started, dropped = cmd, buf, pline, quiet
+        cmd, buf, pline, quiet = None, [], None, None
         if name is None:
             if not any(line.strip() for line in body):
                 return
             head = next(i for i, line in enumerate(body) if line.strip())
             if BARE_COMMAND.match(body[head].strip()):
                 name, body = _display_command(body[head]), body[head + 1 :]
-        sections.append((name, body, started))
+        sections.append((name, body, started, dropped))
 
     for line in lines:
         if LOGIN.match(line.strip()):
@@ -815,9 +837,9 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             if hw_rest is not None:
                 flush()
                 pline = line
-                c = _display_command(hw_rest)
+                dropped, c = strip_quiet_commands(_display_command(hw_rest), prompts)
                 if c:
-                    cmd = c
+                    cmd, quiet = c, dropped or None
                 continue
             if rule != "manual":
                 buf.append(line)
@@ -829,9 +851,9 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             if f5_line is not None and f5_line[0] in f5_hosts:
                 flush()
                 pline = line
-                c = _display_command(f5_line[2])
+                dropped, c = strip_quiet_commands(_display_command(f5_line[2]), prompts)
                 if c:
-                    cmd = c
+                    cmd, quiet = c, dropped or None
                 continue
             if rule != "manual":
                 buf.append(line)
@@ -844,8 +866,9 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             c = _strip_dollar(_display_command(line[len(hit) :]))
             if hit in do_mode_prompts:
                 c = _strip_do(c)
+            dropped, c = strip_quiet_commands(c, prompts)
             if c:
-                cmd = c
+                cmd, quiet = c, dropped or None
             continue
         mode = CONFIG_MODE_PROMPT.match(line)
         if mode and mode.group("host") in hosts:
@@ -853,8 +876,9 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             pline = line
             c = _strip_dollar(_display_command(mode.group("rest")))
             c = _strip_do(c)
+            dropped, c = strip_quiet_commands(c, prompts)
             if c:
-                cmd = c
+                cmd, quiet = c, dropped or None
             continue
         plain_rest = _plain_base_rest(line, bases_by_length)
         if plain_rest is not None:
@@ -862,8 +886,9 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             flush()
             pline = line
             c = _strip_dollar(_display_command(plain_rest))
+            dropped, c = strip_quiet_commands(c, prompts)
             if c:
-                cmd = c
+                cmd, quiet = c, dropped or None
             continue
         buf.append(line)
     flush()
@@ -877,15 +902,15 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             following = sections[i][0]
 
     segments: list[Segment] = []
-    for index, (name, body, started) in enumerate(sections):
+    for index, (name, body, started, dropped) in enumerate(sections):
         pre, rest = _finish(body)
         if any(line.strip() for line in rest):
-            segments.append(Segment(len(segments) + 1, name, pre, rest, len(rest), started))
+            segments.append(Segment(len(segments) + 1, name, pre, rest, len(rest), started, dropped))
         elif name and (_f5_keep_word(name) if f5_hosts is not None else _first_word(name)) in KEEP_EMPTY_COMMANDS:
             # 出力が空でも、見るためのコマンドの区間は残す(ADR-0201 決定4)。
             # ただし、次のコマンドが同じか語の途中で続くなら、Tab で補った跡なので残さない(ADR-0237 決定1)
             following_command = next_commands[index]
             if following_command is not None and _tab_remnant(name, following_command):
                 continue
-            segments.append(Segment(len(segments) + 1, name, pre, (), 0, started))
+            segments.append(Segment(len(segments) + 1, name, pre, (), 0, started, dropped))
     return SplitResult(prompts, source, tuple(segments), marks)

@@ -28,7 +28,7 @@
 | `constraints.txt` | 同梱する部品の版（開発環境の `.venv` と同じ） |
 | `runtime_packages.py` | 同梱する部品の名前（ライセンスの文を集める対象） |
 | `smoke_test.sh` / `smoke_test.ps1` | できたコマンド版の中身の確かめ（通信しない・キーに触らない） |
-| `README-first.txt` | 配るものに入れる「はじめにお読みください」 |
+| `README-first.txt`・`README-first.en.txt` | 配るものに入れる「はじめにお読みください」と、その英語版「READ ME FIRST」。片方を直したらもう片方も直す |
 | `build_mac.sh` / `build_windows.ps1` | 上をまとめて流すスクリプト |
 | icons/ | アプリのアイコン（Mac の .icns、Windows の .ico と、その元。作り直し方は icons/README.md。ADR-0173） |
 

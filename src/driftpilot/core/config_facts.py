@@ -29,6 +29,7 @@ from driftpilot.config_parser.platforms import patterns_fingerprint
 from driftpilot.core.compare import (
     _input_forms,
     _input_hints,
+    _joined_commands,
     _pager_marks,
     _platform_auto,
     _platform_mismatch,
@@ -192,9 +193,18 @@ def _notice_json(warning: SafetyWarning) -> dict[str, Any]:
 
 
 def _notices(
-    text: str, name: str, notes: Sequence[InputNote], body: str, split_pager: Any, platform: str, auto: Any
+    text: str,
+    name: str,
+    notes: Sequence[InputNote],
+    body: str,
+    split_pager: Any,
+    platform: str,
+    auto: Any,
+    selected: Any = None,
 ) -> list[dict[str, Any]]:
-    """compare の extra と同じ並び(input_form・input_hint・platform_auto か platform_mismatch・pager_marks)。
+    """compare の extra と同じ並び(input_form・input_hint・platform_auto か platform_mismatch・pager_marks・joined_command)。
+
+    joined_command(ADR-0263 決定3。REQ-401)は、選んだ区間 selected がくっついたコマンドの行から外した形のときだけ出る。
 
     1 つの入力は compare の変更前の側として判定し、その側の知らせだけを取って side を null にする。判定は書き直さない。
     """
@@ -211,6 +221,7 @@ def _notices(
         *_input_hints(request),
         *platform_notes,
         *_pager_marks({"before": split_pager, "after": split_log("")}),
+        *_joined_commands({"before": selected, "after": None}),
     ]
     return [_notice_json(w) for w in found if w.side in ("before", None)]
 
@@ -279,7 +290,7 @@ def config_facts(
         used = auto.used
     else:
         used = platform
-    notices = _notices(text, name, notes, body, split, platform, auto)
+    notices = _notices(text, name, notes, body, split, platform, auto, chosen)
     try:
         ir = parse_config(body, used)
     except Exception as exc:  # noqa: BLE001 - 中身・例外の文は持ち出さず、型の名前だけを返す

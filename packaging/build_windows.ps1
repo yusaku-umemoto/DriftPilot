@@ -56,6 +56,7 @@ $PyVer = (& $Py -c "import platform; print(platform.python_version())").Trim()
 $Text = ($Licenses -join "`n") + "`n`nPython $PyVer`nPSF License`n" + (Get-Content -Raw -Encoding UTF8 "$Base\LICENSE.txt")
 [IO.File]::WriteAllText("$Root\$Out\THIRD_PARTY_LICENSES.txt", $Text, (New-Object Text.UTF8Encoding $false))
 Copy-Item "packaging\README-first.txt" "$Out\はじめにお読みください.txt"
+Copy-Item "packaging\README-first.en.txt" "$Out\READ ME FIRST.txt"
 
 Write-Host "== 5/6 zip"
 $Zip = "dist\DriftPilot-$Version-windows-x64.zip"

@@ -5,7 +5,7 @@
 - 毎回、新しい一時フォルダを作業フォルダにして動かし、終わったら消す。DriftPilot の作業フォルダ・設定の場所は渡さない
 - 文(伏せた後の文)は標準入力(UTF-8)で渡し、引数には入れない(引数の長さの上限と、プロセスの一覧に本文が出るのを避ける)
 - 道具を使わせない・利用者の設定を読ませない指定を付ける(Claude は --tools "" と --safe-mode、Codex は
-  --sandbox read-only と --disable shell_tool と --ignore-user-config)。指定が使えない古い版でも、外して呼び直さない
+  --sandbox read-only と --disable shell_tool と --ignore-user-config と、-c で検索などの道具を止める指定(ADR-0264))。指定が使えない古い版でも、外して呼び直さない
 - 回答は CLI の出力の本文。CLI の出力・エラー出力の文面は例外に入れない(ADR-0018 決定7)。例外は except の外で作り、
   CLI の出力を持つ例外(TimeoutExpired など)を __context__ につながない
 - CLI が見つからない → LLMClientUnavailable。時間切れ → CLI を子のプロセスごと止めて LLMConnectionError。
@@ -135,6 +135,26 @@ def _effort_args(kind: str, effort: str | None) -> list[str]:
     return ["-c", f'model_reasoning_effort="{effort}"']
 
 
+# Codex CLI の検索・画像・別の AI などの道具を止める指定(ADR-0264 決定1)。並びはここだけに書く。codex-cli 0.166.0 で確かめた。
+# --disable は知らない名前だと CLI が誤りで止まるため使わず、-c features.<名前>=false(知らない名前でも警告だけで動く)で止める。
+CODEX_TOOLS_OFF_ARGS: tuple[str, ...] = (
+    "-c",
+    'web_search="disabled"',
+    "-c",
+    "features.view_image=false",
+    "-c",
+    "features.apps=false",
+    "-c",
+    "features.plugins=false",
+    "-c",
+    "features.multi_agent=false",
+    "-c",
+    "features.goals=false",
+    "-c",
+    "features.image_generation=false",
+)
+
+
 def _codex_args(work: Path, answer_file: Path, model: str | None, effort: str | None = None) -> list[str]:
     # codex-cli 0.164.0 の exec の指定(--ignore-user-config と --disable shell_tool は判断の記録 5)
     return [
@@ -151,6 +171,7 @@ def _codex_args(work: Path, answer_file: Path, model: str | None, effort: str | 
         "--ignore-user-config",
         "--disable",
         "shell_tool",
+        *CODEX_TOOLS_OFF_ARGS,  # モデル・深さの有無にかかわらず必ず付ける(この 2 つは最後に置く)
         *_model_args(model),
         *_effort_args(CODEX_CLI, effort),
     ]

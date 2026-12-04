@@ -66,31 +66,41 @@ FortiGate and Si-R samples are in [`examples/`](examples/README.md), with a shor
 
 <img src="docs/images/gui-compare-en.png" alt="The DriftPilot compare window showing the side-by-side differences of two Cisco configs" width="800">
 
-Choose the before and after files (**Browse…**, **Paste…**, or drag and drop) and press **Compare**. DriftPilot detects the device type and shows the result in three tabs:
+Set the before and after files (**Browse…**, **Paste…**, or drag and drop) and the comparison starts automatically. DriftPilot detects the device type and shows the result in three tabs:
 
 - **Structured compare** — changes by meaning (interfaces, BGP neighbors, ACL entries, SNMP and so on), not by line position.
 - **Simple compare** — the familiar side-by-side line diff. The screenshot shows it with "Show differences only".
 - **Lines not structured** — lines DriftPilot could not read into its structure, so nothing is dropped silently.
 
-**Analyze with AI** (optional) sends the differences, with secrets masked, to the AI you set up, and the answer appears next to the result.
+**Analyze with preset question** (optional) sends the differences, with secrets masked, to the AI you set up, and the answer appears next to the result. You can also type your own question about the differences shown.
 
 ### Batch compare
 
 <img src="docs/images/gui-batch-en.png" alt="The DriftPilot batch compare window with three device pairs: Fujitsu Si-R, Cisco and FortiGate" width="800">
 
-Open **Batch compare…**, pick a "before" folder and an "after" folder, and press **Run**. DriftPilot pairs the files by file name (or hostname), detects each device type — Cisco, FortiGate and Si-R can be mixed in one run — and compares every pair at once.
+Open **Batch compare…**, pick a "before" folder and an "after" folder, and press **Run**. DriftPilot pairs the files by file name (or hostname), detects each device type — different devices can be mixed in one run — and compares every pair at once.
 
 - See at a glance which devices changed and how many differences each has.
 - Double-click a pair (or **Open in compare window**) to see its details.
 - Save the results, export them as HTML/CSV, or ask the AI for the key points of every pair.
 
+### Log viewer
+
+<img src="docs/images/guide-log-viewer-en.png" alt="The DriftPilot log viewer showing a log of two devices, split into devices, commands and output" width="800">
+
+Open **Log viewer…** to read one terminal log split by device and by command. You can search it, copy from it, write one file per device, and ask the AI about it (masked and confirmed before sending).
+
 ## Features
 
-- **Config comparison:** Compares Cisco-style configs (indented configs such as IOS and IOS-XE), FortiGate and Fujitsu Si-R configs by meaning rather than by line order (structured comparison). Parts it cannot parse are compared line by line (raw comparison).
+- **Config comparison:** Compares the configs of these devices by meaning rather than by line order (structured comparison). Parts it cannot parse are compared line by line (raw comparison).
+  - Indented, Cisco-style configs (Cisco IOS, IOS-XE, NX-OS, IOS-XR and ASA, Arista EOS, HPE Aruba, Huawei VRP, NEC IX, Allied Telesis AW+ and others)
+  - FortiGate and FortiSwitch, Fujitsu Si-R, Yamaha RTX, Juniper Junos, Palo Alto PAN-OS, Check Point Gaia and F5 BIG-IP
+  - How much can be read by meaning depends on the device. Other devices can still be compared line by line.
 - **show comparison:** Compares `show` command output as tables where possible.
 - **Logs with many commands:** If one file contains several configs and `show` outputs, they are split by command and compared one by one.
 - **Batch comparison:** Pick a "before" folder and an "after" folder; files are paired by file name or hostname and compared together.
 - **AI analysis (optional):** Ask an AI model for the key points and impact of the differences. Works with OpenAI-compatible and Anthropic APIs, and with local CLIs.
+- **Log viewer:** Read one terminal log split by device and by command.
 - **Output:** Save results as JSON, HTML or CSV.
 
 ## How secrets are protected
@@ -194,7 +204,7 @@ Run `driftpilot --help` to see all commands, or read the [command-line guide](do
 
 ## Status
 
-Version 0.2.12 (preview). The UI and output formats may still change. Bug reports and sample configs that DriftPilot reads badly are welcome in [Issues](https://github.com/yusaku-umemoto/DriftPilot/issues) — please replace real addresses, hostnames and secrets with example values first.
+Version 0.2.13 (preview). The UI and output formats may still change. Bug reports and sample configs that DriftPilot reads badly are welcome in [Issues](https://github.com/yusaku-umemoto/DriftPilot/issues) — please replace real addresses, hostnames and secrets with example values first.
 
 ## License
 
