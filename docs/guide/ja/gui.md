@@ -136,6 +136,10 @@ DriftPilot は中身から機種を見分け（[読める機種](#読める機�
 ファイルが複数のコマンドの入った端末のログ（`show ip interface brief` と `show running-config` を打った SSH のやり取りを保存したものなど）のときは、機器のプロンプト（`edge-rtr-01#` など）を見つけて、コマンドごとの区間に分けます。行数の横に `32 行 / 3 区間` のように出ます。
 
 - 左の「**コマンドの組**」に、両方にあるコマンドを、状態と差分の数とともに並べます。コマンドは名前で、出てきた順に組にします
+- 「**状態の変化 (6)**」は、状態が変わったポート・隣接・経路だけ（落ちた・戻った・切れた・消えた・増えた）を 1 つの表に出します（「全コマンド比較結果」の左。比べ終わったとき、1 行以上あればこのタブが開きます）。列は種類（ポート・OSPF 隣接・BGP 隣接・EIGRP 隣接・経路）・対象・変更前・変更後・コマンドです。対象のコマンドは `show interfaces status`・`show ip interface brief`・`show interfaces description`・`show interfaces brief`・`show ip ospf neighbor`・`show ip bgp summary`・`show bgp summary`・`show ip eigrp neighbors`・`show ip route`・`show route` と、FortiGate の `get system interface physical`・`get router info bgp summary`・`get router info ospf neighbor`・`get router info routing-table all` です。同じポートが複数のコマンドに出たときは 1 行にまとめます。対象のコマンドの組を読めなかったときはこのタブは出ず、読めても変化が無いときは「ポート・隣接・経路の状態は変わっていません」と出ます。**これは全部の違いではありません**。要約に入らない違い（対象のコマンド以外の show、読めなかった組）は、表の下の 1 行に数と名前が出るので、「全コマンド比較結果」のタブで確かめてください。設定（config）の違いも、このタブには入りません
+
+  <img src="../../images/guide-state-ja.png" alt="状態の変化のタブ。落ちたポート、切れた隣接、消えた経路が 1 行ずつ並ぶ" width="800">
+
 - 「**全コマンド比較結果**」は、全部の組の差分を 1 つの表に出します（最初の列がコマンド）。左で組を選ぶと、ほかのタブにはその組だけが出ます
 - 上の「**区間の選択**」で、各ファイルの 1 つの区間だけを比べることもできます（「自動」は全部の組を比べます）
 - 「**相手を選ぶ…**」で、コマンドの相手を手で選び直せます（同じコマンドを 2 回打ったとき、`show run | section bgp` と `show run` を組にしたいときなど）。「**組を外す**」で組を外します。変わった組だけを比べ直します

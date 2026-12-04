@@ -8,22 +8,75 @@
 - cancel_all(): 動いているものすべてに cancelled を返し、後から届いた返事を捨てる
 - respond に渡すのは {"content": 文字} か {"error": "failed"|"timeout"|"cancelled"}(1 つの start につき 1 回だけ)
 - 失敗の文・返事・送った文は、ログにも標準エラーにも例外の文にも出さない(種類だけ)
+
+渡した値だけで決まる部分は、窓(CompareApi)から次の関数に出した(ADR-0265 決定3 / REQ-405)。どれも窓の値・ロックに触らず、記録に何も出さない。
+
+- voice_context(first_request, answer, turns): 直しに付けるやり取り。新しい方から VOICE_CONTEXT_LIMIT 件まで、古い順
+- voice_prompt(messages, sent_words, extra_words, max_prompt_chars): 送る文。断るときは None
+- same_destination(sent, current, name_only): 送り先の記録と今のプロファイルが同じか
 """
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from driftpilot.llm_analyzer import LLMClient
+from driftpilot.llm_analyzer.follow_up import check_question, prompt_too_long
+from driftpilot.llm_analyzer.masking import normalize_words
 from driftpilot.llm_analyzer.pair_suggestion import strip_think
 
 CORRECT_TIMEOUT = 30.0  # 秒。テストは monkeypatch で短くする
+VOICE_CONTEXT_LIMIT = 20  # 直しに付けるやり取りの件数の上限(新しい方から)
 
 ERROR_FAILED = "failed"
 ERROR_TIMEOUT = "timeout"
 ERROR_CANCELLED = "cancelled"
 
 Respond = Callable[[dict[str, Any]], None]
+
+
+def voice_context(
+    first_request: str | None, answer: str, turns: Sequence[tuple[str, str]]
+) -> tuple[dict[str, str], ...]:
+    """そのやり取りの最初の依頼の文(user)・AI の最初の答え(assistant)・続く追加の質問と答えを、
+    古い順の {"role", "content"} にして、新しい方から VOICE_CONTEXT_LIMIT 件まで。
+    最初の送信の本文・全文・考えている内容・伏せを外した文は入れない。"""
+    items: list[tuple[str, str]] = []
+    if first_request:
+        items.append(("user", first_request))
+    items.append(("assistant", answer))
+    for question, reply in turns:
+        items += [("user", question), ("assistant", reply)]
+    return tuple({"role": role, "content": content} for role, content in items[-VOICE_CONTEXT_LIMIT:])
+
+
+def voice_prompt(
+    messages: Sequence[Any], sent_words: Sequence[str], extra_words: Sequence[str], max_prompt_chars: int
+) -> str | None:
+    """送る文(messages の content を空行でつないだもの)。断るとき(None)の条件は次のどれか(中身は文に出さない)。
+
+    messages が空・content が文字でない・どれかの content が質問と同じ確かめ(check_question。秘密の語は送ったときの語 sent_words と
+    今の設定の語 extra_words の両方。長さの上限は送る文全体の上限 max_prompt_chars。ADR-0259)で断られる・つないだ文が上限を超える。
+    """
+    if not messages:
+        return None
+    contents: list[str] = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            return None
+        contents.append(content)
+    words = normalize_words([*sent_words, *extra_words])
+    for content in contents:
+        if check_question(content, words, max_chars=max_prompt_chars) is not None:
+            return None
+    prompt = "\n\n".join(contents)
+    return None if prompt_too_long(prompt, max_prompt_chars) else prompt
+
+
+def same_destination(sent: tuple[str, str], current: tuple[str, str], name_only: bool) -> bool:
+    """送り先の記録と今の使用中のプロファイルが同じか(保存から戻した記録は id が無いので名前で比べる)。"""
+    return sent[1] == current[1] if name_only else sent[0] == current[0]
 
 
 class _Job:

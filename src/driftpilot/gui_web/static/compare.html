@@ -307,6 +307,9 @@
              AI の欄を隠している間（別の窓で出していないとき）は、その隣に「« AI」（AI の欄を出す。ADR-0216 決定5）を出す。タブの並び（tablist）の外に置く -->
         <div class="pilot-tabs-bar">
           <div class="pilot-tabs" role="tablist">
+            <!-- 「状態の変化」のタブ（ADR-0266 決定5 / REQ-407）。「全コマンド比較結果」の左。まとめて比べて、読めた対象のコマンドの組があるときだけ出す
+                 （題は Python が「状態の変化 (N)」で渡す。無いときは null で、隠す） -->
+            <button type="button" class="pilot-tab" role="tab" id="tab-state" aria-controls="panel-state" aria-selected="false" data-text="compare.tab.state" hidden></button>
             <!-- 「全コマンド比較結果」のタブ（ADR-0152 決定7・ADR-0193 決定5）。まとめて比べたときだけ出す（題は Python が「全コマンド比較結果 (N)」で渡す） -->
             <button type="button" class="pilot-tab" role="tab" id="tab-all" aria-controls="panel-all" aria-selected="false" data-text="compare.tab.all" hidden></button>
             <button type="button" class="pilot-tab" role="tab" id="tab-structured" aria-controls="panel-structured" aria-selected="true" data-text="compare.tab.structured"></button>
@@ -325,6 +328,34 @@
           <button type="button" class="pilot-button pilot-button--secondary" id="find-prev" data-text="log_view.find.prev"></button>
           <button type="button" class="pilot-button pilot-button--secondary" id="find-next" data-text="log_view.find.next"></button>
           <button type="button" class="pilot-icon-button" id="find-close" data-text="compare.find.close_icon" data-label="compare.find.close"></button>
+        </div>
+        <!-- 状態の変化（ADR-0266 決定5 / REQ-407）。列は種類・対象・変更前・変更後・コマンド。行は state_rows() で取り、文字は textContent だけで入れる。
+             表の下の 3 つの文（0 行のとき・1,000 行を超えるとき・要約に入らない違い）は、あるときだけ出す -->
+        <div class="pilot-tabpanel pilot-fill" role="tabpanel" id="panel-state" aria-labelledby="tab-state" hidden>
+          <div class="pilot-table-wrap" tabindex="0">
+            <table class="pilot-table pilot-table--fixed" id="state-table">
+              <colgroup>
+                <col class="pilot-col-state-kind">
+                <col class="pilot-col-state-target">
+                <col class="pilot-col-state-value">
+                <col class="pilot-col-state-value">
+                <col class="pilot-col-state-command">
+              </colgroup>
+              <thead>
+                <tr>
+                  <th scope="col" data-text="compare.state.col.kind"></th>
+                  <th scope="col" data-text="compare.col.target"></th>
+                  <th scope="col" data-text="compare.col.before"></th>
+                  <th scope="col" data-text="compare.col.after"></th>
+                  <th scope="col" data-text="compare.multi.col.command"></th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p class="pilot-note pilot-lines" id="state-empty" hidden></p>
+          <p class="pilot-note pilot-lines" id="state-more" hidden></p>
+          <p class="pilot-note pilot-lines" id="state-others" hidden></p>
         </div>
         <!-- 全部の組の差分（ADR-0152 決定7）。列はコマンド・操作・カテゴリ・対象・変更前・変更後。行は all_rows() で取る -->
         <div class="pilot-tabpanel pilot-fill" role="tabpanel" id="panel-all" aria-labelledby="tab-all" hidden>

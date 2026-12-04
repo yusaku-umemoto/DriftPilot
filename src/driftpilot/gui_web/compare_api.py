@@ -109,16 +109,19 @@ JavaScript(static/js/compare.js)は返した JSON を描くことと、操作を
 - 「HTML・CSV で出力…」(export_result。ADR-0156 / REQ-216): 押せるのは保存と同じ条件で、保存した結果を開いていないとき(can_export)。
   既定は伏せる: 設定の秘密の語を読めなければ出さない。差分の行・組の名前・ファイル名は AI に送るときと同じ判定で伏せ(model の
   compare_report・multi_report)、新しいファイルに書く(上書きしない)。チェックを外したとき(masked が偽)だけ、判定に通さず画面と
-  同じ値で出す。そのときは設定を読まない(ADR-0257)
+  同じ値で出す。そのときは設定を読まない(ADR-0257)。保存の書き出しと、報告書の作り手・組み立て・書き出しは result_files.py の関数に出した
+  (REQ-405。ロックの中で読む・ロックの外でダイアログを待つ・もう一度確かめる流れと、窓の値の書き換え・知らせはここに残す)
+- 音声入力の LLM の直し(ADR-0233 決定4 / REQ-342): 送る文・やり取りの文脈・送り先の比べ方は voice_correct.py の関数
+  (voice_prompt・voice_context・same_destination。REQ-405)に出した。ロックの中で読み、ロックの外で送り、もう一度確かめる流れはここに残す
 
 - 届いたところから答えを出す(ADR-0157 決定5〜8 / REQ-217 §5): 承認して送る2回目(_answer_preview)・1組の自動送信(_auto_send)・
-  追加の質問(_ask_in_thread)だけ、要求に on_delta(_AnswerStream)を付ける。届いた文字は 0.15 秒に1回まで
+  追加の質問(_ask_in_thread)だけ、要求に on_delta(answer_progress.AnswerStream。値と処理は answer_progress.AnswerProgress。REQ-404)を付ける。届いた文字は 0.15 秒に1回まで
   {"type": "compare.partial", "revision", "blocks", "target"} で画面に知らせ(ロックの外)、view の partial にも持つ。
   途中の文字は _turns・LlmAnalysis.answer・保存の結果・追加の質問の文・ログ・例外に入れない。全部届いたら・失敗したら partial は null。
   中止(比較の中止・質問の中止・窓を閉じる)では on_delta が StreamStopped を出して読むのをやめ、ためた文字があれば
   stopped と注記を付けて partial に残す(保存しない)。次の送信・結果を消す・入力を変えるで消す(1組の比較の組の切り替えは無い)。
   まとめての比較の全体の送信(承認した2回目・auto_send_all)にも付ける(ADR-0152 決定10)
-- AI が考えている内容(ADR-0169 / REQ-231 §5): on_delta を付ける所に on_thinking(_AnswerStream.thinking)も付ける。
+- AI が考えている内容(ADR-0169 / REQ-231 §5): on_delta を付ける所に on_thinking(AnswerStream.thinking)も付ける。
   考えは ThinkingBuffer にため(見えない文字を外し、20,000 文字で切る)、答えと同じ 0.15 秒の決まりで compare.partial と
   view の partial に "thinking": {text, cut, cut_note} か null を入れる(答えの文字が無いときの blocks は [])。
   全部の答えが結果ややり取りに入ったら、途中の答えを消す前に考えを _thinking に移し、view の thinking({…, target, revision})で返す。
@@ -158,7 +161,7 @@ JavaScript(static/js/compare.js)は返した JSON を描くことと、操作を
   AI の面のクルクルの文(途中の答えが出ている間は null)。busy は今のまま入力の欄とボタンの押せる条件
 - API が返したエラーの文(ADR-0168 決定5 / REQ-230 §7): 比較の窓が送る全部の道(承認した2回目・1組の自動送信・まとめての比較の
   全体の送信・追加の質問)で、LLMResponseError の api_error を利用者の秘密の語でもう一度掃除した文と秒を _api_error に持つ
-  (解析は要求の on_api_error に _ApiErrorSink を付ける。追加の質問は例外から読む)。view の api_error は AI の面の折りたたみの
+  (解析は要求の on_api_error に answer_progress.ApiErrorSink を付ける。追加の質問は例外から読む)。view の api_error は AI の面の折りたたみの
   題・文・注記・番号(文が無ければ null)。429 で秒があれば、結果の AI の行と追加の質問の知らせに秒を出す。
   次の送信・結果を消す・入力を変える・比較し直す・閉じる・答えがやり取りに入ると消す。ログ・例外・保存・_turns・コピーの文に入れない
 
@@ -177,7 +180,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from driftpilot.batch_io import JSONL_SUFFIX, DeviceSplitError, ResultsWriteError, write_new_bytes
+from driftpilot.batch_io import JSONL_SUFFIX, DeviceSplitError
 from driftpilot.core import (
     DEFAULT_MAX_TOTAL_DIFFS,
     MAX_PATTERNS,
@@ -194,26 +197,35 @@ from driftpilot.core import (
     whole_candidates,
     whole_sections,
 )
+from driftpilot.gui_web.answer_progress import (
+    TARGET_ANALYSIS,
+    TARGET_FOLLOW_UP,
+    AnswerProgress,
+    AnswerStream,
+    ApiErrorSink,
+    done_thought,
+)
 from driftpilot.gui_web.bridge import Api, _failure, _guarded, notify
+from driftpilot.gui_web.call_errors import BadRequest as _BadRequest
 from driftpilot.gui_web.drop_order import dropped_paths, order_pair
 from driftpilot.gui_web.rule_ai import RuleAi
 from driftpilot.gui_web.session import WebSession
+from driftpilot.gui_web.state_summary_view import NOT_READ, StateSummaryState, summarizing, unwrap
+from driftpilot.gui_web.table_filters import SYNC_CATEGORY, SYNC_RAW, TableFilters
 from driftpilot.gui_web.settings_change import PROFILES, RAW_DEFAULTS, SETTINGS, SettingsChange, quietly
 from driftpilot.gui_web.voice import PANE_AI as VOICE_PANE_AI
 from driftpilot.gui_web.voice import PANE_COMPARE as VOICE_PANE_COMPARE
 from driftpilot.gui_web.voice import TARGET_BOTH as VOICE_TARGET_BOTH
 from driftpilot.gui_web.voice import VoiceHub, hidden_view
-from driftpilot.gui_web.voice_correct import VoiceCorrector
+from driftpilot.gui_web.result_files import FileResult, report_plan, save_file, write_report
+from driftpilot.gui_web.voice_correct import VoiceCorrector, same_destination, voice_context, voice_prompt
 from driftpilot.llm_analyzer import (
-    THINKING_CUT_NOTE,
     ApiErrorText,
     InstructionEdit,
     LLMClient,
     PromptParts,
-    ThinkingBuffer,
     for_display,
 )
-from driftpilot.llm_analyzer.api_error import looks_like_context_limit
 from driftpilot.llm_analyzer.client import LLMConnectionError, LLMResponseError, StreamStopped, ask_with_deltas
 from driftpilot.llm_analyzer.follow_up import (
     ANSWER,
@@ -282,8 +294,6 @@ from driftpilot.messages import (
     COMPARE_AI_SHOWN_UNREAD,
     COMPARE_AI_PREPARING,
     COMPARE_AI_PROFILE_FAILED_TITLE,
-    COMPARE_API_ERROR_NOTE,
-    COMPARE_API_ERROR_TITLE,
     COMPARE_AUTO_SENDING,
     COMPARE_ELAPSED_MARK,
     COMPARE_CLEAR_BUSY,
@@ -314,7 +324,6 @@ from driftpilot.messages import (
     COMPARE_LLM_SETTINGS_TITLE,
     COMPARE_MULTI_NOTHING_TO_SAVE,
     COMPARE_OPEN_FAILED_TITLE,
-    COMPARE_PARTIAL_STOPPED,
     COMPARE_PROMPT_FAILED_TITLE,
     COMPARE_READ_FAILED_TITLE,
     COMPARE_SAVE_FAILED_TITLE,
@@ -327,11 +336,9 @@ from driftpilot.messages import (
     DIALOG_NO,
     DIALOG_OK,
     DIALOG_YES,
-    EXPORT_REDACT_FAILED,
     FOLLOW_UP_ANSWER_LABEL,
     FOLLOW_UP_QUESTION_LABEL,
     HANDOFF_NOT_STARTED,
-    CONTEXT_LENGTH_HINT,
     LIMITS_SCREEN_HINT,
     LLM_PREVIEW_DIFF,
     LLM_PREVIEW_DONT_SEND,
@@ -361,8 +368,6 @@ from driftpilot.messages import (
     compare_send_pairs,
     compare_status_with_reread,
     compare_warning_line,
-    export_saved,
-    export_saved_unmasked,
     export_settings_unreadable,
     follow_up_destination_changed,
     follow_up_failed,
@@ -374,9 +379,7 @@ from driftpilot.messages import (
     gui_web_call_failed,
     instruction_too_long,
     llm_full_text_preview,
-    llm_screen_lines,
     multi_unpaired_not_saved,
-    saved_notice,
     prompt_refused_text,
     user_prompt_template_ignored,
     with_prompt_limit_hint,
@@ -400,7 +403,6 @@ from driftpilot.screen_model.model import (
     MultiView,
     OutcomeView,
     PreviewView,
-    RedactError,
     SavedResultError,
     ScreenInput,
     Side,
@@ -421,17 +423,13 @@ from driftpilot.screen_model.model import (
     build_save_record,
     carry_send_checks,
     category_counts,
-    compare_report,
     compare_screen,
-    export_bytes,
     export_choices,
     export_filename,
-    export_words,
     find_diff,
     fold_ranges,
     input_summary,
     is_current,
-    multi_report,
     multi_rest,
     multi_view,
     opened_multi,
@@ -450,8 +448,6 @@ from driftpilot.screen_model.model import (
     read_saved_raw,
     resaved_lines,
     row_target,
-    save_multi,
-    save_result,
     save_state,
     segment_index,
     segment_items,
@@ -473,7 +469,6 @@ from driftpilot.screen_model.model import (
     web_kind_platform,
     web_settings_summary,
     whole_answer_lines,
-    whole_holder,
     with_full_text,
     with_question,
 )
@@ -517,40 +512,12 @@ from driftpilot.messages import (
     CAPI_INPUT_FILE_TYPES,
     CAPI_OPEN_RESULT_FILE_TYPES,
     RAW_OPTIONS_INVALID_TITLE,
-    COMPARE_COL_AFTER,
-    COMPARE_COL_BEFORE,
-    COMPARE_COL_CATEGORY,
-    COMPARE_COL_OP,
-    COMPARE_COL_TARGET_ITEM,
-    COMPARE_FILTER_OVER,
-    COMPARE_FILTER_RAW_BLOCKED,
-    COMPARE_FILTER_RAW_VALUES,
-    GUI_WEB_TEXTS,
-    compare_filtered,
-    compare_filtered_no_match,
-    compare_same_hidden,
-    compare_same_only,
 )
 from driftpilot.screen_model.column_filters import (
-    OP_FIXED,
-    RAW_MARK_VALUES,
-    RAW_TEXT_MAX,
-    STRUCTURED_COLUMNS,
     find_visible_diff,
-    next_selection,
-    raw_hidden,
-    raw_mark_value,
-    raw_skip_positions,
-    structured_cell,
-    structured_hidden,
-    value_list,
 )
 from driftpilot.screen_model.same_changes import (
-    SameKey,
     same_change_counts,
-    same_change_keys,
-    same_counts_of,
-    same_hidden_rows,
 )
 from driftpilot.screen_model.settings_model import (
     ProfileChoices,
@@ -561,7 +528,7 @@ from driftpilot.screen_model.settings_model import (
     use_selected,
 )
 from driftpilot.screen_model.worker import CompareWorker
-from driftpilot.storage import StorageError, StoredRecord, resaved_record
+from driftpilot.storage import StoredRecord, resaved_record
 from driftpilot.ui_state import (
     COMPARE_AI_HIDDEN_KEY,
     COMPARE_SPLIT_LEFT_KEY,
@@ -574,13 +541,8 @@ from driftpilot.ui_state import (
 CHANGED_EVENT = "compare.changed"
 # 「設定…」で開けるタブ(省くと今と同じ。知らせの「更新…」は "update"。REQ-252 §5)
 SETTINGS_TABS = (None, "update")
-# 届いたところまでの答えの知らせ(ADR-0157 決定5)。static/js/compare.js が受け、最後の左の吹き出しに描く
-PARTIAL_EVENT = "compare.partial"
-# 途中の答えを知らせる間隔の下限(秒)。時計はテストで差し替える
-STREAM_PAINT_SECONDS = 0.15
+# 比べている間の進み具合の時計(途中の答えの時計は answer_progress の _clock)。時計はテストで差し替える
 _clock = time.monotonic
-# 途中の答えをどこに描くか(最初の解析の答えか、追加の質問の答えか)
-TARGET_ANALYSIS, TARGET_FOLLOW_UP = "analysis", "follow_up"
 # 窓のファイルのダイアログの種類(webview.FileDialog の OPEN・SAVE の値。webview は読まない)と、選べるファイルの種類(wx と同じ)
 DIALOG_OPEN = 10
 DIALOG_FOLDER = 20
@@ -595,6 +557,9 @@ KIND_VALUES = tuple(value for value, _ in KIND_CHOICES)
 TAB_ORDER = ("structured", "raw", "unparsed")
 # 「全部」のタブ(ADR-0152 決定7)。まとめて比べたときだけ結果のタブの先頭に出す。行は all_rows() で渡す(TAB_ORDER には入れない)
 TAB_ALL = "all"
+# 「状態の変化」のタブ(ADR-0266 決定5 / REQ-407)。「全部」のタブの左。要約は state_summary_view の部品が持ち、行は state_rows() で渡す。
+# AI の対象(_current_target)は「全部」のタブと同じ扱い
+TAB_STATE = "state"
 # 画面がまだ知らせていないときに表示中とみなす (タブ, カテゴリ)(REQ-312 §2: 構造化比較のタブ・絞り込み無し)
 DEFAULT_SHOWN: tuple[str, str | None] = ("structured", None)
 # 結果が無いときのタブの題(wx の最初の題と同じ)
@@ -622,10 +587,6 @@ AI_ONLY_RUNS = (RUN_PREVIEW, RUN_APPROVED)
 # view を描く窓(ADR-0160 決定6)。比較の窓と AI の窓。AI の知らせには印 NOTICE_PANE: PANE_AI を付ける(画面には出さない)
 PANE_COMPARE, PANE_AI = "compare", "ai"
 NOTICE_PANE = "pane"
-
-
-class _BadRequest(Exception):
-    """画面から受け取った引数の形が違う。"""
 
 
 def _filters(view: OutcomeView | None, context: int = RAW_FOLD_CONTEXT) -> dict[str, Any]:
@@ -748,9 +709,6 @@ class _Correction:
     opened_saved: "_OpenedSaved | None"
 
 
-# LLM の直しに渡す文脈の上限(新しい方から。ADR-0233 決定4)
-VOICE_CONTEXT_LIMIT = 20
-
 # 表示中の差分の対象(REQ-312 / ADR-0218 決定3): (タブ, カテゴリ, まとめての比較で組を選んでいるときの pairs の位置)。
 # 全コマンド比較結果のタブは ("all", None, None)
 _Target = tuple[str, str | None, int | None]
@@ -810,33 +768,6 @@ class _ShownInfo:
     skip_raw: tuple[int, ...] | None = None
 
 
-@dataclasses.dataclass(frozen=True)
-class _FilterSource:
-    """列の絞り込みの窓の材料(_filter_source が作る。REQ-391)。
-
-    cells は列の値(行ごと)、fixed は件数が 0 でも出す値、labels は値の表示の文字(無ければ値そのまま)、ordered は決まった並び
-    (無ければ件数の多い順)、current は今選んでいる値の集まり(絞っていなければ None)、label は列の名前。
-    """
-
-    cells: list[str]
-    fixed: tuple[str, ...]
-    labels: Mapping[str, str] | None
-    ordered: tuple[str, ...] | None
-    current: frozenset[str] | None
-    label: str
-
-
-def _structured_labels() -> dict[str, str]:
-    """構造化比較の表の列の鍵 → 見出しの名前(表の上の 1 行と窓の題に使う)。"""
-    return {
-        "op": COMPARE_COL_OP,
-        "category": COMPARE_COL_CATEGORY,
-        "target_item": COMPARE_COL_TARGET_ITEM,
-        "before": COMPARE_COL_BEFORE,
-        "after": COMPARE_COL_AFTER,
-    }
-
-
 def _prompt_name(settings: LlmSettings) -> str:
     """最初の依頼の文に入れるプロンプトの名前(送ったときの設定の名前。無ければ「-」。ADR-0179 決定1)。"""
     return settings.prompt_profile_name or COMPARE_FIRST_REQUEST_NO_PROMPT
@@ -880,115 +811,6 @@ class _Asking:
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
-
-
-class _AnswerStream:
-    """要求の on_delta(ADR-0157 決定5)。届いた文字をため、STREAM_PAINT_SECONDS に1回まで画面に知らせる。
-
-    止める条件(比較の中止・質問の中止・窓を閉じている途中)なら StreamStopped を出す(接続が読むのをやめる)。
-    文字はこの小さなロックの中でため、知らせは api の _partial_changed がロックの外で送る。
-    worker・asking は始めた後に api がロックの中で入れる。ためた文字は text で読む(ログ・例外には入れない)。
-
-    thinking は要求の on_thinking(ADR-0169)。考えの文字を ThinkingBuffer にため(見えない文字を外し、上限で切る)、
-    答えと同じ STREAM_PAINT_SECONDS の決まりで知らせる(考えだけが届いている間も)。考えの文は thinking_view で読む。
-    """
-
-    def __init__(self, api: "CompareApi", target: str) -> None:
-        self._api = api
-        self.target = target
-        self.worker: CompareWorker | None = None
-        self.asking: _Asking | None = None
-        self._lock = threading.Lock()
-        self._text = ""
-        self._thinking = ThinkingBuffer()
-        self._changes = 0  # 答えの文字・考えの文字・切った印が変わった回数
-        self._painted = 0  # 前に知らせたときの変わった回数
-        self._painted_at: float | None = None
-
-    @property
-    def text(self) -> str:
-        with self._lock:
-            return self._text
-
-    def thinking_view(self) -> dict[str, Any] | None:
-        """考えの形 {text, cut, cut_note}。cut_note は切ったときだけ THINKING_CUT_NOTE(ほかは None)。考えが無ければ None。"""
-        with self._lock:
-            return _thinking_dict(self._thinking.text, self._thinking.cut)
-
-    def _paint(self) -> tuple[str, dict[str, Any] | None] | None:
-        """小さなロックの中で呼ぶ。知らせる時なら (答えの文字, 考えの形) を返し、知らせた印を進める。ほかは None。"""
-        now = _clock()
-        if self._changes > self._painted and (
-            self._painted_at is None or now - self._painted_at >= STREAM_PAINT_SECONDS
-        ):
-            self._painted = self._changes
-            self._painted_at = now
-            return self._text, _thinking_dict(self._thinking.text, self._thinking.cut)
-        return None
-
-    def stop_requested(self) -> bool:
-        worker, asking = self.worker, self.asking
-        return (
-            (worker is not None and worker.cancel_requested)
-            or (asking is not None and asking.cancelled)
-            or self._api._closing
-        )
-
-    def __call__(self, delta: str) -> None:
-        if self.stop_requested():
-            raise StreamStopped()
-        with self._lock:
-            if delta:
-                self._text += delta
-                self._changes += 1
-            paint = self._paint()
-        if paint is not None:
-            self._api._partial_changed(self, *paint)
-
-    def thinking(self, delta: str) -> None:
-        """要求の on_thinking(ADR-0169 決定4)。止める条件なら StreamStopped。足したら答えと同じ間隔で知らせる。"""
-        if self.stop_requested():
-            raise StreamStopped()
-        with self._lock:
-            before = (len(self._thinking), self._thinking.cut)
-            self._thinking.add(delta)
-            if (len(self._thinking), self._thinking.cut) != before:
-                self._changes += 1
-            paint = self._paint()
-        if paint is not None:
-            self._api._partial_changed(self, *paint)
-
-
-def _thinking_dict(text: str, cut: bool) -> dict[str, Any] | None:
-    """考えの形 {text, cut, cut_note}(判断の記録 1: 断り書きの文は THINKING_CUT_NOTE だけ。切っていなければ None)。"""
-    if not text:
-        return None
-    return {"text": text, "cut": cut, "cut_note": THINKING_CUT_NOTE if cut else None}
-
-
-def _done_thought(thought: dict[str, Any] | None, llm: LlmAnalysis | None) -> dict[str, Any] | None:
-    """全部の答えが結果に入ったときだけ考えを残す(AI 解析が done のとき。失敗・中止・送らなかったときは None)。"""
-    if thought is None or llm is None or llm.status != "done":
-        return None
-    return thought
-
-
-class _ApiErrorSink:
-    """要求の on_api_error(ADR-0168 決定5)。掃除した後のエラーの文と秒を、今の送信の受け取り口のときだけ api に持たせる。
-
-    target は "analysis"(解析)か "follow_up"(追加の質問)。文はログ・例外に入れない。
-    """
-
-    def __init__(self, api: "CompareApi", target: str) -> None:
-        self._api = api
-        self.target = target
-
-    def __call__(self, error: ApiErrorText) -> None:
-        api = self._api
-        with api._lock:
-            if api._api_error_sink is not self or api._closing:
-                return  # 消した後・次の送信を始めた後・閉じている途中に届いたものは捨てる
-            api._set_api_error(error, self.target)
 
 
 _PART_TITLES = {INSTRUCTION: LLM_PREVIEW_INSTRUCTIONS, DIFF: LLM_PREVIEW_DIFF, FULL: LLM_PREVIEW_FULL}
@@ -1059,9 +881,8 @@ class CompareApi(Api):
         self._asking: _Asking | None = None
         self._follow_up_epoch = 0
         self._follow_up_revision = 0
-        self._partial_revision = 0
-        self._thinking_revision = 0
-        self._api_error_revision = 0
+        # 届いている途中の答え・残した考え・API のエラー(番号 3 つもここ。クリアしても戻さない。REQ-404)
+        self._answer_progress = AnswerProgress()
         # 解析の前に打った文の欄を空にする番号(承認して送った答えが届いたときだけ増やす。REQ-206 §6)
         self._instruction_clear = 0
         # 開いたときの左の面の割合(null は初めの幅)と AI の欄を隠すか(REQ-370。窓の配置のファイル ui-state.json から 1 回だけ読む。REQ-374)。
@@ -1093,6 +914,8 @@ class CompareApi(Api):
         # 設定の窓で保存したら捨てて読み直す(ADR-0245 決定2。_forget_characters)。
         # 鍵は窓("compare"・"ai")。AI の窓を開き直したら、その窓の分だけ読み直す
         self._characters: dict[str, bool] = {}
+        # 「状態の変化」のタブの要約(REQ-407)。番号を進め続けるので、作るのは 1 回だけ(クリアは reset を呼ぶ)
+        self._state_summary = StateSummaryState()
         # 起動したときの状態(クリアも同じ処理で戻す。REQ-388)
         self._set_start_state()
         session.watch(self, self._changed)
@@ -1133,17 +956,12 @@ class CompareApi(Api):
         self._kind_shown = self._form["kind"]  # 機種の欄を合わせた種類(show から変わったときだけ系統の選択を戻す)
         self._last: tuple[ScreenInput, CompareRequest, CompareOutcome] | None = None
         self._outcome: OutcomeView | None = None  # 表示中の結果
-        # 構造化比較の表で隠している「同じ変更」(REQ-389 / ADR-0255)。隠した鍵の集まりと、だけ表示の鍵(隠すとだけ表示は同時に持たない)。
-        # メモリだけに持ち、設定・ui-state.json・保存・報告書・出力には書かない。新しい結果・クリアで消える(_reset_same)
-        self._same_hidden: frozenset[SameKey] = frozenset()
-        self._same_only: SameKey | None = None
-        # 結果の表の列の絞り込み(REQ-391 / ADR-0256)。構造化比較は列の鍵 → 選んだ表示の文字の集まり(絞っていない列は入れない。
-        # カテゴリのチップもカテゴリの列の絞り込み)、単純比較は印の列で選んだ値の鍵の集まり(絞っていなければ None)。
-        # メモリだけに持ち、設定・ui-state.json・保存・報告書・出力には書かない。新しい結果・クリアで消える(_reset_filters)
-        self._column_filters: dict[str, frozenset[str]] = {}
-        self._raw_mark_filter: frozenset[str] | None = None
-        # 単純比較の「文字で絞る」(REQ-395 / ADR-0260 決定1)の今の文字(空なら絞っていない)。_raw_mark_filter と同じ扱い
-        self._raw_text_filter: str = ""
+        # 隠している「同じ変更」と結果の表の列の絞り込みの値(REQ-389・REQ-391・REQ-395 / ADR-0255・0256・0260。部品 TableFilters が持つ。
+        # REQ-403 / ADR-0265)。メモリだけに持ち、設定・ui-state.json・保存・報告書・出力には書かない。新しい結果・クリアで作り直す
+        self._table_filters = TableFilters()
+        # 「状態の変化」のタブの要約(REQ-407 / ADR-0266。部品 StateSummaryState が持つ)。メモリだけに持ち、設定・ui-state.json・保存・報告書・出力には
+        # 書かない。クリア・新しい結果・保存した結果を開くと消える。番号は進め続ける(__init__ で 1 回だけ作る)
+        self._state_summary.reset()
         self._llm_text: str | None = None  # LLM 解析の欄の文(作業フォルダの無視の注記を前に足したもの。頭の行は除く)
         self._llm_copy: str | None = None  # 最初の答えのコピーの文(<red> を外した答え。答えが無ければ None)
         self._result_status = ""  # 表示中の結果の状態の文(入力を元に戻したときにステータスへ戻す)
@@ -1173,16 +991,8 @@ class CompareApi(Api):
         # 追加の質問の前に今の使用中と比べ、違えば確かめる。待っている確かめは (番号, 今の id, 組の番号)。質問の文は持たない
         self._sent_profiles: dict[int, tuple[str, str]] = {}
         self._destination_confirm: tuple[int, str, int] | None = None
-        # 届いたところまでの答え(ADR-0157 決定5〜7): 今読んでいる流れ・画面に出す途中の答え・知らせの番号(増え続ける)
-        self._stream: _AnswerStream | None = None
-        self._partial: dict[str, Any] | None = None
-        # 全部の答えが届いた後に残す考え(ADR-0169 決定4): {"text", "cut", "cut_note", "target", "revision"}。保存しない。
-        # 番号は移すたびに進む(画面は同じ番号なら開き具合を変えない)
-        self._thinking: dict[str, Any] | None = None
-        # API が返したエラーの文(ADR-0168 決定5): {"text", "retry_after", "target"}(掃除した後の文。保存しない)・
-        # 今の送信の受け取り口(これ以外から届いたものは捨てる)・折りたたみを閉じ直す番号(入れるたびに進む)
-        self._api_error: dict[str, Any] | None = None
-        self._api_error_sink: _ApiErrorSink | None = None
+        # 届いたところまでの答え・残した考え・API のエラーの文は部品が持つ(値だけ戻す。番号は戻さない。REQ-404)
+        self._answer_progress.reset()
         # 「差分＋全文を送る」(ADR-0158): チェックの状態(窓の間だけ。新しく比較を始める・入力を変えると偽)・
         # 最初の解析で全文を送ったか(組の番号ごと)・追加の質問で作った全文(組の番号ごと)・送信前の確認で確かめた組の番号・
         # 待っている追加の質問の確認 (番号, 送る文, 質問, client, 結果, 組の番号, やり取りの番号, 秘密の語)。
@@ -1316,7 +1126,7 @@ class CompareApi(Api):
     def shown_changed(self, form: Any, tab: Any, category: Any = None, row: Any = None) -> dict[str, Any]:
         """画面が今表示している差分(タブと構造化比較の表のカテゴリの絞り込み)を知らせる(REQ-312 §2 / ADR-0218 決定2)。
 
-        tab は "all"・"structured"・"raw"・"unparsed"、category は絞っていなければ None。値の確かめは使うときに今の結果で行う
+        tab は "state"・"all"・"structured"・"raw"・"unparsed"("state" は "all" と同じ扱い。REQ-407)、category は絞っていなければ None。値の確かめは使うときに今の結果で行う
         (合わなければ質問を送れない)。タブとカテゴリ以外の型は形の誤り。状態は変えるだけで、送らない。
 
         row は単純比較の表の 1 行だけを聞くときの {before_no, after_no}(REQ-366 §6。省くと今と同じ)。tab が raw でない・category がある・
@@ -1524,6 +1334,10 @@ class CompareApi(Api):
     def all_rows(self) -> dict[str, Any]:
         """「全部」のタブの行(ADR-0152 決定7)。まとめて比べていなければ空。画面は view の multi の all_revision が変わったときだけ呼ぶ。"""
         return self._call(self._all)
+
+    def state_rows(self) -> dict[str, Any]:
+        """「状態の変化」のタブの行(ADR-0266 決定5 / REQ-407)。まとめて比べていなければ rows は空。画面は view の multi の state_revision が変わったときだけ呼ぶ。"""
+        return self._call(self._state_rows)
 
     def jump(self, current: Any, step: Any) -> dict[str, Any]:
         """「前の差分」(step=-1)・「次の差分」(step=1)。current は選んでいる単純比較の行(未選択は -1)。"""
@@ -1785,10 +1599,7 @@ class CompareApi(Api):
         return (
             self._first_answer() is not None
             or bool(self._turns)
-            or self._partial is not None
-            or self._stream is not None
-            or self._thinking is not None
-            or self._api_error is not None
+            or self._answer_progress.has_anything()
             or self._preview is not None
             or self._follow_up_preview is not None
         )
@@ -1909,109 +1720,33 @@ class CompareApi(Api):
         ]
         return dataclasses.replace(outcome, pairs=pairs)
 
-    def _reset_same(self) -> None:
-        """ロックの中で呼ぶ。隠している「同じ変更」を全部戻す(新しい結果・クリア。REQ-389 §5)。"""
-        self._same_hidden = frozenset()
-        self._same_only = None
+    # --- 隠している同じ変更・結果の表の列の絞り込み(値と処理は table_filters.TableFilters。REQ-389・REQ-391・REQ-403) ---
 
-    def _same_hiding(self) -> bool:
-        return bool(self._same_hidden) or self._same_only is not None
+    def _reset_table_filters(self) -> None:
+        """ロックの中で呼ぶ。隠している同じ変更と列の絞り込みを全部戻す(新しい結果・保存した結果を開く・別の組・結果を消す。REQ-389 §5・REQ-391 §2)。
 
-    def _same_view(self) -> dict[str, Any] | None:
-        """ロックの中で呼ぶ。view の same_changes。隠していなければ None。
-
-        {rows_revision(どの表に対する値か), hidden(隠す行の番号の一覧。structured_rows の番号), only(だけ表示か), text(表の上の文)}。
-        件数は今の結果の中の数で、カテゴリの絞り込みにはかかわらない。
+        カテゴリのチップも外れるので、構造化比較のタブを表示中なら、答えの対象のカテゴリも「絞っていない」に合わせる。
         """
-        view = self._outcome
-        if view is None or not self._same_hiding():
-            return None
-        rows = view.structured_rows
-        count, kinds = same_counts_of(rows, self._same_hidden, self._same_only)
-        if count == 0:
-            return None
-        only = self._same_only is not None
-        return {
-            "rows_revision": self._rows_revision,
-            "hidden": same_hidden_rows(rows, self._same_hidden, self._same_only),
-            "only": only,
-            "text": compare_same_only(count) if only else compare_same_hidden(count, kinds),
-        }
-
-    def _same_skip(self) -> tuple[int, ...] | None:
-        """ロックの中で呼ぶ。表示中の差分への質問で送らない構造化差分の位置(隠している行。隠していなければ None)。"""
-        view = self._outcome
-        if view is None or not self._same_hiding():
-            return None
-        rows = same_hidden_rows(view.structured_rows, self._same_hidden, self._same_only)
-        return tuple(rows) if rows else None
-
-    def _same_target(self, index: Any) -> tuple[SameKey, int] | None:
-        """ロックの中で呼ぶ。index の行の鍵と、同じ鍵の行の数 N。結果が無い・番号が範囲の外・N が 1 なら None。形が違えば _BadRequest。"""
-        if not isinstance(index, int) or isinstance(index, bool):
-            raise _BadRequest
-        view = self._outcome
-        if view is None or not 0 <= index < len(view.structured_rows):
-            return None
-        keys = same_change_keys(view.structured_rows)
-        count = sum(1 for key in keys if key == keys[index])
-        return (keys[index], count) if count >= 2 else None
+        self._table_filters.reset()
+        self._sync_shown_category()
 
     def _hide_same(self, form: Any, index: Any) -> dict[str, Any]:
         with self._lock:
             self._take(form)
-            target = self._same_target(index)
-            if target is not None and self._same_only is None:
-                self._same_hidden = self._same_hidden | {target[0]}
+            self._table_filters.hide_same(self._outcome, index)
             return self._ok()
 
     def _only_same(self, form: Any, index: Any) -> dict[str, Any]:
         with self._lock:
             self._take(form)
-            target = self._same_target(index)
-            if target is not None and self._same_only is None:
-                self._same_hidden = frozenset()
-                self._same_only = target[0]
+            self._table_filters.only_same(self._outcome, index)
             return self._ok()
 
     def _show_all_same(self, form: Any) -> dict[str, Any]:
         with self._lock:
             self._take(form)
-            self._reset_same()
+            self._table_filters.reset_same()
             return self._ok()
-
-    # --- 結果の表の列の絞り込み(REQ-391 / ADR-0256) ---
-
-    def _reset_filters(self) -> None:
-        """ロックの中で呼ぶ。列の絞り込みを全部外す(新しい結果・保存した結果を開く・別の組・結果を消す。REQ-391 §2)。
-
-        カテゴリのチップも外れるので、構造化比較のタブを表示中なら、答えの対象のカテゴリも「絞っていない」に合わせる。
-        """
-        self._column_filters = {}
-        self._raw_mark_filter = None
-        self._raw_text_filter = ""
-        self._sync_shown_category()
-
-    def _raw_filtering(self) -> bool:
-        """ロックの中で呼ぶ。単純比較の表を絞っているか(印の列、または文字。REQ-395 §2)。"""
-        return self._raw_mark_filter is not None or self._raw_text_filter != ""
-
-    def _raw_hidden_rows(self) -> list[int]:
-        """ロックの中で呼ぶ。単純比較で隠す行の番号(昇順。印の列 ∪ 文字)。
-
-        窓に返す hidden・表示中の差分への質問・前の差分/次の差分・選んだ行の確かめは、全部ここを通す(REQ-395 §2)。
-        """
-        view = self._outcome
-        if view is None:
-            return []
-        return raw_hidden(view.raw_rows, self._raw_mark_filter, self._raw_text_filter)
-
-    def _chip(self) -> str | None:
-        """ロックの中で呼ぶ。カテゴリの列を 1 つだけに絞っているときのそのカテゴリ(チップ)。絞っていない・2 つ以上なら None。"""
-        selected = self._column_filters.get("category")
-        if selected is not None and len(selected) == 1:
-            return next(iter(selected))
-        return None
 
     def _sync_shown_category(self) -> None:
         """ロックの中で呼ぶ。構造化比較のタブを表示中なら、答えの対象のカテゴリ(_shown の 2 つ目)をカテゴリの列の絞り込みに合わせる。
@@ -2019,199 +1754,58 @@ class CompareApi(Api):
         """
         tab, _category = self._shown
         if tab == "structured":
-            self._shown = (tab, self._chip())
+            self._shown = (tab, self._table_filters.chip())
 
     def _drop_hidden_shown_row(self) -> None:
         """ロックの中で呼ぶ。印の列・文字の絞り込みで、1 行だけを聞く対象の行(_shown_row)が隠れたら、選んでいない状態にする。"""
         view = self._outcome
-        if self._shown_row is None or view is None or not self._raw_filtering():
+        if self._shown_row is None or view is None or not self._table_filters.raw_filtering():
             return
-        hidden = set(self._raw_hidden_rows())
+        hidden = set(self._table_filters.raw_hidden_rows(view))
         for k, row in enumerate(view.raw_rows):
             if (row.before_no, row.after_no) == self._shown_row and k in hidden:
                 self._shown_row = None
                 return
 
-    def _filter_source(self, table: Any, column: Any, search: Any) -> _FilterSource | None:
-        """ロックの中で呼ぶ。絞り込みの窓の材料(列の値・今の選択・名前)。結果が無い・列を知らなければ None。型が違えば _BadRequest。"""
-        if not isinstance(table, str) or not isinstance(column, str) or not isinstance(search, str):
-            raise _BadRequest
-        view = self._outcome
-        if view is None:
-            return None
-        if table == "structured" and column in STRUCTURED_COLUMNS:
-            cells = [structured_cell(row, column) for row in view.structured_rows]
-            return _FilterSource(
-                cells,
-                OP_FIXED if column == "op" else (),
-                None,
-                None,
-                self._column_filters.get(column),
-                _structured_labels()[column],
-            )
-        if table == "raw" and column == "mark":
-            cells = [raw_mark_value(row) for row in view.raw_rows]
-            return _FilterSource(
-                cells,
-                RAW_MARK_VALUES,
-                COMPARE_FILTER_RAW_VALUES,
-                RAW_MARK_VALUES,
-                self._raw_mark_filter,
-                GUI_WEB_TEXTS["compare.raw.col.mark"],
-            )
-        return None
-
     def _column_values(self, form: Any, table: Any, column: Any, search: Any) -> dict[str, Any]:
         with self._lock:
             self._take(form)
-            source = self._filter_source(table, column, search)
-            if source is None:
+            listing = self._table_filters.column_values(self._outcome, table, column, search)
+            if listing is None:
                 return self._ok()
-            listing = value_list(
-                source.cells,
-                None if search != "" else source.current,
-                search,
-                source.fixed,
-                source.labels,
-                source.ordered,
-            )
-            return self._ok(
-                column={
-                    **listing,
-                    "over_text": COMPARE_FILTER_OVER if listing["over"] else None,
-                    "column_label": source.label,
-                }
-            )
+            return self._ok(column=listing)
 
     def _set_column_filter(self, form: Any, table: Any, column: Any, search: Any, values: Any) -> dict[str, Any]:
         with self._lock:
             self._take(form)
-            source = self._filter_source(table, column, search)
-            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
-                raise _BadRequest
-            if source is None:
-                return self._ok()
-            everything = frozenset(source.cells) | frozenset(source.fixed)
-            shown = [
-                item["value"]
-                for item in value_list(source.cells, None, search, source.fixed, source.labels, source.ordered)["items"]
-            ]
-            chosen = next_selection(everything, shown, values, source.current, search)
-            if table == "structured":
-                if chosen is None:
-                    self._column_filters.pop(column, None)
-                else:
-                    self._column_filters[column] = chosen
-                if column == "category":
-                    self._sync_shown_category()
-            else:
-                self._raw_mark_filter = chosen
+            sync = self._table_filters.set_column_filter(self._outcome, table, column, search, values)
+            if sync == SYNC_CATEGORY:
+                self._sync_shown_category()
+            elif sync == SYNC_RAW:
                 self._drop_hidden_shown_row()
             return self._ok()
 
     def _filter_category(self, form: Any, value: Any) -> dict[str, Any]:
         with self._lock:
             self._take(form)
-            if value is not None and not isinstance(value, str):
-                raise _BadRequest
-            view = self._outcome
-            if view is None:
-                return self._ok()
-            if value is None:
-                self._column_filters.pop("category", None)
-            elif value in {name for name, _count in category_counts(view.structured_rows)}:
-                self._column_filters["category"] = frozenset({value})
-            else:
-                return self._ok()
-            self._sync_shown_category()
+            if self._table_filters.filter_category(self._outcome, value):
+                self._sync_shown_category()
             return self._ok()
 
     def _clear_column_filters(self, form: Any, table: Any) -> dict[str, Any]:
         with self._lock:
             self._take(form)
-            if table == "structured":
-                self._column_filters = {}
+            if self._table_filters.clear_columns(table):
                 self._sync_shown_category()
-            elif table == "raw":
-                self._raw_mark_filter = None
-                self._raw_text_filter = ""
-            else:
-                raise _BadRequest
             return self._ok()
 
     def _set_raw_text_filter(self, form: Any, text: Any) -> dict[str, Any]:
         with self._lock:
             self._take(form)
-            if not isinstance(text, str) or len(text) > RAW_TEXT_MAX:
-                return self._ok()  # 絞り込みは変えずに今の状態を返す(誤りの知らせは出さない)
-            view = self._outcome
-            if view is None or not view.raw_rows:
-                return self._ok()
-            self._raw_text_filter = "" if text.strip() == "" else text
-            self._drop_hidden_shown_row()
+            # 文字でない・長すぎる・結果が無いときは絞り込みを変えずに今の状態を返す(誤りの知らせは出さない)
+            if self._table_filters.set_raw_text(self._outcome, text):
+                self._drop_hidden_shown_row()
             return self._ok()
-
-    def _filters_view(self) -> dict[str, Any] | None:
-        """ロックの中で呼ぶ。view の column_filters。何も絞っていなければ None。
-
-        {rows_revision(どの表に対する値か), structured, raw}。structured は絞っていなければ None:
-        {hidden(列の絞り込みで隠す行の番号。カテゴリの列も含む), active(絞っている列の鍵), chip(カテゴリを 1 つだけ選んでいるときのその値),
-        chips_none(カテゴリを 2 つ以上選んでいるか), text(表の上の文)}。raw は絞っていなければ None:
-        {hidden(隠す行の番号。印の列 ∪ 文字), text, blocked_reason(差分のみ表示・無視した行…が使えない理由), query(「文字で絞る」の今の文字。
-        空なら文字では絞っていない。REQ-395)}。
-        """
-        view = self._outcome
-        if view is None:
-            return None
-        structured = None
-        if self._column_filters:
-            chip = self._chip()
-            active = [column for column in STRUCTURED_COLUMNS if column in self._column_filters]
-            labels = _structured_labels()
-            structured = {
-                "hidden": structured_hidden(view.structured_rows, self._column_filters),
-                "active": active,
-                "chip": chip,
-                "chips_none": "category" in self._column_filters and chip is None,
-                "text": compare_filtered([labels[column] for column in active]),
-            }
-        raw = None
-        if self._raw_filtering():
-            hidden = self._raw_hidden_rows()
-            names = []
-            if self._raw_mark_filter is not None:
-                names.append(GUI_WEB_TEXTS["compare.raw.col.mark"])
-            if self._raw_text_filter != "":
-                names.append(GUI_WEB_TEXTS["compare.raw.filter.text"])
-            # 当たる行が 0 の文は、文字で絞っているときだけ足す(印だけで 0 行のときの今の動きは変えない)
-            none_visible = self._raw_text_filter != "" and len(hidden) >= len(view.raw_rows)
-            raw = {
-                "hidden": hidden,
-                "text": compare_filtered_no_match(names) if none_visible else compare_filtered(names),
-                "blocked_reason": COMPARE_FILTER_RAW_BLOCKED,
-                "query": self._raw_text_filter,
-            }
-        if structured is None and raw is None:
-            return None
-        return {"rows_revision": self._rows_revision, "structured": structured, "raw": raw}
-
-    def _structured_skip_rows(self) -> set[int]:
-        """ロックの中で呼ぶ。表示中の差分への質問で送らない構造化比較の行の番号。同じ変更で隠した行と、列の絞り込み(カテゴリの列を含む)で隠した行。"""
-        view = self._outcome
-        if view is None:
-            return set()
-        skipped = set(self._same_skip() or ())
-        skipped.update(structured_hidden(view.structured_rows, self._column_filters))
-        return skipped
-
-    def _raw_skip(self, raw: Any) -> tuple[int, ...] | None:
-        """ロックの中で呼ぶ。表示中の差分への質問で送らない行の差分の位置(印の列・文字の絞り込みで隠した行の差分。無ければ None)。"""
-        view = self._outcome
-        if view is None or not self._raw_filtering():
-            return None
-        hidden = set(self._raw_hidden_rows())
-        skip = raw_skip_positions(view.raw_rows, hidden, raw.diffs)
-        return skip or None
 
     def _reset_shown(self) -> None:
         """ロックの中で呼ぶ。画面が知らせた表示中の差分(タブ・カテゴリ・1 行だけの対象)を、既定の「構造化比較のタブ・絞り込み無し」に戻す。"""
@@ -2226,7 +1820,8 @@ class CompareApi(Api):
         """
         tab, category = self._shown
         multi = self._multi is not None
-        if tab == TAB_ALL:
+        if tab in (TAB_ALL, TAB_STATE):
+            # 「状態の変化」のタブは「全部」のタブとまったく同じに扱う(REQ-407 §4。送る文は 2 つのタブで同じ)
             return (TAB_ALL, None, None) if multi and category is None else None
         if tab not in TAB_ORDER:
             return None
@@ -2277,117 +1872,36 @@ class CompareApi(Api):
         self._after_sections = {}
         self._full_text_confirmed = set()
         self._follow_up_preview = None
-        self._clear_partial()
-        self._clear_thinking()
-        self._clear_api_error()
+        self._answer_progress.clear_partial()
+        self._answer_progress.clear_thinking()
+        self._answer_progress.clear_api_error()
 
-    def _clear_thinking(self) -> None:
-        """ロックの中で呼ぶ。全部届いた後に残した考えを消す(ADR-0169 決定4・6)。
+    def _new_stream(self, target: str) -> AnswerStream:
+        """要求の on_delta・on_thinking に付ける流れ。閉じている途中かはロックを取らずに読み、知らせは _partial_changed が送る。"""
+        return AnswerStream(target, closing=lambda: self._closing, painted=self._partial_changed)
 
-        消したときは途中の答えの番号も進める(画面がこの view を古いとみなさず、折りたたみを外すため)。
-        """
-        if self._thinking is not None:
-            self._thinking = None
-            self._partial_revision += 1
+    def _new_sink(self, target: str) -> ApiErrorSink:
+        """要求の on_api_error に付ける受け取り口(ADR-0168 決定5)。窓のロックの中で _api_error_arrived が受け取る。"""
+        return ApiErrorSink(target, received=self._api_error_arrived)
 
-    def _keep_thinking(self, thought: dict[str, Any] | None, target: str) -> None:
-        """ロックの中で呼ぶ。全部の答えが結果ややり取りに入ったとき、流れの考えを残す(無ければ消す)。番号を進める。"""
-        if thought is None:
-            self._thinking = None
-            return
-        self._thinking_revision += 1
-        self._thinking = {**thought, "target": target, "revision": self._thinking_revision}
+    def _api_error_arrived(self, sink: ApiErrorSink, error: ApiErrorText) -> None:
+        """ワーカーのスレッドから(窓のロックの外で呼ばれる)。窓のロックの中で、今の受け取り口のときだけ持たせる。"""
+        with self._lock:
+            if self._closing:
+                return  # 閉じている途中に届いたものは捨てる(消した後・次の送信を始めた後のものは部品が捨てる)
+            self._answer_progress.receive_api_error(sink, error)
 
-    def _clear_api_error(self) -> None:
-        """ロックの中で呼ぶ。API が返したエラーの文を消し、受け取り口を外す(後から届いたものは捨てる)。"""
-        self._api_error = None
-        self._api_error_sink = None
-
-    def _set_api_error(self, error: ApiErrorText | None, target: str) -> None:
-        """ロックの中で呼ぶ。掃除した後の文と秒を持つ(文も秒も無ければ消す)。入れるたびに番号を進める。"""
-        if error is None or (error.message is None and error.retry_after is None):
-            self._api_error = None
-            return
-        self._api_error_revision += 1
-        self._api_error = {"text": error.message, "retry_after": error.retry_after, "target": target}
-
-    def _api_error_view(self) -> dict[str, Any] | None:
-        """view の api_error(AI の面の折りたたみ)。文が無ければ null。"""
-        error = self._api_error
-        if error is None or not error["text"]:
-            return None
-        text = error["text"]
-        if looks_like_context_limit(text):
-            # AI が「送る文が長すぎる」と断ったとき、誤りの文の後ろに 1 行足す(ADR-0259 決定6。欄は改行を残して出す)
-            text = f"{text}\n{CONTEXT_LENGTH_HINT}"
-        return {
-            "title": COMPARE_API_ERROR_TITLE,
-            "text": text,
-            "note": COMPARE_API_ERROR_NOTE,
-            "revision": self._api_error_revision,
-        }
-
-    def _rate_limit_lines(self, llm: LlmAnalysis | None) -> list[str] | None:
-        """ロックの中で呼ぶ。解析が 429 で、API が待つ秒を返していれば、その秒を出した AI の面の行。ほかは None(今の行のまま)。"""
-        error = self._api_error
-        if llm is None or llm.status == "done" or error is None:
-            return None
-        if error["target"] != TARGET_ANALYSIS or error["retry_after"] is None:
-            return None
-        return llm_screen_lines(llm, retry_after=error["retry_after"])
-
-    def _clear_partial(self) -> None:
-        """ロックの中で呼ぶ。途中の答えを消し、読んでいる流れの知らせを捨てる(番号を進める。古い知らせは画面が捨てる)。"""
-        if self._partial is not None or self._stream is not None:
-            self._partial = None
-            self._stream = None
-            self._partial_revision += 1
-
-    def _keep_stopped_partial(self, stream: _AnswerStream) -> None:
-        """ロックの中で呼ぶ。中止したとき、ためた文字か考えがあれば「中止しました」の注記を付けて残す(保存しない)。無ければ消す。"""
-        if self._stream is not stream:
-            return  # もう消した(次の送信・入力を変えた)
-        self._stream = None
-        self._partial_revision += 1
-        text = stream.text
-        thought = stream.thinking_view()
-        if not text and thought is None:
-            self._partial = None
-            return
-        self._partial = {
-            "revision": self._partial_revision,
-            "blocks": answer_blocks(text) if text else [],
-            "target": stream.target,
-            "stopped": True,
-            "note": COMPARE_PARTIAL_STOPPED,
-            "thinking": thought,
-        }
-
-    def _partial_changed(self, stream: _AnswerStream, text: str, thinking: dict[str, Any] | None = None) -> None:
+    def _partial_changed(self, stream: AnswerStream, text: str, thinking: dict[str, Any] | None = None) -> None:
         """ワーカーのスレッドから。届いたところまでの答えと考えを持ち、ロックの外で画面に知らせる。知らせの失敗は握りつぶす。
 
         thinking は考えの形 {text, cut, cut_note} か None(ADR-0169 決定4)。答えの文字がまだ無いときの blocks は []。
         """
         with self._lock:
-            if self._stream is not stream or self._closing:
-                return  # 消した後・閉じている途中に届いた文字は出さない
-            self._partial_revision += 1
-            blocks = answer_blocks(text) if text else []
-            self._partial = {
-                "revision": self._partial_revision,
-                "blocks": blocks,
-                "target": stream.target,
-                "stopped": False,
-                "note": None,
-                "thinking": thinking,
-            }
-            event = {
-                "type": PARTIAL_EVENT,
-                "revision": self._partial_revision,
-                "blocks": blocks,
-                "target": stream.target,
-                "thinking": thinking,
-            }
+            if self._closing:
+                return  # 閉じている途中に届いた文字は出さない
+            event = self._answer_progress.painted(stream, text, thinking)
+            if event is None:
+                return  # 消した後に届いた文字は出さない
             # AI の窓が開いていればそこだけへ、無ければ比較の窓へ(ADR-0160 決定7)
             window = self._ai_window if self._ai_window is not None else self._window
         if window is None:
@@ -2481,7 +1995,7 @@ class CompareApi(Api):
             # 構造化比較の表で隠している行は送らない(REQ-389 §5・REQ-391 §6。構造化差分の番号は表の行の番号と同じ)。
             # 同じ変更で隠した行と、列の絞り込み(カテゴリの列を含む)で隠した行を合わせる。カテゴリを 1 つに絞ったときは、
             # カテゴリの送り方(category)でもともと除かれる別のカテゴリの行を引くので、skip は付かず今と同じ送り方になる
-            skipped_rows = self._structured_skip_rows()
+            skipped_rows = self._table_filters.structured_skip_rows(self._outcome)
             if outcome.structured is not None and category is not None:
                 skipped_rows -= {i for i, d in enumerate(outcome.structured.diffs) if d["category"] != category}
             skip = tuple(sorted(skipped_rows)) if skipped_rows else None
@@ -2531,7 +2045,7 @@ class CompareApi(Api):
                 True, prefer="raw", kind="raw", target=target, position=position, text=text, raw_lines=row
             )
         # 印の列の絞り込みで隠した行の差分は送らない(REQ-391 §6)。0 件なら今の「表示している差分がありません」と同じ
-        skip_raw = self._raw_skip(raw)
+        skip_raw = self._table_filters.raw_skip(self._outcome, raw)
         if len(raw.diffs) - len(skip_raw or ()) <= 0:
             return _ShownInfo(False, COMPARE_AI_SHOWN_NO_DIFF, target=target, text=text)
         return _ShownInfo(
@@ -2735,7 +2249,7 @@ class CompareApi(Api):
             # 処理中の表示の場所(ADR-0164 決定5)。比較だけのときは結果の面のクルクル(#busy)
             "busy_result": busy_place == "result",
             # AI に送る間の AI の面のクルクルの文(ステータスの行と同じ)。途中の答えが出ている間と、ほかのときは null
-            "ai_busy": {"text": self._status[0]} if busy_place == "ai" and self._partial is None else None,
+            "ai_busy": {"text": self._status[0]} if busy_place == "ai" and not self._answer_progress.showing_partial() else None,
             # 「比較実行」は、入力がそろい、実行中でなく、一括比較が走っていないときだけ(ADR-0029 決定9)
             "can_run": self._can_run(),
             # 開いた保存の結果に AI の答えがあれば、やり取りを入れて新しいファイルに保存し直せる(REQ-242 §4)
@@ -2780,14 +2294,14 @@ class CompareApi(Api):
             # まとめての比較(REQ-122)の一覧の行・選んでいる行・全体の文・「全部」のタブ・開くタブ。まとめて比べていなければ null
             "multi": self._multi_view(),
             # 届いたところまでの答え(ADR-0157 決定5〜7)。無ければ null。番号は消したときも進む(古い知らせを捨てるため)
-            "partial": dict(self._partial) if self._partial is not None else None,
-            "partial_revision": self._partial_revision,
+            "partial": self._answer_progress.partial_view(),
+            "partial_revision": self._answer_progress.partial_revision,
             # 全部の答えが届いた後に残す考え(ADR-0169 決定4)。{text, cut, cut_note, target, revision}。無ければ null。
             # 画面は textContent だけで描く。保存・コピー・やり取りには入れない
-            "thinking": dict(self._thinking) if self._thinking is not None else None,
+            "thinking": self._answer_progress.thinking_view(),
             # API が返したエラーの文の折りたたみ(ADR-0168 決定5)。{title, text, note, revision}。文が無ければ null。
             # 両方の窓の view に入れる(AI の面を描く窓だけが使う)。画面は textContent だけで描く
-            "api_error": self._api_error_view(),
+            "api_error": self._answer_progress.api_error_view(),
             # AI の面を別の窓で出しているか(ADR-0160 決定1)。真の間、比較の窓は右の面を隠し、タブの行の右端に「↗」を出す
             "ai_detached": detached,
             # AI の欄を隠しているか(ADR-0216 決定5)。別の窓で出していない間だけ、比較の窓が右の面と境目を隠し、「« AI」を出す
@@ -2809,11 +2323,11 @@ class CompareApi(Api):
             "skip_columns": list(self._skip_columns),
             # 構造化比較の表で隠している同じ変更(REQ-389 §3・§4)。隠していなければ null。
             # {rows_revision, hidden(隠す行の番号), only(だけ表示か), text(表の上の文)}。ui-state.json・設定・保存には入れない
-            "same_changes": self._same_view(),
+            "same_changes": self._table_filters.same_view(self._outcome, self._rows_revision),
             # 結果の表の列の絞り込み(REQ-391 §2・§3・§4・§5)。何も絞っていなければ null。
             # {rows_revision, structured: {hidden, active, chip, chips_none, text} | null, raw: {hidden, text, blocked_reason} | null}。
             # ui-state.json・設定・保存には入れない
-            "column_filters": self._filters_view(),
+            "column_filters": self._table_filters.filters_view(self._outcome, self._rows_revision),
             # 設定の窓で保存した設定を受けたとき・「いつも効く設定に足す」で足したときの帯 {text, load}(REQ-361)。無ければ null
             "raw_follow": dict(self._raw_follow) if self._raw_follow is not None else None,
             # 窓の下の行に出す、使っている単純比較の設定の要約(ADR-0166 決定11-1)。既定なら null
@@ -3036,6 +2550,9 @@ class CompareApi(Api):
             "overall": mv.overall,
             "all_title": all_tab_title(len(self._current_all_rows())),
             "all_revision": self._all_revision,
+            # 「状態の変化」のタブ(REQ-407)の題(出さないときは null)と行の番号(行は state_rows() で渡す。番号が変わったときだけ画面が呼ぶ)
+            "state_title": self._state_summary.title(),
+            "state_revision": self._state_summary.revision,
             "tab": self._tab,
             "tab_revision": self._tab_revision,
             "send": self._send_view(mv),
@@ -3188,8 +2705,8 @@ class CompareApi(Api):
         llm は view の元の AI 解析(429 の待つ秒を AI の面の行に出すときだけ使う。ADR-0168 決定4)。
         """
         self._outcome = view
-        self._reset_same()  # 新しい結果では、隠していた同じ変更を戻す(REQ-389 §5)
-        self._reset_filters()  # 列の絞り込みも外す(REQ-391 §2)
+        # 新しい結果では、隠していた同じ変更を戻し(REQ-389 §5)、列の絞り込みも外す(REQ-391 §2)
+        self._reset_table_filters()
         self._open_tab_revision += 1
         self._result_changed()
         # 窓の下の文は、差分ありの内訳を添えた pywebview の文(REQ-113 §3。wx は status_text のまま)
@@ -3261,7 +2778,7 @@ class CompareApi(Api):
         llm があり、解析が 429 で API が待つ秒を返していれば、その秒を出した行にする(ADR-0168 決定4。秒は保存しない)。
         """
         lines = view.llm_screen_lines
-        if lines is not None and (limited := self._rate_limit_lines(llm)) is not None:
+        if lines is not None and (limited := self._answer_progress.rate_limit_lines(llm)) is not None:
             lines = limited
         self._llm_text = "\n".join([*notes, *lines]) if lines is not None else None
         self._llm_copy = view.llm_copy
@@ -3274,8 +2791,8 @@ class CompareApi(Api):
         self._opened = band
         self._reread_note = None
         self._outcome = view
-        self._reset_same()  # 保存した結果を開くと、隠していた同じ変更を戻す(REQ-389 §5)
-        self._reset_filters()  # 列の絞り込みも外す(REQ-391 §2)
+        # 保存した結果を開くと、隠していた同じ変更を戻し(REQ-389 §5)、列の絞り込みも外す(REQ-391 §2)
+        self._reset_table_filters()
         self._open_tab_revision += 1
         self._result_changed()
         self._result_status = view.status_text_web
@@ -3303,7 +2820,9 @@ class CompareApi(Api):
         self._multi_revision += 1
         self._all_revision += 1
         if not keep:
-            self._tab = TAB_ALL
+            # 比べ終わったとき、状態の変化が 1 行以上あれば「状態の変化」のタブ、無ければ今と同じ「全部」のタブ(REQ-407 §3)。
+            # 開いた保存の結果は要約が無いので今と同じ
+            self._tab = TAB_STATE if self._state_summary.has_rows() else TAB_ALL
             self._tab_revision += 1
         self._result_status = mv.overall
         self._stale = False
@@ -3334,8 +2853,7 @@ class CompareApi(Api):
         previous = self._outcome
         if entry.outcome is None:
             self._outcome = None
-            self._reset_same()
-            self._reset_filters()
+            self._reset_table_filters()
             self._unpaired_note = entry.note
             self._status = [main, entry.row.status]
             self._banner = []
@@ -3346,8 +2864,8 @@ class CompareApi(Api):
             view = self._pair_views[self._pair] = view_outcome(entry.outcome)
         self._outcome = view
         if view is not previous:
-            self._reset_same()  # 表示する組の結果が前と別のとき(同じ組を押し直しただけでは消さない。REQ-389 §5)
-            self._reset_filters()  # 列の絞り込みも同じ(REQ-391 §2)
+            # 表示する組の結果が前と別のとき(同じ組を押し直しただけでは消さない。REQ-389 §5)。列の絞り込みも同じ(REQ-391 §2)
+            self._reset_table_filters()
         self._unpaired_note = None
         self._status = [main, view.status_text_web]
         banner = list(view.banner)
@@ -3366,7 +2884,7 @@ class CompareApi(Api):
         # 組を選んで聞いた答えがあれば、その組の llm(REQ-312 §4.3)。無ければ全体の答え
         llm = self._held_llm(self._multi[2]) if self._multi is not None else mv.llm
         lines, copy = whole_answer_lines(llm)
-        if lines is not None and (limited := self._rate_limit_lines(llm)) is not None:
+        if lines is not None and (limited := self._answer_progress.rate_limit_lines(llm)) is not None:
             lines = limited  # 全体の送信が 429 で、API が待つ秒を返したとき(ADR-0168 決定4)
         self._llm_text = "\n".join([*notes, *lines]) if lines is not None else None
         self._llm_copy = copy
@@ -3384,6 +2902,7 @@ class CompareApi(Api):
         self._unpaired_note = None
         self._all_rows = None
         self._all_marks = None
+        self._state_summary.reset()  # 「状態の変化」のタブの読みと要約も消える(REQ-407)
 
     def _leave_opened(self) -> bool:
         """ロックの中で呼ぶ。開いた保存の結果を表示していれば消して True(「結果なし」に戻す。入力は残す)。"""
@@ -3624,8 +3143,7 @@ class CompareApi(Api):
     def _clear_result(self) -> None:
         """ロックの中で呼ぶ。表示中の結果を消して「結果なし」に戻す(表・タブの題・AI の文・保存の可否)。区間の選択肢は残す。"""
         self._outcome = None
-        self._reset_same()
-        self._reset_filters()
+        self._reset_table_filters()
         self._last = None
         self._drop_multi()
         self._llm_text = None
@@ -4187,12 +3705,21 @@ class CompareApi(Api):
         self._mark_compared()
         # 全文も付けた要求か(承認して送った回の答えなら、追加の質問でその全文を確かめ直さない。ADR-0158 決定6)
         full_text = llm is not None and llm.include_after_text
-        self._worker = CompareWorker(
-            request,
-            llm=llm,
-            post=self._post,
-            on_progress=self._on_progress,
-            on_done=lambda outcome: self._on_done(
+        compare_runner = (
+            runner
+            if runner is not None
+            else partial(compare_screen, runner=self._runner, max_total_diffs=max_total_diffs)
+        )
+        # 「状態の変化」のタブの要約は、比べる関数を包んで同じ裏の処理の中で読む(REQ-407 §2)。比較だけの回は全部読み、
+        # 手で組にする回・組を戻す回は、もう読んだ組(外す前の読み)を読み直さない。AI だけの回・自動送信は包まず、要約を今のまま残す
+        if kind in (RUN_COMPARE, RUN_HANDOFF):
+            compare_runner = summarizing(compare_runner)
+        elif kind == RUN_PAIRING:
+            compare_runner = summarizing(compare_runner, self._state_summary.known())
+
+        def done(result: Any) -> None:
+            outcome, readings = unwrap(result)
+            self._on_done(
                 inp,
                 request,
                 outcome,
@@ -4206,12 +3733,18 @@ class CompareApi(Api):
                 ask,
                 reread=reread,
                 retried=retried,
-            ),
+                readings=readings,
+            )
+
+        self._worker = CompareWorker(
+            request,
+            llm=llm,
+            post=self._post,
+            on_progress=self._on_progress,
+            on_done=done,
             on_cancelled=self._on_cancelled,
             on_failed=self._on_failed,
-            runner=runner
-            if runner is not None
-            else partial(compare_screen, runner=self._runner, max_total_diffs=max_total_diffs),
+            runner=compare_runner,
         )
         if kind == RUN_AUTO_SEND:
             # 結果は出したまま。状態の文は「AI に送っています」に固定し、件数の文は残す(ADR-0080 決定2)
@@ -4234,7 +3767,7 @@ class CompareApi(Api):
         return True
 
     def _start_streaming(
-        self, stream: _AnswerStream, *args: Any, sink: _ApiErrorSink | None = None, **kwargs: Any
+        self, stream: AnswerStream, *args: Any, sink: ApiErrorSink | None = None, **kwargs: Any
     ) -> bool:
         """ロックの中で呼ぶ。_start で始め、始めたら stream を今の流れにする(_start が前の途中の答えを消した後に入れる)。
 
@@ -4243,9 +3776,7 @@ class CompareApi(Api):
         started = self._start(*args, **kwargs)
         if started:
             stream.worker = self._worker
-            self._stream = stream
-            if sink is not None:
-                self._api_error_sink = sink
+            self._answer_progress.begin(stream, sink)
         return started
 
     def _auto_send(self) -> bool:
@@ -4286,8 +3817,8 @@ class CompareApi(Api):
             if plan.send is None:
                 runner = partial(auto_send_all, plan=plan, max_total_diffs=total)
                 return self._start(inp, request, None, None, RUN_AUTO_SEND, runner=runner, destination=destination)
-            stream = _AnswerStream(self, TARGET_ANALYSIS)
-            sink = _ApiErrorSink(self, TARGET_ANALYSIS)
+            stream = self._new_stream(TARGET_ANALYSIS)
+            sink = self._new_sink(TARGET_ANALYSIS)
             streaming = LlmPlan(
                 first=plan.first,
                 send=dataclasses.replace(plan.send, on_delta=stream, on_thinking=stream.thinking, on_api_error=sink),
@@ -4310,8 +3841,8 @@ class CompareApi(Api):
         if plan.send is None:
             return self._start(inp, request, plan.first, None, RUN_AUTO_SEND, destination=destination)
         # 送るときは届いたところから出す(ADR-0157 決定5)
-        stream = _AnswerStream(self, TARGET_ANALYSIS)
-        sink = _ApiErrorSink(self, TARGET_ANALYSIS)
+        stream = self._new_stream(TARGET_ANALYSIS)
+        sink = self._new_sink(TARGET_ANALYSIS)
         llm = dataclasses.replace(plan.send, on_delta=stream, on_thinking=stream.thinking, on_api_error=sink)
         return self._start_streaming(
             stream, inp, request, llm, None, RUN_AUTO_SEND, destination=destination, sink=sink, first_request=first_request
@@ -4343,8 +3874,7 @@ class CompareApi(Api):
             self._multi_revision += 1  # まとめての比較の一覧
             self._all_revision += 1  # 「全部」のタブ
             self._tab_revision += 1
-            self._partial_revision += 1  # 途中の答え・考え(後から届く古い知らせは捨てる)
-            self._api_error_revision += 1
+            self._answer_progress.advance_for_clear()  # 途中の答え・考え・エラーの番号(後から届く古い知らせは捨てる)
             self._follow_up_epoch += 1  # 追加の質問のやり取り(後から届く古い答えは捨てる)
             self._follow_up_revision += 1
             self._instruction_clear += 1  # AI の質問の欄を空にする(比較の窓も別の窓の AI の欄も)
@@ -4394,13 +3924,13 @@ class CompareApi(Api):
         ask: _AskMeta | None = None,
         reread: tuple[Side, ...] = (),
         retried: tuple[Side, ...] = (),
+        readings: Any = NOT_READ,
     ) -> None:
         back: tuple[BatchOrigin, CompareRequest, CompareOutcome | MultiCompareOutcome] | None = None
         with self._lock:
             # 流れの考えは途中の答えを消す前に読む(結果に入れるときだけ残す。ADR-0169 決定4)
-            stream = self._stream
-            thought = stream.thinking_view() if stream is not None else None
-            self._clear_partial()  # 全部届いた答えは結果に入る(途中の答えは消す)
+            thought = self._answer_progress.current_thought()
+            self._answer_progress.clear_partial()  # 全部届いた答えは結果に入る(途中の答えは消す)
             # 待っている一括比較の答えは、どの比較が終わっても1回で消える(ADR-0170)。確かめるのは、比較だけの回(「比較実行」と
             # 「比較画面で開く」の後の比較)で、持ってきたときと同じ入力を比べたときだけ
             handed, self._handed = self._handed, None
@@ -4433,7 +3963,7 @@ class CompareApi(Api):
                         self._llm_notes = [compare_handed_answer_note(handed[1].profile[1], handed[1].prompt_name)]
                     # 組を選んで聞いた答えは、その組の llm に入っている(全体の答えは無い。REQ-312 §4.3)
                     self._llm_holder = ask.holder if ask is not None else None
-                    self._keep_thinking(_done_thought(thought, self._held_llm(outcome)), TARGET_ANALYSIS)
+                    self._answer_progress.keep_thinking(done_thought(thought, self._held_llm(outcome)), TARGET_ANALYSIS)
                     # 確かめた回は自動送信しない(ADR-0170 決定3)
                     auto_send = kind == RUN_COMPARE and not check and not retried  # 比べ直した回は自動で送らない(ADR-0261)
                     self._done_multi(
@@ -4448,6 +3978,7 @@ class CompareApi(Api):
                         auto_send=auto_send,
                         first_request=first_request,
                         ask=ask,
+                        readings=readings,
                     )
                     if whole is not None:
                         assert handed is not None
@@ -4482,7 +4013,7 @@ class CompareApi(Api):
                         self._sent_profiles = {0: attached.profile}
                         self._llm_notes = [compare_handed_answer_note(attached.profile[1], attached.prompt_name)]
                         self._ai_hidden = False  # 持ってきた答えが付いたので AI の欄を出す(ADR-0216 決定5)
-                    self._keep_thinking(_done_thought(thought, outcome.llm), TARGET_ANALYSIS)
+                    self._answer_progress.keep_thinking(done_thought(thought, outcome.llm), TARGET_ANALYSIS)
                     if kind in AI_ONLY_RUNS:
                         # 比較はやり直していないので、結果の表示は作り直さず、答えだけ出し直す(REQ-264 §2)
                         self._show_answer(view_outcome(outcome), outcome.llm)
@@ -4632,8 +4163,12 @@ class CompareApi(Api):
         auto_send: bool = True,
         first_request: str | None = None,
         ask: _AskMeta | None = None,
+        readings: Any = NOT_READ,
     ) -> None:
         """ロックの中で呼ぶ。まとめて比べた結果を出す(REQ-122)。
+
+        readings は「状態の変化」のタブの読み(REQ-407)。包んだ回(比較だけ・手で組にする)が読んだ組の読みか、読みを作れなかったとき(None)。
+        包まない回(AI だけの回・自動送信)は NOT_READ で、要約を今のまま残す。
 
         「AI に送る」の1回目で、全部の組をまとめた送る文ができた(dry_run)なら、1組と同じ送信前の確認(_preview)を1回だけ出す
         (ADR-0152 決定3)。打った文と合わせて長すぎるときは確認を出さずに知らせる(REQ-206 §6)。全体の上限を超えた・送る内容が
@@ -4660,6 +4195,8 @@ class CompareApi(Api):
             elif llm.reason in ("no_diff", "no_structured_diff", "nothing_to_send"):
                 message = batch_llm_nothing_to_send()
         self._multi = (inp, request, outcome)
+        # 「状態の変化」のタブの要約(読みは裏の処理で済んでいる。ここは値を入れるだけ。REQ-407)
+        self._state_summary.finish(outcome, readings, merge=kind == RUN_PAIRING)
         carry = None
         if kind == RUN_PAIRING:
             carry, self._pairing_carry = self._pairing_carry, None
@@ -4705,9 +4242,9 @@ class CompareApi(Api):
     def _on_cancelled(self, _exc: CompareCancelled) -> None:
         with self._lock:
             self._pairing_carry = None  # 手で組にした回を中止した。前の結果を残す(REQ-269)
-            stream = self._stream
+            stream = self._answer_progress.stream
             if stream is not None:
-                self._keep_stopped_partial(stream)  # ためた文字があれば「中止しました」を付けて残す(保存しない)
+                self._answer_progress.keep_stopped(stream)  # ためた文字があれば「中止しました」を付けて残す(保存しない)
             if not self._finish():
                 self._status[0] = CANCELLED  # 前の結果は残したまま
         self._session.gate_changed(self)
@@ -4716,8 +4253,8 @@ class CompareApi(Api):
     def _on_failed(self, exc: BaseException) -> None:
         with self._lock:
             self._pairing_carry = None
-            self._clear_partial()
-            self._clear_thinking()  # 失敗は途中の答えも考えも消す(ADR-0169 決定6)
+            self._answer_progress.clear_partial()
+            self._answer_progress.clear_thinking()  # 失敗は途中の答えも考えも消す(ADR-0169 決定6)
             if not self._finish():
                 self._status[0] = ""
                 body = f"{type(exc).__name__}: {exc}"
@@ -4802,8 +4339,8 @@ class CompareApi(Api):
                     first_request = COMPARE_FIRST_REQUEST_EDITED(first_request)
         # 承認した内容だけを送る2回目(送る直前に、プレビューと同じ内容かを確かめる)。届いたところから出す(ADR-0157 決定5)。
         # まとめて比べたときも同じ(全部の組をまとめた文を1回だけ送る。全体の上限は確認のときと同じ値。ADR-0152 決定3)
-        stream = _AnswerStream(self, TARGET_ANALYSIS)
-        sink = _ApiErrorSink(self, TARGET_ANALYSIS)  # API が返したエラーの文(ADR-0168 決定5)
+        stream = self._new_stream(TARGET_ANALYSIS)
+        sink = self._new_sink(TARGET_ANALYSIS)  # API が返したエラーの文(ADR-0168 決定5)
         # 前提の文は送る直前に読み直す。確認の後に書き換えた・消したときは承認した文と違うので送らない(ADR-0172 決定5)
         where = {key: self._where[key] for key in ("env", "platform", "home")}
         approved = dataclasses.replace(
@@ -5190,6 +4727,7 @@ class CompareApi(Api):
             new = unpair_screen(request, outcome, target[1])  # 比べない
             self._forget_answer()
             self._multi = (inp, request, new)
+            self._state_summary.rebuild(new)  # 読み直さず、まとめだけを作り直す(REQ-407)
             self._send_candidates = tuple(whole_candidates(new))
             self._send_pairs = carry_send_checks(outcome, self._send_pairs, new, None)
             self._show_multi(inp, multi_view(new), keep=True)
@@ -5252,6 +4790,7 @@ class CompareApi(Api):
                 return self._ok()  # 最後の1行など。何も変えない
             self._forget_answer()
             self._multi = (inp, request, new)
+            self._state_summary.rebuild(new)  # 読み直さず、まとめだけを作り直す(REQ-407)
             self._send_candidates = tuple(whole_candidates(new))
             self._send_pairs = carry_send_checks(outcome, self._send_pairs, new, None)
             self._show_multi(inp, multi_view(new), keep=True)
@@ -5282,6 +4821,7 @@ class CompareApi(Api):
                 new = restore_screen(request, outcome=outcome, k=k)
                 self._forget_answer()
                 self._multi = (inp, request, new)
+                self._state_summary.rebuild(new)  # 読み直さず、まとめだけを作り直す(REQ-407)
                 self._send_candidates = tuple(whole_candidates(new))
                 self._send_pairs = carry_send_checks(outcome, self._send_pairs, new, None)
                 self._show_multi(inp, multi_view(new), keep=True)
@@ -5507,17 +5047,17 @@ class CompareApi(Api):
         """
         if not self._session.acquire(self):
             return False  # 一括比較が走っている
-        self._clear_partial()  # 次の送信では前の途中の答えを消す
-        self._clear_thinking()  # 前の答えの考えも消す(ADR-0169 決定4)
-        self._clear_api_error()  # 前の送信のエラーの文も消す
-        stream = _AnswerStream(self, TARGET_FOLLOW_UP)
+        self._answer_progress.clear_partial()  # 次の送信では前の途中の答えを消す
+        self._answer_progress.clear_thinking()  # 前の答えの考えも消す(ADR-0169 決定4)
+        self._answer_progress.clear_api_error()  # 前の送信のエラーの文も消す
+        stream = self._new_stream(TARGET_FOLLOW_UP)
 
         def run(asking: _Asking) -> None:
             self._ask_in_thread(asking, client, prompt, question, last, stream, words)
 
         self._asking = _Asking(run, self._follow_up_epoch, self._status[0], self._pair)
         stream.asking = self._asking
-        self._stream = stream
+        self._answer_progress.begin(stream)
         self._late_notice = None
         self._status[0] = COMPARE_FOLLOW_UP_ASKING
         self._asking.start()
@@ -5709,7 +5249,7 @@ class CompareApi(Api):
         prompt: str,
         question: str,
         last: object,
-        stream: _AnswerStream | None = None,
+        stream: AnswerStream | None = None,
         words: tuple[str, ...] = (),
     ) -> None:
         """ワーカーのスレッドで1回だけ送る。門はどの終わり方でも返す。失敗は理由の種類と型の名前・状態コードだけにする。
@@ -5760,20 +5300,24 @@ class CompareApi(Api):
                     )
                     self._status[0] = CANCELLED if asking.cancelled or stopped else asking.status
                     # 流れの考えは途中の答えを消す前に読む(やり取りに入れるときだけ残す。ADR-0169 決定4)
-                    thought = stream.thinking_view() if stream is not None and self._stream is stream else None
+                    thought = (
+                        stream.thinking_view()
+                        if stream is not None and self._answer_progress.stream is stream
+                        else None
+                    )
                     if stream is not None:
-                        if (asking.cancelled or stopped) and self._stream is stream:
-                            self._keep_stopped_partial(stream)  # ためた文字か考えがあれば注記を付けて残す(保存しない)
-                        elif self._stream is stream:
-                            self._clear_partial()  # 全部届いた答えはやり取りに入る。失敗も消す
+                        if (asking.cancelled or stopped) and self._answer_progress.stream is stream:
+                            self._answer_progress.keep_stopped(stream)  # ためた文字か考えがあれば注記を付けて残す(保存しない)
+                        elif self._answer_progress.stream is stream:
+                            self._answer_progress.clear_partial()  # 全部届いた答えはやり取りに入る。失敗も消す
                     if keep and answer is not None:
                         # 考えは画面の状態にだけ持つ(_turns には質問と答えだけ。ADR-0169 決定5)
-                        self._keep_thinking(thought, TARGET_FOLLOW_UP)
+                        self._answer_progress.keep_thinking(thought, TARGET_FOLLOW_UP)
                         self._turns.append((question, answer))
                         self._follow_up_revision += 1
-                        self._clear_api_error()  # 答えがやり取りに入った
+                        self._answer_progress.clear_api_error()  # 答えがやり取りに入った
                     elif keep and failure is not None:
-                        self._set_api_error(shown, TARGET_FOLLOW_UP)
+                        self._answer_progress.set_api_error(shown, TARGET_FOLLOW_UP)
                         body = follow_up_failed(
                             *failure,
                             retry_after=shown.retry_after if shown is not None else None,
@@ -5937,6 +5481,12 @@ class CompareApi(Api):
                 all={"revision": self._all_revision, "rows": rows, "op_keys": op_keys, "marks": self._current_all_marks()}
             )
 
+    def _state_rows(self) -> dict[str, Any]:
+        """「状態の変化」のタブの行(REQ-407)。読むだけ。文字は画面が textContent だけで描く。まとめて比べていなければ空の表。"""
+        with self._lock:
+            # まとめの結果が無いときは要約も無い(結果を消すと reset)ので、payload は空の表になる
+            return self._ok(state=self._state_summary.payload())
+
     def _jump(self, current: Any, step: Any) -> dict[str, Any]:
         with self._lock:
             rows = self._outcome.raw_rows if self._outcome is not None else []
@@ -5944,9 +5494,10 @@ class CompareApi(Api):
                 raise _BadRequest
             if isinstance(step, bool) or step not in (1, -1):
                 raise _BadRequest
-            if self._raw_filtering():
+            if self._table_filters.raw_filtering():
                 # 印の列・文字で絞っている間は、見えている差分の行の間だけで動く(REQ-391 §4・REQ-395 §4)
-                return self._ok(row=find_visible_diff(rows, set(self._raw_hidden_rows()), current, step))
+                hidden = set(self._table_filters.raw_hidden_rows(self._outcome))
+                return self._ok(row=find_visible_diff(rows, hidden, current, step))
             return self._ok(row=find_diff(rows, current, step))
 
     # --- 保存(ADR-0017。自動保存はしない) ---
@@ -5992,12 +5543,15 @@ class CompareApi(Api):
             if self._last is not last or self._busy() or not is_current(inp, self._current_input()):
                 self._refresh_save()  # 選んでいる間に結果か入力が変わった
                 return self._ok()
-            try:
-                saved = save_result(record, target)
-            except StorageError as exc:
-                return self._ok(notice=self._notice(str(exc), COMPARE_SAVE_FAILED_TITLE))
-            self._status[0] = saved
-            return self._ok()
+            failed = self._after_write(save_file(record, target, lines=False))
+            return failed if failed is not None else self._ok()
+
+    def _after_write(self, result: FileResult) -> dict[str, Any] | None:
+        """ロックの中で呼ぶ。書いた結果の扱い。失敗なら知らせを付けた返事、書けたら状態の文を入れて None(呼んだ側が続ける)。"""
+        if result.failure is not None:
+            return self._ok(notice=self._notice(result.failure, COMPARE_SAVE_FAILED_TITLE))
+        self._status[0] = result.status
+        return None
 
     def _save_multi(self, multi: tuple[ScreenInput, CompareRequest, MultiCompareOutcome]) -> dict[str, Any]:
         """まとめて比べた結果の保存(REQ-122 §3)。JSON Lines(1行が1組)。相手なしは入れず、あれば知らせる。上書きしない。"""
@@ -6022,11 +5576,9 @@ class CompareApi(Api):
             if self._multi is not multi or self._busy() or not is_current(inp, self._current_input()):
                 self._refresh_save()  # 選んでいる間に結果か入力が変わった
                 return self._ok()
-            try:
-                written = save_multi(records, target)
-            except ResultsWriteError as exc:
-                return self._ok(notice=self._notice(str(exc), COMPARE_SAVE_FAILED_TITLE))
-            self._status[0] = saved_notice(written)
+            failed = self._after_write(save_file(records, target, lines=True))
+            if failed is not None:
+                return failed
             if outcome.unpaired:
                 # ファイルに残らない情報なので、保存した人がその場で気づけるように知らせる(決定者の判断。REQ-122)
                 return self._ok(notice=self._notice(multi_unpaired_not_saved(len(outcome.unpaired)), BATCH_SAVED_TITLE))
@@ -6056,19 +5608,11 @@ class CompareApi(Api):
             conversation = self._conversation()
             if opened.multi:
                 records = resaved_lines(opened.raw, opened.whole, conversation, saved_at)
-                try:
-                    written = save_multi(records, target)
-                except ResultsWriteError as exc:
-                    return self._ok(notice=self._notice(str(exc), COMPARE_SAVE_FAILED_TITLE))
-                self._status[0] = saved_notice(written)
-                return self._ok()
-            record = resaved_record(opened.raw, conversation, saved_at)
-            try:
-                saved = save_result(record, target)
-            except StorageError as exc:
-                return self._ok(notice=self._notice(str(exc), COMPARE_SAVE_FAILED_TITLE))
-            self._status[0] = saved
-            return self._ok()
+                failed = self._after_write(save_file(records, target, lines=True))
+            else:
+                record = resaved_record(opened.raw, conversation, saved_at)
+                failed = self._after_write(save_file(record, target, lines=False))
+            return failed if failed is not None else self._ok()
 
     # --- HTML と CSV の出力(ADR-0156 / REQ-216。上書きしない。既定は伏せる。masked が偽のときだけ伏せない。ADR-0257) ---
 
@@ -6108,43 +5652,28 @@ class CompareApi(Api):
                 self._refresh_save()  # 選んでいる間に結果か入力が変わった
                 return self._ok()
             assert inp is not None
-            if self._last is not None:
-                analyses = [self._last[2].llm]
-                # 最初の依頼の文も AI の答えの前に出す(ADR-0179 決定1)
-                build = partial(
-                    compare_report,
-                    inp,
-                    self._last[2],
-                    turns=list(self._turns),
-                    first_request=self._first_request,
-                    masked=masked,
-                )
-            else:
-                assert self._multi is not None
-                multi = self._multi[2]
-                analyses = [*(pair.outcome.llm for pair in multi.pairs), multi.llm]
-                # やり取りは全体で1つ。全体の答えを入れた組(本文の最初の組)の行に付ける(ADR-0152 決定7・決定10)
-                holder = whole_holder(multi)
-                if holder is None and self._llm_holder is not None:
-                    holder = self._llm_holder[0]  # 組を選んで聞いた答えの組(REQ-312 §4.3)
-                turns = {holder: list(self._turns)} if holder is not None else {}
-                first_requests = {holder: self._first_request} if holder is not None else {}
-                build = partial(multi_report, inp, multi, turns=turns, first_requests=first_requests, masked=masked)
-        words = export_words(settings.extra_secret_words, analyses) if settings is not None else []
-        try:
-            # 大きいときも画面を止めないよう、組み立てと書き出しはロックの外で行う
-            data = export_bytes(build(words=words), kind, saved_at)
-        except RedactError:
-            with self._lock:
-                return self._ok(notice=self._notice(EXPORT_REDACT_FAILED, COMPARE_SAVE_FAILED_TITLE))  # 行の中身は入れない
-        try:
-            written = write_new_bytes(data, target)
-        except ResultsWriteError as exc:
-            with self._lock:
-                return self._ok(notice=self._notice(str(exc), COMPARE_SAVE_FAILED_TITLE))
+            # ロックの中で窓の値を写して、報告書の作り手を決める(やり取りは list の写し)。組み立ては下のロックの外
+            plan = report_plan(
+                inp,
+                outcome=self._last[2] if self._last is not None else None,
+                multi=self._multi[2] if self._multi is not None else None,
+                turns=list(self._turns),
+                first_request=self._first_request,
+                held=self._llm_holder[0] if self._llm_holder is not None else None,
+                masked=masked,
+            )
+        # 大きいときも画面を止めないよう、組み立てと書き出しはロックの外で行う
+        result = write_report(
+            plan,
+            kind,
+            saved_at,
+            target,
+            masked=masked,
+            settings_words=settings.extra_secret_words if settings is not None else None,
+        )
         with self._lock:
-            self._status[0] = export_saved(written) if masked else export_saved_unmasked(written)
-            return self._ok()
+            failed = self._after_write(result)
+            return failed if failed is not None else self._ok()
 
     # --- 保存した結果を開く(REQ-120 / ADR-0083。読むだけ) ---
 
@@ -6485,13 +6014,13 @@ class CompareApi(Api):
             current = destination_of(load_settings(**self._where, read_prompt=False))
         except SettingsError:
             return None
-        if not self._same_destination(sent, current, self._sent_name_only):
+        if not same_destination(sent, current, self._sent_name_only):
             return None
         result_key = self._result_key()
         if result_key is None:
             return None
         return _Correction(
-            context=self._voice_context(first),
+            context=voice_context(self._first_request, first.answer, self._turns),
             destination=sent,
             name_only=self._sent_name_only,
             words=tuple(first.secret_words or ()),
@@ -6499,23 +6028,6 @@ class CompareApi(Api):
             result_key=result_key,
             opened_saved=self._opened_saved,
         )
-
-    @staticmethod
-    def _same_destination(sent: tuple[str, str], current: tuple[str, str], name_only: bool) -> bool:
-        """送り先の記録と今の使用中のプロファイルが同じか(保存から戻した記録は id が無いので名前で比べる)。"""
-        return sent[1] == current[1] if name_only else sent[0] == current[0]
-
-    def _voice_context(self, first: LlmAnalysis) -> tuple[dict[str, str], ...]:
-        """ロックの中で呼ぶ。そのやり取りの最初の依頼の文(user)・AI の最初の答え(assistant)・続く追加の質問と答えを、
-        古い順の {"role", "content"} にして、新しい方から 20 件まで。最初の送信の本文・全文・考えている内容・伏せを外した文は入れない。"""
-        assert first.answer is not None
-        items: list[tuple[str, str]] = []
-        if self._first_request:
-            items.append(("user", self._first_request))
-        items.append(("assistant", first.answer))
-        for question, answer in self._turns:
-            items += [("user", question), ("assistant", answer)]
-        return tuple({"role": role, "content": content} for role, content in items[-VOICE_CONTEXT_LIMIT:])
 
     def _voice_correction_valid(self, correction: _Correction) -> bool:
         """ロックの中で呼ぶ。押したときと同じやり取り・同じ結果・同じ開いた保存で、閉じていないか。"""
@@ -6552,11 +6064,11 @@ class CompareApi(Api):
                     plan = plan_llm(settings, client_factory=self._client_factory, look_rules=False)
                     if plan.send is None or plan.send.client is None:
                         error = "failed"
-                    elif not self._same_destination(correction.destination, destination_of(settings), correction.name_only):
+                    elif not same_destination(correction.destination, destination_of(settings), correction.name_only):
                         error = "cancelled"  # stop を書いた後に使用中のプロファイルが変わった
                     else:
-                        prompt = self._voice_prompt(
-                            correction, messages, plan.send.extra_secret_words, plan.send.max_prompt_chars
+                        prompt = voice_prompt(
+                            messages, correction.words, plan.send.extra_secret_words, plan.send.max_prompt_chars
                         )
                         if prompt is None:
                             error = "refused"
@@ -6571,33 +6083,6 @@ class CompareApi(Api):
                 return self._voice_correction_valid(correction)
 
         self._voice_corrector.start(client, prompt, respond, still_valid)
-
-    @staticmethod
-    def _voice_prompt(
-        correction: _Correction,
-        messages: list[Any],
-        extra_words: tuple[str, ...],
-        max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
-    ) -> str | None:
-        """送る文(messages の content を空行でつないだもの)。断るとき(None)の条件は次のどれか(中身は文に出さない)。
-
-        messages が空・content が文字でない・どれかの content が質問と同じ確かめ(check_question。秘密の語は送ったときの語と今の設定の語の
-        両方。長さの上限は送る文全体の上限 max_prompt_chars。ADR-0259)で断られる・つないだ文が上限を超える。
-        """
-        if not messages:
-            return None
-        contents: list[str] = []
-        for message in messages:
-            content = message.get("content") if isinstance(message, dict) else None
-            if not isinstance(content, str):
-                return None
-            contents.append(content)
-        words = normalize_words([*correction.words, *extra_words])
-        for content in contents:
-            if check_question(content, words, max_chars=max_prompt_chars) is not None:
-                return None
-        prompt = "\n\n".join(contents)
-        return None if prompt_too_long(prompt, max_prompt_chars) else prompt
 
     def _voice_cancel(self) -> dict[str, Any]:
         hub = self._voice
@@ -6674,6 +6159,7 @@ _READ_ONLY = frozenset(
         CompareApi._ai_result,
         CompareApi._jump,
         CompareApi._all,
+        CompareApi._state_rows,  # 「状態の変化」のタブの行(REQ-407。_all と同じく読むだけ)
         CompareApi._partner_choices,
         CompareApi._remember_split,
     }

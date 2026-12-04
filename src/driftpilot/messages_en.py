@@ -2329,6 +2329,14 @@ MULTI_SINGLE_NOTE = "This command appears only once in the log, so nothing was c
 MULTI_ERROR_OUTPUT = "Error output (not compared)"
 # The "All" tab (ADR-0152 decision 7). Shown first among the result tabs only when compared in batch in the compare window
 COMPARE_TAB_ALL = "All command results"
+# "State changes" tab (ADR-0266 decision 5 / REQ-407). After a multi-compare, shows port, neighbor, and route states that changed, left of the "All command results" tab
+STATE_TAB = "State changes"
+STATE_COL_KIND = "Type"
+STATE_KIND_PORT = "Port"
+STATE_KIND_NEIGHBOR = "Neighbor"
+STATE_KIND_ROUTE = "Route"
+STATE_VALUE_NONE = "(none)"
+STATE_VALUE_PRESENT = "present"
 # Text added to the band of an opened .jsonl (unpaired sections are not saved; the file cannot tell whether any existed, so this is always shown)
 MULTI_UNPAIRED_NOT_IN_FILE = "Unpaired sections are not included in the save"
 COMPARE_MULTI_NOTHING_TO_SAVE = "There are no sections with a counterpart, so there are no pairs to save. Nothing was saved."
@@ -2398,6 +2406,54 @@ def single_row_name(number: int, command: str) -> str:
 def all_tab_title(count: int) -> str:
     """Title of the "All" tab (ADR-0152 decision 7). count is the number of table rows."""
     return f"{COMPARE_TAB_ALL} ({count})"
+
+
+def state_tab_title(count: int) -> str:
+    """Title of the "State changes" tab (ADR-0266 decision 5). count is the total number of rows before the 1,000-row cut."""
+    return f"{STATE_TAB} ({count})"
+
+
+def state_kind_label(kind: str, protocol: str = "") -> str:
+    """Table text for the kind of a summary row (port, neighbor, route). A neighbor shows only its protocol (OSPF, BGP, EIGRP) so it fits the narrow column."""
+    label = {"port": STATE_KIND_PORT, "neighbor": STATE_KIND_NEIGHBOR, "route": STATE_KIND_ROUTE}.get(kind, kind)
+    return protocol or label
+
+
+def state_prefix_count(count: str) -> str:
+    """Text for a BGP state column that holds only a number (the session is up and the number is the prefixes received)."""
+    return f"{count} (prefixes received)"
+
+
+def state_route_value(hops: Sequence[str]) -> str:
+    """Text for a route's next hops: "via 198.51.100.254". Several are joined with ", "; four or more show three and "and N more"."""
+    shown = ", ".join(hops[:3])
+    if len(hops) > 3:
+        shown += f" and {len(hops) - 3} more"
+    return f"via {shown}"
+
+
+def state_command_label(command: str, merged: int) -> str:
+    """Command column text. With other commands merged as the same port: "show interfaces status and 1 more"."""
+    return f"{command} and {merged} more" if merged > 0 else command
+
+
+def state_empty(count: int) -> str:
+    """Text shown instead of the table when the summary has no rows. count is the number of target command pairs that could be read."""
+    return f"Port, neighbor, and route states have not changed (commands read: {count})"
+
+
+def state_more_rows(count: int) -> str:
+    """Text under the table when there are more than 1,000 rows. count is the number of rows not shown."""
+    return f"{count} more rows"
+
+
+def state_others(commands: Sequence[str]) -> str:
+    """One line for differences not in the summary (show pairs with a difference that are not a readable target command). Up to three names, then "and N more"."""
+    names = ", ".join(commands[:3])
+    if len(commands) > 3:
+        names += f" and {len(commands) - 3} more"
+    noun = "command" if len(commands) == 1 else "commands"
+    return f"Differences not in this summary: {len(commands)} {noun} ({names}). Check the {COMPARE_TAB_ALL} tab."
 
 
 def unpaired_status(side: str) -> str:
@@ -2797,6 +2853,8 @@ GUI_WEB_TEXTS.update(
         "compare.platform.hint": COMPARE_PLATFORM_HINT,
         "compare.command": COMPARE_COMMAND,
         "compare.command.hint": COMPARE_COMMAND_HINT,
+        "compare.tab.state": STATE_TAB,
+        "compare.state.col.kind": STATE_COL_KIND,
         "compare.tab.all": COMPARE_TAB_ALL,
         "compare.tab.structured": COMPARE_TAB_STRUCTURED,
         "compare.tab.raw": COMPARE_TAB_RAW,

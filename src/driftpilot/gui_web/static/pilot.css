@@ -1915,6 +1915,23 @@ body[data-pair-dragging="true"] [data-drop-blocked="true"] * {
   width: 30%;
 }
 
+/* 状態の変化（REQ-407）: 種類 12・対象 22・変更前 21・変更後 21・コマンド 24。「GigabitEthernet0/2」と「show ip interface brief」が 1 行に入る幅 */
+.pilot-col-state-kind {
+  width: 12%;
+}
+
+.pilot-col-state-target {
+  width: 22%;
+}
+
+.pilot-col-state-value {
+  width: 21%;
+}
+
+.pilot-col-state-command {
+  width: 24%;
+}
+
 /* 単純比較: 印 77・前 48・変更前 394・後 48・変更後 394（印の列は「移動元 12」が入る幅。REQ-228 §8.2。REQ-227 では 5%） */
 .pilot-col-mark {
   width: 8%;

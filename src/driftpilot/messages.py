@@ -2306,6 +2306,14 @@ MULTI_SINGLE_NOTE = "このコマンドはログに 1 回だけなので、比�
 MULTI_ERROR_OUTPUT = "エラーの出力（比べていません）"
 # 「全部」のタブ(ADR-0152 決定7)。比較の窓でまとめて比べたときだけ、結果のタブの先頭に出す
 COMPARE_TAB_ALL = "全コマンド比較結果"
+# 「状態の変化」のタブ(ADR-0266 決定5 / REQ-407)。まとめて比べたとき、ポート・隣接・経路の状態が変わったものを「全コマンド比較結果」の左に出す
+STATE_TAB = "状態の変化"
+STATE_COL_KIND = "種類"
+STATE_KIND_PORT = "ポート"
+STATE_KIND_NEIGHBOR = "隣接"
+STATE_KIND_ROUTE = "経路"
+STATE_VALUE_NONE = "（なし）"
+STATE_VALUE_PRESENT = "あり"
 # 開いた .jsonl の帯に足す文(相手なしの区間は保存しない。あったかどうかはファイルから分からないので、いつも出す)
 MULTI_UNPAIRED_NOT_IN_FILE = "相手なしの区間は保存に入っていません"
 COMPARE_MULTI_NOTHING_TO_SAVE = "相手のある区間が無いため、保存できる組がありません。保存していません"
@@ -2374,6 +2382,53 @@ def single_row_name(number: int, command: str) -> str:
 def all_tab_title(count: int) -> str:
     """「全部」のタブの題(ADR-0152 決定7)。count は表の行の数。"""
     return f"{COMPARE_TAB_ALL} ({count})"
+
+
+def state_tab_title(count: int) -> str:
+    """「状態の変化」のタブの題(ADR-0266 決定5)。count は 1,000 行で切る前の行の総数。"""
+    return f"{STATE_TAB} ({count})"
+
+
+def state_kind_label(kind: str, protocol: str = "") -> str:
+    """要約の行の種類(port・neighbor・route)の表の文。隣接は protocol(OSPF・BGP・EIGRP)を前に付ける。"""
+    label = {"port": STATE_KIND_PORT, "neighbor": STATE_KIND_NEIGHBOR, "route": STATE_KIND_ROUTE}.get(kind, kind)
+    return f"{protocol} {label}" if protocol else label
+
+
+def state_prefix_count(count: str) -> str:
+    """BGP の状態の欄が数だけのとき(つながっていて、受けた経路の数が出ている)の文。"""
+    return f"{count}（受けた経路の数）"
+
+
+def state_route_value(hops: Sequence[str]) -> str:
+    """経路の次の宛先の並びの文。「198.51.100.254 経由」。複数は「、」でつなぎ、4 つ以上は 3 つと「ほか N」。"""
+    shown = "、".join(hops[:3])
+    if len(hops) > 3:
+        shown += f" ほか {len(hops) - 3}"
+    return f"{shown} 経由"
+
+
+def state_command_label(command: str, merged: int) -> str:
+    """コマンドの欄の文。同じポートとしてまとめた他のコマンドがあれば「show interfaces status ほか 1」。"""
+    return f"{command} ほか {merged}" if merged > 0 else command
+
+
+def state_empty(count: int) -> str:
+    """要約が 0 行のときに、表の代わりに出す文。count は読めた対象のコマンドの組の数。"""
+    return f"ポート・隣接・経路の状態は変わっていません（読めたコマンド {count}）"
+
+
+def state_more_rows(count: int) -> str:
+    """1,000 行を超えるときの、表の下の文。count は出さなかった行の数。"""
+    return f"ほか {count} 行"
+
+
+def state_others(commands: Sequence[str]) -> str:
+    """要約に入らない違い(差分のある show の組のうち、読めた対象のコマンドでないもの)の 1 行。名前は 3 つまでと「ほか N」。"""
+    names = "・".join(commands[:3])
+    if len(commands) > 3:
+        names += f" ほか {len(commands) - 3}"
+    return f"要約に入らない違い: コマンド {len(commands)}（{names}）。「{COMPARE_TAB_ALL}」のタブで確かめてください"
 
 
 def unpaired_status(side: str) -> str:
@@ -2766,6 +2821,8 @@ GUI_WEB_TEXTS.update(
         "compare.platform.hint": COMPARE_PLATFORM_HINT,
         "compare.command": COMPARE_COMMAND,
         "compare.command.hint": COMPARE_COMMAND_HINT,
+        "compare.tab.state": STATE_TAB,
+        "compare.state.col.kind": STATE_COL_KIND,
         "compare.tab.all": COMPARE_TAB_ALL,
         "compare.tab.structured": COMPARE_TAB_STRUCTURED,
         "compare.tab.raw": COMPARE_TAB_RAW,

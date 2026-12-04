@@ -34,7 +34,9 @@ import { playSplash, replayOnce, revealCharacters } from "./character.js"; // �
 
 const $ = (id) => document.getElementById(id);
 const SIDES = ["before", "after"];
-const TABS = ["all", "structured", "raw", "unparsed"];
+const TABS = ["state", "all", "structured", "raw", "unparsed"];
+// まとめて比べたときだけ出す、行を result() ではなく別の呼び出しで取るタブ（題は view.multi から描く。REQ-407）
+const MULTI_TABS = ["state", "all"];
 // 要素に結び付かない文（ダイアログに後から出すもの・表の列の境目の名前）
 const DIALOG_TEXTS = [
   "compare.paste.prompt",
@@ -68,6 +70,7 @@ const SHOW_METHOD_MARKS = { raw: "compare.multi.show_raw", both: "compare.multi.
 // 列の幅の境目を付ける 5 つの表（REQ-224 / ADR-0163）。fill は残りを埋める列の番号（無ければ最後の列）、fillMin はその最低の幅（px）。
 // multi-table の fill は先頭の「AI に送る」のチェックの列を出しているときの番号（出していないときは 1 つ前。REQ-265）
 const COLUMN_TABLES = [
+  { id: "state-table", fillMin: 160 },
   { id: "all-table", fillMin: 160 },
   { id: "structured-table", fillMin: 160 },
   { id: "raw-table", fillMin: 160 },
@@ -114,6 +117,7 @@ const shown = {
   multi: null,
   send: null, // 描いた一覧に「AI に送る」の列があったか（REQ-265）
   all: null, // 描いた「全部」のタブの行の番号
+  state: null, // 描いた「状態の変化」のタブの行の番号（Python の view.multi.state_revision。REQ-407）
   tab: null, // 移したタブの番号（Python の tab_revision）
   rawOptions: null, // 単純比較の設定の欄を入れ直した番号（Python の raw_options.fill）
 };
@@ -636,14 +640,33 @@ function renderMulti(multi, resultRevision) {
     shown.multi = null;
     shown.send = null;
     shown.all = null;
+    shown.state = null;
     shown.tab = null;
+    $("tab-state").hidden = true;
     $("multi-pairing").hidden = true;
     renderExcluded([], false);
     closeRightMenu(false);
-    if (!$("panel-all").hidden) {
+    if (!$("panel-all").hidden || !$("panel-state").hidden) {
       selectTab("structured");
     }
     return;
+  }
+  // 「状態の変化」のタブ（REQ-407）。題が null（読めた対象のコマンドの組が無い）なら隠し、開いていれば「全コマンド比較結果」へ移る。
+  // 題は textContent だけで入れる。行は state_revision が変わったときだけ取る
+  const stateTitle = multi.state_title ?? null;
+  $("tab-state").hidden = stateTitle === null;
+  if (stateTitle === null) {
+    if (!$("panel-state").hidden) {
+      selectTab("all");
+    }
+  } else {
+    text($("tab-state"), stateTitle);
+  }
+  if (multi.state_revision !== shown.state) {
+    shown.state = multi.state_revision;
+    if (stateTitle !== null) {
+      loadStateRows();
+    }
   }
   // 組の手での選び直し（REQ-269）。multi.pairing が null（開いた保存の結果・1 つのログの中で組にしたとき）なら並びごと隠す。
   // 押せるかは Python の値のまま
@@ -662,10 +685,10 @@ function renderMulti(multi, resultRevision) {
   if (multi.tab_revision !== shown.tab) {
     shown.tab = multi.tab_revision;
     selectTab(multi.tab);
-    // 「全部」のタブへ移るのは、一括の比較が終わったときと一括の保存を開いたときだけ（組を選び直したときは移らない）。
+    // 「全部」「状態の変化」のタブへ移るのは、一括の比較が終わったときと一括の保存を開いたときだけ（組を選び直したときは移らない）。
     // 新しい結果なので、構造化比較の表の並べ替えは元の順へ戻す（REQ-369）。その結果をもう描いていれば今戻し、
     // まだなら、その番号以上の結果を描くときに戻す（drawResult）
-    if (multi.tab === "all") {
+    if (multi.tab === "all" || multi.tab === "state") {
       if (resultRevision <= shown.result) {
         resetStructuredSort();
         applyStructuredSort();
@@ -813,6 +836,57 @@ async function loadAllRows() {
     } while (allAgain);
   } finally {
     allLoading = false;
+  }
+}
+
+// 「状態の変化」のタブの行を取って描く（ADR-0266 決定5 / REQ-407）。行は result() とは別に取る（state_revision が変わったときだけ。
+// 行を選ぶたびには取らない）。呼んでいる途中なら、終わってからもう1回。描くのは番号が今の view のものと同じときだけ。
+// セルの文は textContent だけで入れる（fillTable → make）。0 行のときは表の枠を隠して文を出す。「ほか N 行」と要約に入らない違いは、あるときだけ出す
+let stateLoading = false;
+let stateAgain = false;
+
+async function loadStateRows() {
+  if (stateLoading) {
+    stateAgain = true;
+    return;
+  }
+  stateLoading = true;
+  try {
+    do {
+      stateAgain = false;
+      const answer = await call("state_rows");
+      if (!answer.ok) {
+        text(statusMain, answer.message);
+        break;
+      }
+      if (answer.state.revision === shown.state) {
+        const state = answer.state;
+        fillTable(
+          "state-table",
+          state.rows,
+          (row) => [row.kind, row.target, row.before, row.after, row.command],
+          // 対象・変更前・変更後・コマンド（2〜5 列目）は折り返す（全コマンド比較結果と同じ形）
+          (tr) => {
+            withTitles(tr);
+            for (const col of [1, 2, 3, 4]) {
+              tr.cells[col].classList.add("pilot-cell-wrap");
+            }
+          },
+        );
+        $("state-table").closest(".pilot-table-wrap").hidden = state.rows.length === 0;
+        for (const [id, value] of [
+          ["state-empty", state.empty],
+          ["state-more", state.more],
+          ["state-others", state.others],
+        ]) {
+          $(id).hidden = value === null;
+          text($(id), value ?? "");
+        }
+        findBar.refresh(); // 「探す」の行が開いていれば、描き直した表で同じ文字を探し直す（REQ-396）
+      }
+    } while (stateAgain);
+  } finally {
+    stateLoading = false;
   }
 }
 
@@ -1364,7 +1438,7 @@ function drawResult(result) {
   }
   shown.rows = result.rows_revision;
   // 「全部」のタブの題は view.multi から描く（renderMulti）。ここでは組ごとのタブだけ
-  for (const tab of TABS.filter((name) => name !== "all")) {
+  for (const tab of TABS.filter((name) => !MULTI_TABS.includes(name))) {
     text($(`tab-${tab}`), result.titles[tab]);
   }
   drawTabStates(result);
@@ -1469,6 +1543,7 @@ function drawResult(result) {
     result.raw_rows.length === 0 &&
     result.unparsed_rows.length === 0 &&
     $("tab-all").hidden &&
+    $("tab-state").hidden &&
     (view === null || !view.multi);
   if (emptied) {
     findBar.reset();
