@@ -24,6 +24,33 @@ from driftpilot.config_parser.patterns import Pattern, apply_first
 from driftpilot.config_parser.tracking import InterpretedLines
 
 
+_MAX_VLAN = 4094
+
+
+def _vlan_number(text: str) -> int:
+    """1〜4 桁の ASCII の数字だけの語を数にする。違えば ValueError。"""
+    if not (1 <= len(text) <= 4 and text.isascii() and text.isdigit()):
+        raise ValueError("vlan list")
+    return int(text)
+
+
+def vlan_ids(text: str) -> tuple[int, ...]:
+    """`2-5,8` の形の VLAN の一覧を、重なりの無い昇順の数にする(ライブラリの expand_range)。
+
+    展開する前に、区切りごとに ASCII の数字・両端が 1〜4094・昇順かを確かめ、外れれば ValueError
+    (呼ぶ側が行を未解釈にする)。`1-99999999` のような行で巨大な一覧を作らないため(B16)。
+    """
+    for segment in text.split(","):
+        ends = segment.split("-")
+        if len(ends) > 2:
+            raise ValueError("vlan list")
+        start = _vlan_number(ends[0])
+        stop = _vlan_number(ends[-1])
+        if not 1 <= start <= stop <= _MAX_VLAN:
+            raise ValueError("vlan list")
+    return expand_range(text)
+
+
 @dataclass
 class _Ctx:
     vlans: dict[str, Vlan]
@@ -49,7 +76,7 @@ class _Ctx:
 def _definition(m: re.Match[str], ctx: _Ctx) -> bool:
     """範囲を展開する。展開できない・空・定義済みの ID と重なる行は読まない。"""
     try:
-        ids = expand_range(m["range"])
+        ids = vlan_ids(m["range"])
     except ValueError:
         return False
     if not ids or any(str(vlan_id) in ctx.defined for vlan_id in ids):
@@ -68,7 +95,7 @@ def _database_ids(range_text: str, ctx: _Ctx) -> bool:
     if ctx.has_children:
         return False
     try:
-        ids = expand_range(range_text)
+        ids = vlan_ids(range_text)
     except ValueError:
         return False
     if not ids:

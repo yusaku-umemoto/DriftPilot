@@ -41,6 +41,8 @@ TREE_VERSION は、brace_tree の版と、この見分け・XML の読み方・s
 brace_tree の版か、この規則(panos_xml を含む)を変えたら、この版を上げる。
 """
 
+import re
+
 from driftpilot.config_parser.brace_tree import TREE_VERSION as BRACE_TREE_VERSION
 from driftpilot.config_parser.brace_tree import _words, build_brace_tree
 from driftpilot.config_parser.flat_tree import FlatNode, FlatTree
@@ -58,7 +60,7 @@ __all__ = [
 ]
 
 # 見分けの規則・木の作り方と、brace_tree の版をまとめた版
-TREE_VERSION = "panos-tree-v3"
+TREE_VERSION = "panos-tree-v4"
 # まとめた元の版(テストが固定して、変えたときに気づけるようにする)
 COMPOSED_OF = (BRACE_TREE_VERSION,)
 
@@ -72,6 +74,11 @@ _OPEN = "["
 _CLOSE = "]"
 _VSYS = "vsys"
 _VSYS1 = "vsys1"
+
+
+def _is_set(line: str) -> bool:
+    """`set ` か `set<タブ>` で始まる行か(語の間のタブは空白と同じに読む)。"""
+    return line.startswith(_SET) or line.startswith("set\t")
 
 
 def _builder() -> _Builder:
@@ -137,9 +144,10 @@ def _shapes(lines: list[tuple[int, str]]) -> dict[str, int]:
     for line_no, line in lines:
         if line.startswith("<"):
             first.setdefault("xml", line_no)
-        if line.endswith("{"):
+        if line.endswith("{") and not _is_set(line):
+            # `set … hello{` のように値が `{` で終わる set の行は brace に数えない
             first.setdefault("brace", line_no)
-        if line.startswith(_SET):
+        if _is_set(line):
             first.setdefault("set", line_no)
     return first
 
@@ -240,7 +248,7 @@ def _read_set(lines: list[str], start: int) -> tuple[list[str], int]:
         if index >= len(lines):
             raise PanosStructureError("quote" if quoted else "list", quote_line if quoted else list_line)
         text = lines[index]
-        if not quoted and text.lstrip().startswith(_SET):
+        if not quoted and _is_set(text.lstrip()):
             raise PanosStructureError("list", list_line)
 
 
@@ -314,7 +322,7 @@ def _build_set(text: str) -> FlatTree:
         if not line or line.startswith("#"):
             index += 1
             continue
-        if not line.startswith(_SET):
+        if not _is_set(line):
             ops.append(("other", line, [], line_no))
             index += 1
             continue
@@ -324,8 +332,32 @@ def _build_set(text: str) -> FlatTree:
     return _replay(_drop_single_vsys1(ops))
 
 
-def _build_xml(text: str) -> FlatTree:
+def _xml_after_preamble(text: str) -> tuple[str, list[tuple[int, str]]] | None:
+    """XML の前に、プロンプトの行(`admin@PA-VM> show config running` など)や BOM があるときの (XML の部分, 前の行)。
+
+    最初の空でない行が `<` で始まらず、`<config` か `<?xml` で始まる行があり、その前の空でない行が set・brace・`<` の形でないときだけ。
+    XML の部分は、前の行を空の行に置き換えたもの(行番号は変えない)。前の行は (行番号, 行) で返し、最上位の実在の行(未解釈)にする。
+    当たらなければ None。
+    """
+    # 改行は XML の走査と同じ CRLF・CR・LF だけで分ける(区切りを残し、後ろの部分は 1 字も変えない)
+    parts = re.split(r"(\r\n|\r|\n)", text)
+    lines, seps = parts[0::2], parts[1::2]
+    for index, raw in enumerate(lines):
+        head = raw.lstrip("﻿ \t")
+        if not head.startswith(("<config", "<?xml")):
+            continue
+        before = [(n, line.strip("﻿ \t")) for n, line in enumerate(lines[:index], 1) if line.strip("﻿ \t")]
+        if any(_is_set(line) or line.endswith("{") or line.startswith("<") for _, line in before):
+            return None
+        offset = sum(len(lines[i]) + len(seps[i]) for i in range(index))
+        return "".join(seps[:index]) + text[offset:].lstrip("﻿ \t"), before
+    return None
+
+
+def _build_xml(text: str, before: list[tuple[int, str]] | None = None) -> FlatTree:
     builder = _builder()
+    for line_no, line in before or []:
+        builder.other(line, line_no)
     for words, line_no in xml_statements(text):
         builder.add(words[0], words[1:], line_no)
     return builder.finish()
@@ -352,6 +384,9 @@ def build_panos_tree(text: str) -> FlatTree:
     stripped = text.lstrip()
     if stripped.startswith("<"):
         return _build_xml(text)
+    preamble = _xml_after_preamble(text)
+    if preamble is not None:
+        return _build_xml(*preamble)
     lines = _significant(text)
     first = _shapes(lines)
     if len(first) > 1:

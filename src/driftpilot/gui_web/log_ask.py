@@ -76,7 +76,7 @@ from driftpilot.messages import (
     premise_refused_text,
     with_prompt_limit_hint,
 )
-from driftpilot.screen_model.batch_model import effective_base_url
+from driftpilot.screen_model.batch_model import shown_base_url
 from driftpilot.screen_model.log_view_model import LoadedLog, Position, device_name
 from driftpilot.screen_model.model import (
     SendBasis,
@@ -426,7 +426,7 @@ class LogAsk:
             "prompt_title": LOG_ASK_PROMPT_TITLE,
             "prompt": prompt,  # 送る全文(読むだけ。キー・CLI の場所は入れない)
             "destination": batch_pair_ai_destination(
-                destination_of(settings)[1], display_model(settings), effective_base_url(settings)
+                destination_of(settings)[1], display_model(settings), shown_base_url(settings)
             ),
             "sections": summary.sections,
             "devices": summary.devices,

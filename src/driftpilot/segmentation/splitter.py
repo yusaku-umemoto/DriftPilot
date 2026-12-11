@@ -24,6 +24,8 @@ F5 BIG-IP の形のプロンプト(tmsh の `<人>@(<名前>)(…)(tmos)# ` と 
 `Segment.quiet_command` に持つ(ADR-0263。REQ-401。外し方は `joined_commands.strip_quiet_commands`)。プロンプトが 1 回だけのログの判定も、外した後のコマンドで見る。
 採ったプロンプトが設定モードの形(`Router(config)# `)のときは、モードを外したホスト名(`Router`)の
 ほかのモードのプロンプトと `Router# `・`Router> ` も区切りにする(ADR-0209 決定7)。
+長いホスト名(21〜63 文字。`人@` は省略可)のプロンプトは、ほかの全部の規則で決まらなかったときだけ、同じ文字が 2 回以上出て
+コマンドの形が 1 回以上のときに採る(規則 long。ADR-0014 の追記)。
 """
 
 import collections
@@ -36,11 +38,26 @@ from driftpilot.segmentation.joined_commands import strip_quiet_commands
 
 # 端末制御文字: ESC シーケンス、ベル、バックスペース、復帰。ESC が落ちた状態で残る "[D[K" も消す
 CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x07\x08\r]|\[D\[K")
+# バックスペースを除いた端末制御文字(バックスペースで直前の 1 文字を消す前に外す)
+CONTROL_EXCEPT_BS = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x07\r]|\[D\[K")
 
 # ページ送りの印(ADR-0134 決定1)。行頭(前の空白は可)の大文字の --More-- だけで、行の途中の印は変えない。
 # 3つ目のグループは、印を消すための制御文字と改行(read_text で \r が改行に変わった形も含む)
-PAGER = re.compile(r"^([ \t]*)--More--( *)((?:[\r\n\x08]+(?:[ \t]*[\r\n\x08]+)?)?)", re.M)
-# 制御文字の落ちたログで、端末が印を消すために書いた空白のうち、前の空白の数に足す分(印の後ろの1個 + 印の8文字 + 1個)
+# 印の前後の反転表示などの ESC の並び(`ESC[7m--More--ESC[m`)は印の一部として外す。印の形は `--More--`(後ろに `(q=quit …)` の
+# 括弧が付く形も)・`-- More --`・`-- MORE --`(ArubaOS-Switch の後ろの案内つきも)・`<--- More --->`・Junos の `---(more)---`・`---(more 50%)---`。
+# 消すための制御文字には ESC の並び(`ESC[K` など)も含める
+_PAGER_SGR = r"(?:\x1b\[[0-9;]*m)*"
+_PAGER_MARK = (
+    r"--More--(?: \([^()\r\n]{0,80}\))?|-- More --|-- MORE --(?:, next page: Space, next line: Enter, quit: Control-C)?"
+    r"|<--- More --->|---\(more(?: \d{1,3}%)?\)---"
+)
+PAGER = re.compile(
+    r"^([ \t]*)" + _PAGER_SGR + r"(?P<mark>" + _PAGER_MARK + r")" + _PAGER_SGR
+    + r"( *)((?:(?:[\r\n\x08]|\x1b\[[0-9;]*[A-Za-z])+(?:[ \t]*(?:[\r\n\x08]|\x1b\[[0-9;]*[A-Za-z])+)?)?)",
+    re.M,
+)
+# 制御文字の落ちたログで、端末が印を消すために書いた空白のうち、前の空白の数に足す分(印の後ろの1個 + 印の8文字 + 1個)。
+# 印の長さが 8 文字でない形は、_erase_pager で印の長さに置き換える
 PAGER_ERASE_EXTRA = 1 + 8 + 1
 
 # プロンプト候補: 行頭から最初の # / > / $ まで(長さの上限は _within_limit で判定する)
@@ -51,6 +68,11 @@ CANDIDATE = re.compile(r"^(?P<prefix>\S[^\n]{0,19}?\s{0,20}[#>$]\s?)(?P<rest>.*)
 # 危険な候補(設定値などを取り違えるもの)は中央25文字・最大42文字だった。
 MAX_PROMPT_LEN = 20
 MAX_PROMPT_SPACES = 2
+# 長いホスト名のプロンプト(ADR-0014 の追記。2026-12-09)。上限(20 文字)を超える候補のうち、ホスト名の形
+# (`人@` は省略可。ホスト名は頭が英数字で英数字・`.`・`_`・`-` だけの 1〜63 文字。DNS のラベルの長さ)+ `#` か `>` + 空白 0〜1 個のものだけ。
+# ほかのどの規則でも決まらなかったときだけ見て、同じプロンプトの文字が 2 回以上出て、コマンドの形が 1 回以上のときだけ採る。
+# コーパス 55,439 件の実測で、今は決まらないファイルのうち変わるのは 3 件(どれも本物のプロンプト)、誤りは 0 件
+LONG_PROMPT = re.compile(r"^(?P<prefix>(?:[A-Za-z0-9._-]{1,32}@)?(?P<host>[A-Za-z0-9][A-Za-z0-9._-]{0,62})[#>] ?)(?P<rest>.*)$")
 # プロンプトの後ろに来るのはコマンド。小文字英字で始まる語である、という一点だけで判定する
 # 頭の語が英小文字で始まり英小文字・数字・- が続き、そのあとは空白で区切って何でもよい(引数・パイプつきも可。ADR-0201 決定1)
 COMMAND_SHAPED = re.compile(r"^[a-z][a-z0-9-]*(?:\s.*)?$")
@@ -58,8 +80,11 @@ COMMAND_SHAPED = re.compile(r"^[a-z][a-z0-9-]*(?:\s.*)?$")
 KEEP_EMPTY_COMMANDS = frozenset({"show", "get", "display", "diagnose", "execute", "fnsysctl", "dir", "more", "cat", "list"})
 # 設定モードのプロンプト(ADR-0201 決定3): ホスト名に空白なしで (<モード>) が付き、終端が # か >。
 # host が採ったプロンプトのホスト名のどれかと同じときだけ区切りにする
-_MODE_HOST = re.compile(r"^(?P<host>[^\s()#>$]{1,35})\([^()\s]{1,30}\)$")
-CONFIG_MODE_PROMPT = re.compile(r"^(?P<host>[^\s()#>$]{1,35})\((?P<mode>[^()\s]{1,30})\)[#>]\s?(?P<rest>.*)$")
+# 設定モードで打つホスト名の変更(`hostname R2`)。新しい名前のプロンプトも区切りにする
+_HOSTNAME_COMMAND = re.compile(r"^hostname\s+([A-Za-z0-9][A-Za-z0-9._-]{0,62})$", re.IGNORECASE)
+# ホスト名は 96 文字まで(長いホスト名のプロンプト `人@` 32 文字 + 名前 63 文字。ADR-0014 の追記。採ったホスト名と同じときだけ区切りにするので広げても取り違えない)
+_MODE_HOST = re.compile(r"^(?P<host>[^\s()#>$]{1,96})\([^()\s]{1,30}\)$")
+CONFIG_MODE_PROMPT = re.compile(r"^(?P<host>[^\s()#>$]{1,96})\((?P<mode>[^()\s]{1,30})\)[#>]\s?(?P<rest>.*)$")
 # FortiGate の形のプロンプト(ADR-0134 決定3)。一般の候補の上限とは別に見分ける。
 # ホスト名は空白なしの35文字まで、文脈は ( ) を含まない79文字まで。# の後ろは空白1つか行末
 FORTIGATE_PROMPT = re.compile(r"^(?P<prefix>(?P<host>\S{1,35})(?: \([^()]{1,79}\))? #(?: |$))(?P<rest>.*)$")
@@ -530,6 +555,37 @@ def _f5_hosts(prompts: Sequence[str]) -> set[str] | None:
     return hosts or None
 
 
+def _long_forms(lines: list[str]) -> tuple[collections.Counter, collections.Counter]:
+    """長いホスト名のプロンプトの候補(`LONG_PROMPT` に当たり、上限の 20 文字を超えるもの)を数える(ADR-0014 の追記)。
+
+    (プロンプトの文字 → 出現回数, プロンプトの文字 → コマンドの形が続いた回数) を返す。どちらもログに先に出た順に並ぶ。
+    """
+    freq: collections.Counter = collections.Counter()
+    score: collections.Counter = collections.Counter()
+    for line in lines:
+        m = LONG_PROMPT.match(line)
+        if not m or len(m.group("prefix")) <= MAX_PROMPT_LEN:
+            continue
+        freq[m.group("prefix")] += 1
+        if COMMAND_SHAPED.match(m.group("rest").strip()):
+            score[m.group("prefix")] += 1
+    return freq, score
+
+
+def _detect_long(lines: list[str]) -> tuple[str, ...]:
+    """長いホスト名のプロンプトを特定する(ADR-0014 の追記)。決まらなければ空。
+
+    同じプロンプトの文字が 2 回以上出て、コマンドの形が 1 回以上のものを、コマンドの形の回数・出現回数の多い順に見る。
+    採ったら、ホスト名(終端の記号と空白を除いた部分)が同じ候補(`#` と `>`、後ろの空白の有無)も足す(決定2 と同じ)。
+    """
+    freq, score = _long_forms(lines)
+    for p in sorted(freq, key=lambda q: (score[q], freq[q]), reverse=True):
+        if score[p] >= 1 and freq[p] >= 2:
+            host = _host(p)
+            return (p, *(q for q in freq if q != p and _host(q) == host))
+    return ()
+
+
 def _by_count(counter: collections.Counter) -> list[str]:
     """出現の多い順。同じ回数ならログに先に出た順。"""
     return sorted(counter, key=lambda p: counter[p], reverse=True)
@@ -558,12 +614,13 @@ def detect_prompt(lines: list[str]) -> tuple[str, ...]:
     F5 BIG-IP の形(tmsh の `root@(bigip1)(Active)(/Common)(tmos)# `・bash の `[root@bigip1:Active:In Sync] config # `)は、
     ほかのどの規則よりも先に、ホスト名ごとに同じ基準で数えて順位1位のホスト名の形を出現の多い順にすべて返す(規則 f5)。
     決まらなければ、プロンプトが 1 回だけの F5 の形のログを見る(規則 single-f5。ADR-0235 決定 4)。
+    最後に、長いホスト名(21〜63 文字)のプロンプトを見る(規則 long。`_detect_long`。ADR-0014 の追記)。
     """
     return _detect(lines)[0]
 
 
 def _detect(lines: list[str]) -> tuple[tuple[str, ...], str]:
-    """(プロンプトの組, どの規則で決まったか) を返す。規則は f5・single-f5・general・fortigate・xr・bracket・asa・ax・huawei・single-xr・single-asa・single-other・single-huawei・none。
+    """(プロンプトの組, どの規則で決まったか) を返す。規則は f5・single-f5・general・fortigate・xr・bracket・asa・ax・huawei・single-xr・single-asa・single-other・single-huawei・long・none。
 
     F5 の形(`f5`・`single-f5`)は、ほかの形と取り違えないので最初に見る。
     """
@@ -643,6 +700,10 @@ def _detect(lines: list[str]) -> tuple[tuple[str, ...], str]:
     if m and _keep_word(m[3], m[2]) in KEEP_EMPTY_COMMANDS:
         _, host, prefix, _ = m
         return (prefix, *(q for q in _by_count(hw.get(host, collections.Counter())) if q != prefix)), "single-huawei"
+    # 長いホスト名のプロンプト(21〜63 文字のホスト名)は、ほかの全部の規則で決まらなかったときだけ見る(ADR-0014 の追記。今決まるログの結果を変えない)
+    long_prompts = _detect_long(lines)
+    if long_prompts:
+        return long_prompts, "long"
     return (), "none"
 
 
@@ -699,9 +760,10 @@ def _detect_single_prompt(
 
 def _erase_pager(m: re.Match) -> str:
     """印を外す。消すための制御文字・改行があれば丸ごと消し、無ければ端末が消した分の空白だけ消して字下げを残す。"""
-    if m.group(3):
+    if m.group(4):
         return ""
-    return " " * max(0, len(m.group(2)) - (len(m.group(1)) + PAGER_ERASE_EXTRA))
+    extra = PAGER_ERASE_EXTRA - 8 + len(m.group("mark"))
+    return " " * max(0, len(m.group(3)) - (len(m.group(1)) + extra))
 
 
 def _erase_huawei_pager(m: re.Match) -> str:
@@ -719,8 +781,27 @@ def _strip_pager(text: str) -> tuple[str, int]:
     return text, n + n2
 
 
+def _apply_backspace(line: str) -> str:
+    """バックスペースで、直前の 1 文字を消す(`R1#shwo\\b\\bow run` → `R1#show run`)。前に字が無いバックスペースは捨てる。"""
+    kept: list[str] = []
+    for ch in line:
+        if ch == "\x08":
+            if kept:
+                kept.pop()
+        else:
+            kept.append(ch)
+    return "".join(kept)
+
+
+def _clean_line(line: str) -> str:
+    """1 行の端末制御文字を消す。バックスペースは直前の 1 文字を消してから外す(ESC の並びは先に外す)。"""
+    if "\x08" in line:
+        line = _apply_backspace(CONTROL_EXCEPT_BS.sub("", line))
+    return CONTROL.sub("", line)
+
+
 def _clean_lines(text: str) -> list[str]:
-    return [CONTROL.sub("", line) for line in text.replace("\r\n", "\n").split("\n")]
+    return [_clean_line(line) for line in text.replace("\r\n", "\n").split("\n")]
 
 
 def _is_preamble(line: str) -> bool:
@@ -806,6 +887,23 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
     hosts |= bases
     # 長いホスト名から順に見る(`Router#` の判定で、より長い名前を先に当てるため)
     bases_by_length = sorted(bases, key=len, reverse=True)
+
+    def learn_hostname(line: str, command: str | None) -> None:
+        """設定モードの行で `hostname <名前>` を打ったら、新しい名前の設定モードのプロンプトと `<名前>#`・`<名前>>` も区切りにする。"""
+        nonlocal bases_by_length, by_length
+        mode = CONFIG_MODE_PROMPT.match(line)
+        if hw_hosts is not None or f5_hosts is not None or not command or not mode:
+            return
+        m = _HOSTNAME_COMMAND.match(command)
+        if not m or m.group(1) in hosts:
+            return
+        old, new = mode.group("host"), m.group(1)
+        hosts.add(new)
+        bases_by_length = sorted({*bases_by_length, new}, key=len, reverse=True)
+        # 採ったプロンプトのうち前の名前の形(`R1#`・`R1(config)#`)を、新しい名前に置き換えた形も足す(`R2#show run` も区切る)
+        derived = {new + p[len(old) :] for p in by_length if p.startswith(old) and old in (_host(p), _mode_base(_host(p)))}
+        by_length = sorted({*by_length, *derived}, key=len, reverse=True)
+
     # XR・ASA の形で設定モードのプロンプト(`...(config-if)#`)。この行のコマンドは頭の `do ` を外す
     do_mode_prompts = frozenset(p for p in prompts if strip_do_ok and (_is_xr_mode_prompt(p) or _is_asa_mode_prompt(p)))
 
@@ -869,6 +967,7 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             dropped, c = strip_quiet_commands(c, prompts)
             if c:
                 cmd, quiet = c, dropped or None
+            learn_hostname(line, c)
             continue
         mode = CONFIG_MODE_PROMPT.match(line)
         if mode and mode.group("host") in hosts:
@@ -879,6 +978,7 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             dropped, c = strip_quiet_commands(c, prompts)
             if c:
                 cmd, quiet = c, dropped or None
+            learn_hostname(line, c)
             continue
         plain_rest = _plain_base_rest(line, bases_by_length)
         if plain_rest is not None:

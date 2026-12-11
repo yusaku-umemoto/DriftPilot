@@ -23,7 +23,7 @@ from driftpilot.llm_analyzer.mask_patterns import (
     shown_source,
 )
 
-GENERATE_COMMAND = "driftpilot mask-patterns --format markdown --output docs/notes/masking-patterns.md"
+GENERATE_COMMAND = "driftpilot mask-patterns --format markdown --output docs/notes/masking-patterns.md --force"
 
 _HEADER_JA = f"""<!-- 自動生成。手で編集しない。 -->
 # LLM へ送る前に伏せる表
@@ -36,6 +36,7 @@ _HEADER_JA = f"""<!-- 自動生成。手で編集しない。 -->
 行を空白で語に分け、語が秘密語と完全一致すれば含むとみなす。`<` も `>` も無い語は、英数字・`_`・`-` のかたまりに分け、
 どれかが秘密語と大文字・小文字を区別せずに一致しても含むとみなす(`secret=…`・`Password:`・`"secret"`・`SECRET`。ADR-0143 決定1)。
 `-` と `_` は区切りにしない(`send-community`・`client-secret-name` は含まない)。全角の語は見ない(ADR-0143 決定4)。
+ただし、一覧に無い語でも、語の頭の名前が `<英字と->-password`・`-passwd`・`-passphrase`・`-secret`・`-key-string` の形で、後ろに値(英小文字とハイフンだけ・数字だけでない)があれば含むとみなす(コメントの行は見ない。ADR-0143 の追記 2026-12-09)。
 `<` か `>` のある語は XML のタグの判定だけを見る。行がそのタグ(`<phash>…</phash>` など)で始まるか同じ行に閉じるタグがあれば、
 タグの名前を語として見る(ADR-0140 決定2、ADR-0143 決定2)。見えない文字のある行は、ゲートより前に送らない(ADR-0142)。
 秘密語を含む行は、表の上から試して最初に書式が当たった行が結果を決める。
@@ -64,6 +65,7 @@ The basic gate for consulting the table is a line containing a secret word (ADR-
 A line is split into words by spaces, and it is regarded as containing a secret word when a word matches a secret word exactly.
 A word with neither `<` nor `>` is also split into runs of letters, digits, `_` and `-`, and the line is regarded as containing a secret word when any run matches a secret word ignoring case (`secret=…`, `Password:`, `"secret"`, `SECRET`. ADR-0143 decision 1).
 `-` and `_` are not separators (`send-community` and `client-secret-name` do not contain one). Full-width words are not looked at (ADR-0143 decision 4).
+But a word not in the list is also regarded as a secret word when its leading name has the form `<letters and ->-password`, `-passwd`, `-passphrase`, `-secret` or `-key-string` and a value (not only lowercase letters and hyphens, and not only digits) follows it (comment lines are not looked at. ADR-0143, note of 2026-12-09).
 For a word with `<` or `>`, only the XML tag check is made. If the line starts with that tag (`<phash>…</phash>` and so on) or has the closing tag on the same line,
 the tag name is looked at as a word (ADR-0140 decision 2, ADR-0143 decision 2). A line with an invisible character is not sent, before the gate (ADR-0142).
 For a line that contains a secret word, the first row of the table that matches its form decides the result.

@@ -24,9 +24,9 @@ fi
 
 VENV=build/pkg-venv
 echo "== 1/6 ビルド用の環境（$VENV）"
-rm -rf "$VENV" build/pyinstaller dist/DriftPilot dist/DriftPilot.app
+rm -rf "$VENV" build/pyinstaller dist/DriftPilot dist/DriftPilot.app build/lib build/bdist.*  # 古い build/lib から、消したファイルが wheel に入るのを防ぐ（B34）
 "$PYTHON" -m venv "$VENV"
-"$VENV/bin/python" -m pip install -q --upgrade pip
+"$VENV/bin/python" -m pip install -q "pip==26.3" "setuptools==84.2.1"
 "$VENV/bin/python" -m pip install -q -c packaging/constraints.txt ".[gui,llm]" -r packaging/requirements-build.txt pip-licenses
 
 echo "== 2/6 PyInstaller"
@@ -50,6 +50,7 @@ rm -rf "$STAGE"; mkdir -p "$STAGE"
 
 echo "== 5/6 dmg"
 cp -R "$APP" "$STAGE/"
+cp LICENSE NOTICE "$STAGE/"
 cp packaging/README-first.txt "$STAGE/はじめにお読みください.txt"
 cp packaging/README-first.en.txt "$STAGE/READ ME FIRST.txt"
 ln -s /Applications "$STAGE/Applications"

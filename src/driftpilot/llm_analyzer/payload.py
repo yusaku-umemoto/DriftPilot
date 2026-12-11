@@ -29,6 +29,7 @@ from driftpilot.config_parser.gaia import first_not_plain, joined_line
 from driftpilot.config_parser.platforms import FLAT_PLATFORMS
 from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
 from driftpilot.diff_engine.raw import RawOptionsRecord
+from driftpilot.diff_engine.secret_values import CATEGORY as SECRET_VALUES
 from driftpilot.diff_engine.types import Diff
 from driftpilot.llm_analyzer import fields
 from driftpilot.llm_analyzer.mask_patterns import masking_fingerprint, secret_show_command
@@ -68,6 +69,7 @@ _MARKS_JA = {
     "no_diff_head": "差分の無かったコマンド: ",
     "no_diff_none": "なし",
     "name_separator": "、",
+    "secret_changed": "(送らない行。値が変わった)",
 }
 _MARKS_EN = {
     "side_before": "before",
@@ -83,6 +85,7 @@ _MARKS_EN = {
     "no_diff_head": "Commands with no differences: ",
     "no_diff_none": "none",
     "name_separator": ", ",
+    "secret_changed": "(line not sent; its value changed)",
 }
 _M = i18n.choose(_MARKS_JA, _MARKS_EN)
 
@@ -443,6 +446,8 @@ def _structured_line(diff: Diff, masker: Masker, sides: _Sides, rec: _Recorder, 
             judged = _judge_parent(parent, tuple(p.strip() for p in parents[:depth]), masker, sides, rec)
             shown.append(_M["omitted"] if judged is None else judged.strip())
         return f"[{op}] unparsed: {' > '.join([*shown, str(masked).strip()])}"
+    if diff["category"] == SECRET_VALUES:
+        return _secret_value_line(diff, masker, sides, rec)
     if _name_in_block(diff, sides, rec):
         return None
     before = _mask_tree(diff["before"], _value_path(diff, diff["before"]), masker, sides, rec)
@@ -452,6 +457,43 @@ def _structured_line(diff: Diff, masker: Masker, sides: _Sides, rec: _Recorder, 
     where = diff["category"] + (f" {diff['name']}" if diff["name"] else "")
     item = " > ".join(diff["path"])
     return f"[{op}] {where}{' / ' + item if item else ''}: {_dump(before)} -> {_dump(after)}"
+
+
+def secret_value_texts(
+    diff: Diff, masker: Masker, sides: _Sides, rec: _Recorder
+) -> tuple[list[str], str | None, str | None]:
+    """伏せる値だけが変わった行の差分(ADR-0269)の、親の行・変更前の行・変更後の行を判定した文。
+
+    親の行は見出しと同じ判定(送れない親は省略の印)。変更前と変更後の行は同じ masker で判定するので、同じ値は同じ `<secret:N>`、
+    違う値は違う番号になる。送らない行は None(記録は判定が残す)。伏せる判定では「そのまま送る」行(名前の語で秘密と見た行)も、
+    値を出さないよう None にする。
+    """
+    parents = [p for p in (diff["name"] or "").split(" > ") if p]
+    shown = []
+    for depth, parent in enumerate(parents):
+        judged = _judge_parent(parent, tuple(parents[:depth]), masker, sides, rec)
+        shown.append(_M["omitted"] if judged is None else judged.strip())
+    ancestors = tuple(parents)
+    texts: list[str | None] = []
+    for value in (diff["before"], diff["after"]):
+        if masker.judge_alone(str(value), ancestors).decision in ("plain", "pass"):
+            # 伏せる判定では送る行でも、読み方が秘密として値を捨てた行。値を出さない(場所と項目の見出しだけを記録する)
+            rec.line(f"[{scope_label(ancestors)}] {' > '.join(diff['path'])} …")
+            texts.append(None)
+            continue
+        judged = _judge_line(str(value), ancestors, masker, sides, rec, partial=True)
+        texts.append(None if judged is _DROP else str(judged).strip())
+    return shown, texts[0], texts[1]
+
+
+def _secret_value_line(diff: Diff, masker: Masker, sides: _Sides, rec: _Recorder) -> str:
+    shown, before, after = secret_value_texts(diff, masker, sides, rec)
+    where = f"{diff['category']}" + (f" {' > '.join(shown)}" if shown else "")
+    item = " > ".join(diff["path"])
+    head = f"[{diff['op']}] {where}{' / ' + item if item else ''}: "
+    if before is None or after is None:
+        return head + _M["secret_changed"]
+    return head + f"{before} -> {after}"
 
 
 def _structured_body(
@@ -478,18 +520,51 @@ def _show_gate(diff: dict[str, Any], masker: Masker) -> Any:
     空でない値のある列(REQ-277)。行ごと(before と after の両方)に見るので、別の列だけが変わった差分も、同じ行に
     秘密の列の値があれば送らない。
     AI に送る道(_show_body)と、人に渡す出力(redact。ADR-0156 決定2)の両方で使う。
+    不具合の調べ(2026-12-09)の B3: 値は行の判定(masker.judge_alone)にも通し、伏せるか送らないになる値(`$6$…`・`名前: 値` など)も
+    秘密の値にする。入れ子の辞書・リストは中まで見る(辞書の鍵も列の名前として見る)。返すのは一番外側の列の名前。
     """
     rows = [r for r in (diff.get("before"), diff.get("after")) if r]
     for row in rows:
+        if not isinstance(row, dict):
+            if _show_secret_value(None, row, masker):
+                return _M["whole_row"]
+            continue
         for column, value in row.items():
-            values = value if isinstance(value, list) else [value]
-            if any(isinstance(v, str) and masker.gated(v) for v in values):
-                return column
-            if masker.is_secret_column(column) and any(
-                v is not None and str(v).strip() for v in values
-            ):
+            if _show_secret_value(column, value, masker):
                 return column
     return None
+
+
+# 入れ子をたどる深さの上限(これより深い値は秘密の側に倒す)
+_SHOW_DEPTH = 20
+
+
+def _show_has_value(value: Any, depth: int = 0) -> bool:
+    """値が空でないか(入れ子の中に空でない値が 1 つでもあれば真)。"""
+    if depth > _SHOW_DEPTH:
+        return True
+    if isinstance(value, dict):
+        return any(_show_has_value(v, depth + 1) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_show_has_value(v, depth + 1) for v in value)
+    return value is not None and bool(str(value).strip())
+
+
+def _show_secret_value(column: Any, value: Any, masker: Masker, depth: int = 0) -> bool:
+    """列 column の値 value に秘密があるか。列の名前が秘密で値が空でないか、値(入れ子の中も)が秘密の形か。"""
+    if depth > _SHOW_DEPTH:
+        return True
+    if column is not None and masker.is_secret_column(column) and _show_has_value(value):
+        return True
+    if isinstance(value, dict):
+        return any(_show_secret_value(k, v, masker, depth + 1) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_show_secret_value(None, v, masker, depth + 1) for v in value)
+    if not isinstance(value, str):
+        return False
+    if masker.gated(value):
+        return True
+    return masker.judge_alone(value).decision in ("mask", "unsent")
 
 
 def _show_body(diffs: list[dict[str, Any]], masker: Masker, rec: _Recorder) -> tuple[list[str], int]:

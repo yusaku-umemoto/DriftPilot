@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self'; img-src 'self' data:">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <script type="module" blocking="render" src="js/theme.js"></script>
   <title>DriftPilot</title>
@@ -97,6 +97,12 @@
         </span>
         <p class="pilot-note pilot-lines" id="send-full-text-reason" hidden></p>
         <p class="pilot-note pilot-lines" id="send-full-text-note" hidden></p>
+        <!-- 「秘密語を伏せて送る」（ADR-0270 決定2）。既定はオン。外している間の注意の文は Python が決める -->
+        <span class="pilot-radio">
+          <input id="send-masked" class="pilot-check" type="checkbox" checked>
+          <label for="send-masked" data-text="compare.llm.send_masked"></label>
+        </span>
+        <p class="pilot-band pilot-band--warning" id="send-masked-note" hidden></p>
         <div class="pilot-row pilot-ai-row">
           <label for="ai-profile" data-text="compare.ai.profile"></label>
           <select id="ai-profile" class="pilot-input"></select>

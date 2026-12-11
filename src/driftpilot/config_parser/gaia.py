@@ -73,8 +73,8 @@ from driftpilot.config_parser.patterns import Pattern, apply_first
 from driftpilot.config_parser.tracking import InterpretedLines
 
 PLATFORM = "checkpoint_gaia"
-# 木の組み立て(`#` の行の外し方)の版。表の指紋に入る。`#` の行の扱いを変えたら上げる
-TREE_VERSION = "gaia-tree-v1"
+# 木の組み立て(`#` の行の外し方と、flat_tree の行の読み方〔語の間のタブ・添字の数の形〕)の版。表の指紋に入る。どちらかを変えたら上げる
+TREE_VERSION = "gaia-tree-v2"
 
 SCOPE_NODE = "scope"
 SCOPE_LEAF = "leaf"
@@ -94,7 +94,7 @@ _ID_ROUTE = "FLAT-12"
 _ID_BONDING = "FLAT-14"
 _ID_OTHER = "FLAT-15"
 
-_DEST_FORM = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}")
+_DEST_FORM = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}/[0-9]{1,2}")
 _VLAN_RANGE = range(1, 4095)
 _PRIORITY_RANGE = range(1, 9)
 
@@ -398,7 +398,7 @@ PATTERNS: tuple[Pattern, ...] = (
         note="`state on` は shutdown = 偽、`state off` は shutdown = 真。行が無ければ今の既定の値(偽)。同じ名前に違う値が 2 回あれば後の行の値を使い、食い違いの警告に出す",
     ),
     Pattern(
-        "interfaces.gaia.ipv4_address", KIND_INTERFACE, r"ipv4-address (\S+) mask-length (\d+)", "interfaces.<名前>.ip_address",
+        "interfaces.gaia.ipv4_address", KIND_INTERFACE, r"ipv4-address (\S+) mask-length ([0-9]{1,10})", "interfaces.<名前>.ip_address",
         "ipv4-address 192.0.2.1 mask-length 24", _interface_ipv4,
         note="ip_address = `<A>/<N>`。A が IPv4 のアドレスとして読めない、または N が 0〜32 の外なら写さず、汎用の形のまま",
     ),
@@ -408,7 +408,7 @@ PATTERNS: tuple[Pattern, ...] = (
         note="description = 文。両端が `\"` のときだけ外す。外して空になれば写さず、汎用の形のまま",
     ),
     Pattern(
-        "interfaces.gaia.mtu", KIND_INTERFACE, r"mtu (\d+)", "interfaces.<名前>.mtu",
+        "interfaces.gaia.mtu", KIND_INTERFACE, r"mtu ([0-9]{1,10})", "interfaces.<名前>.mtu",
         "mtu 1500", _interface_mtu, note="mtu = 数",
     ),
     Pattern(
@@ -416,13 +416,13 @@ PATTERNS: tuple[Pattern, ...] = (
         "link-speed 1000M/full", _interface_link_speed, note="speed = 語の原文(`1000M/full` など)",
     ),
     Pattern(
-        "interfaces.gaia.vlan", KIND_INTERFACE, r"vlan (\d+)", "interfaces.<名前>.<N>(parent_interface)",
+        "interfaces.gaia.vlan", KIND_INTERFACE, r"vlan ([0-9]{1,10})", "interfaces.<名前>.<N>(parent_interface)",
         "vlan 100", _interface_vlan,
         note="`add interface <名前> vlan <N>`。Interface `<名前>.<N>`(type は routed。Cisco のサブインターフェースと同じ)を作り(無ければ)、parent_interface = `<名前>`。N が 1〜4094 の外なら写さず、汎用の形のまま",
     ),
     # --- ボンディング ---
     Pattern(
-        "interfaces.gaia_bonding.scope", KIND_BONDING_NODE, r"bonding group (\d+)", "interfaces.bond<N>",
+        "interfaces.gaia_bonding.scope", KIND_BONDING_NODE, r"bonding group ([0-9]{1,10})", "interfaces.bond<N>",
         "bonding group 1", _bonding_scope,
         note="スコープだけの実在の行(`add bonding group 1`)。Interface `bond<N>`(type は port_channel)を作る(無ければ)。"
         "スコープがあれば、実在の行が無くても葉を読む前に `bond<N>` を作る",
@@ -435,7 +435,7 @@ PATTERNS: tuple[Pattern, ...] = (
     ),
     # --- スタティックルート ---
     Pattern(
-        "static_routes.gaia.gateway_address", KIND_ROUTE, r"nexthop gateway address (\S+)(?: priority (\d+))? (on|off)", "static_routes[]",
+        "static_routes.gaia.gateway_address", KIND_ROUTE, r"nexthop gateway address (\S+)(?: priority ([0-9]{1,10}))? (on|off)", "static_routes[]",
         "nexthop gateway address 192.0.2.254 on", _route_gateway_address,
         note="next_hop = A、interface = None、distance = priority(無ければ None)、enabled = `on` なら真・`off` なら偽、vrf = None。"
         "destination は `default`(0.0.0.0/0)か、ホストの部分が 0 の IPv4 の `<A>/<長さ>`(読めない宛先のスコープは全部の葉を汎用の形のまま)。"
@@ -443,7 +443,7 @@ PATTERNS: tuple[Pattern, ...] = (
         "経路は葉の順(スコープの順、その中の葉の順)に 1 本ずつ。経路の機種固有値(route_vendor)は置かない",
     ),
     Pattern(
-        "static_routes.gaia.gateway_logical", KIND_ROUTE, r"nexthop gateway logical (\S+)(?: priority (\d+))? (on|off)", "static_routes[]",
+        "static_routes.gaia.gateway_logical", KIND_ROUTE, r"nexthop gateway logical (\S+)(?: priority ([0-9]{1,10}))? (on|off)", "static_routes[]",
         "nexthop gateway logical eth1 on", _route_gateway_logical,
         note="next_hop = None、interface = 名前。distance・enabled・vrf は gateway address と同じ。priority が範囲の外なら写さない",
     ),

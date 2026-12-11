@@ -62,6 +62,19 @@ CRYPT_HASH_SCHEMES・CRYPT_HASH。`$<方式>$` から続きの終わりまでを
 判断なので完了報告で知らせる)。値の形
 (`first_secret_value`)と行の頭の形(`gate_head`)は変えない。この 3 つを変えたら mask_patterns.LOG_LINE_RULES を上げる(v5)。
 
+不具合の調べ(2026-12-09)の直し(mask_patterns.LOG_LINE_RULES を v6 に上げた): 形の一覧・形の頭・行の頭の形は、行の頭の CLI の
+プロンプトと `no ` を外した形と、大文字・小文字を問わない当て方でも当てる(`_form_bodies`)。場所の条件は祖先の行の頭のプロンプトを
+外しても比べ、場所の分からない `set name <値>` は送らない。行の途中の秘密に `名前: 値`(2 部分以上の名前)・`名前 = 値`・JSON の鍵・
+URL の引数・`Bearer <値>`・iRule の HTTP::header・`\\r\\n` の後ろのヘッダー・LDAP の `{SSHA}…`・決まった形のトークンを足した。
+ハッシュの探し方と式を、長い 1 行で 2 乗にならない形にし、とても長い行(`_LONG_LINE_CHARS`)は判定にかけず送らない。
+引用符の閉じない秘密の行は、閉じるまでの続きをかたまりにする。PEM の開始行を広げ、PuTTY の鍵の本体もブロックにする。
+
+同じ調べの第 2 回(LOG_LINE_RULES は配る前の v6 のまま): (1) 一覧に無い `<英字と->-password`・`-passwd`・`-passphrase`・`-secret`・
+`-key-string` の語は、後ろに値(英小文字とハイフンだけ・数字だけ・空でない)があれば秘密語として扱う(`_suffix_secret`。コメントの行は
+見ない。ADR-0143 の追記)。(2) `token <値>` は、値が 16 文字以上の英数字の並びで数字と英字を含むときだけ値を伏せる(ADR-0137 の追記)。
+(3) 1 語の名前の `token:`・`pw:`・`pass:` など(`_KV_SECRET_PARTS` の語)は、値が 8 文字以上の秘密らしい形のときだけ値を伏せる
+(`_one_word_value`。ADR-0219 の追記)。(端末の幅ちょうどの秘密の行の続きを止める規則は、足した同じ日に外した。ADR-0137 の追記)
+
 見えない文字(Unicode の種類が Cc・Cf の文字。タブ・LF・CR を除く)のある行は、形の一覧とゲートより前に送らないと決める
 (ADR-0142 決定1)。BOM の無い UTF-16 の NUL や語の中のゼロ幅の文字で、秘密語の判定を外れるため。文字の種類だけを見ていて、
 値の形は ADR-0199 決定3 の3接頭辞だけを例外として見る。形には行の中身を残さない(ADR-0142 決定2)。
@@ -79,6 +92,7 @@ from driftpilot.llm_analyzer.mask_patterns import (
     AUTH_SCHEMES,
     COMMAND_SECRET_OPTIONS,
     CRYPT_HASH,
+    CRYPT_HASH_SCHEMES,
     GATE_HEAD_SCOPES,
     GATE_HEADS,
     LOG_PREFIXES,
@@ -98,6 +112,15 @@ Decision = Literal["plain", "mask", "pass", "unsent"]
 
 PEM_BEGIN = "-----BEGIN "
 PEM_END = "-----END "
+# PEM の開始行・終了行の広げた形(不具合の調べ 2026-12-09 の「低」)。大文字・小文字を問わず、ハイフンは 4〜5 本、後ろに空白があってもよい
+# (`---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----` も)。PuTTY の鍵(.ppk)の `Private-Lines: <行数>` は、その後ろの行数の本体をブロックにする
+_PEM_BEGIN_RE = re.compile(r"-{4,5} ?BEGIN ", re.IGNORECASE)
+_PEM_END_RE = re.compile(r"-{4,5} ?END ", re.IGNORECASE)
+_PUTTY_PRIVATE = re.compile(r"\s*Private-Lines:\s*(\d{1,4})\s*$", re.IGNORECASE)
+# とても長い行は、判定の式にかけずに送らない(不具合の調べ 2026-12-09 の A8)。式は長い 1 行で 2 乗にならないよう直したので、これは
+# 最後の守り。AI に送る文の上限の既定(600,000 字。ADR-0259)より長くし、上限の内の 1 行の質問・指示を秘密の行として断らないようにする
+_LONG_LINE_CHARS = 1_000_000
+LONG_LINE_SHAPE = "<とても長い行>"
 # 送らなかった行の形に残す、秘密語より前の語の数の上限
 _SHAPE_HEAD_WORDS = 8
 # これより長い語は形に残さない(HTML の文面などで形が読めなくなるため)
@@ -137,6 +160,14 @@ def _is_path_word(word: str) -> bool:
 UNSEEN_SHAPE = "<見えない文字のある行>"
 # 見えない文字から除く文字(タブ・LF・CR。ADR-0142 決定1)
 _SEEN_CONTROLS = frozenset("\t\n\r")
+# Cc・Cf のほかに見えない文字として扱う、幅の無い文字(不具合の調べ 2026-12-09 の「低」)。種類 Mn のうち既定で無視される文字
+# (結合書記素結合子・クメールの母音の印・モンゴルの字形の選び・異体字の選び)と、ハングルの埋め字(種類 Lo)。日本語の濁点
+# (U+3099 など)のような普通の結合文字は入れない
+_UNSEEN_EXTRA = frozenset(
+    "͏឴឵᠋᠌᠍᠏ᅟᅠㅤﾠ"
+    + "".join(chr(c) for c in range(0xFE00, 0xFE10))
+    + "".join(chr(c) for c in range(0xE0100, 0xE01F0))
+)
 
 
 @dataclass(frozen=True)
@@ -172,8 +203,10 @@ class SymbolTable:
 
 
 def has_unseen_char(text: str) -> bool:
-    """Unicode の種類が Cc・Cf の文字(タブ・LF・CR を除く)があるか(ADR-0142 決定1)。文字の種類だけを見る。"""
-    return any(ch not in _SEEN_CONTROLS and unicodedata.category(ch) in ("Cc", "Cf") for ch in text)
+    """Unicode の種類が Cc・Cf の文字(タブ・LF・CR を除く)か、幅の無い文字(`_UNSEEN_EXTRA`)があるか(ADR-0142 決定1)。"""
+    return any(
+        ch not in _SEEN_CONTROLS and (unicodedata.category(ch) in ("Cc", "Cf") or ch in _UNSEEN_EXTRA) for ch in text
+    )
 
 
 def normalize_words(extra: Iterable[str] = ()) -> tuple[str, ...]:
@@ -201,6 +234,18 @@ def _folded_words(words: frozenset[str]) -> dict[str, str]:
 
 
 @lru_cache(maxsize=32)
+def _dehyphened_words(words: frozenset[str]) -> frozenset[str]:
+    """秘密語を小文字にし、`-`・`_` を除いた形の集まり(show の列の名前 `KEYSTRING` を `key-string` に当てるため。B3)。"""
+    return frozenset(word.lower().replace("-", "").replace("_", "") for word in words)
+
+
+# show の列の名前を大文字・小文字の境目で分けた部分で見る、強い語(B3)
+_COLUMN_STRONG = frozenset(
+    {"password", "passwd", "passphrase", "secret", "key", "token", "pw", "pwd", "psk", "community", "apikey", "credential"}
+)
+
+
+@lru_cache(maxsize=32)
 def _added_folded(words: frozenset[str]) -> dict[str, str]:
     """小文字にした、利用者が足した秘密語(初期の語に大文字・小文字を除いて無い語) → 一覧の文字列。語の集まりごとに1回だけ作る。
 
@@ -222,9 +267,13 @@ def _secret_hit(text: str, words: frozenset[str], skip_paths: bool = False) -> t
     2. 語に `<` か `>` があれば、XML のタグの判定だけを見る(ADR-0140 決定2)。残すのは `<名前>`
     3. それ以外は、語を英数字・`_`・`-` のかたまりに分け、どれかが秘密語と大文字・小文字を区別せずに一致すれば当たる。
        残すのは秘密語の一覧のほうの文字列(元の語は `secret=<値>` のように値を含みうるため。決定3)
+    4. 3 に当たらない語でも、語の頭の名前が `<英字と->-password` などの形で後ろに値があれば当たる(`_suffix_secret`。コメントの行は
+       見ない。不具合の調べ 2026-12-09 の第 2 回)。残すのは名前だけ
     """
     head = text.lstrip()
     folded: dict[str, str] | None = None
+    parts: list[str] | None = None
+    comment = False
     for index, word in enumerate(text.split()):
         if skip_paths and _is_path_word(word):
             # 初期の秘密語は数えない。利用者が足した語は、この語の中でも数える(ADR-0247 の対象は初期の語)
@@ -248,7 +297,57 @@ def _secret_hit(text: str, words: frozenset[str], skip_paths: bool = False) -> t
             listed = folded.get(piece.lower())
             if listed is not None:
                 return index, listed
+        if parts is None:
+            parts = text.split()
+            comment = _SUFFIX_COMMENT.match(text) is not None
+        if not comment:
+            suffixed = _suffix_secret(parts, index)
+            if suffixed is not None:
+                return index, suffixed
     return None
+
+
+# 一覧に無い `<英字と->-password` などの語(不具合の調べ 2026-12-09 の第 2 回。ADR-0143 の追記)。語(頭の引用符・かっこを除く)の頭から
+# 始まる、英数字・`_`・`-` のかたまりの全体がこの形で、行の中でその語の後ろに値があるときだけ秘密語として扱う。値は、同じ語の中の
+# `:`・`=` の後ろか、次の語(`:`・`=`・`:=` だけの語は飛ばす)。値が英小文字とハイフンだけ(`enable`・`minimum-length`)・数字だけ・
+# 空・`<…>`・`[…]`(Tcl のコマンド)なら当てない(FortiGate の `set save-password enable` などを止めないため)。コメントの行
+# (`!`・`#`・`//` で始まる行)は見ない
+_SUFFIX_SECRET = re.compile(r"[A-Za-z][A-Za-z0-9-]*-(?:password|passwd|passphrase|secret|key-string)", re.IGNORECASE)
+_SUFFIX_LEAD = "\"'([{"
+_SUFFIX_STRIP = "\"'`,;{}()[]\\"
+_SUFFIX_PLAIN_VALUE = re.compile(r"[a-z]+(?:-[a-z]+)*|\d+")
+_SUFFIX_COMMENT = re.compile(r"\s*(?:!|#|//)")
+
+
+def _suffix_secret(parts: Sequence[str], index: int) -> str | None:
+    """語 parts[index] が `<英字と->-password` などの形で、後ろに値があれば、その語の名前(値は含まない)。無ければ None。"""
+    word = parts[index]
+    low = word.lower()
+    if "-" not in word or ("pass" not in low and "secret" not in low and "key-string" not in low):
+        return None  # 速さのための先の確かめ(どの形にも当たらない語は式にかけない)
+    lead = len(word) - len(word.lstrip(_SUFFIX_LEAD))
+    piece = _WORD_PIECE.match(word, lead)
+    if piece is None or _SUFFIX_SECRET.fullmatch(piece.group()) is None:
+        return None
+    rest = word[piece.end() :]
+    tail = rest.lstrip(":=\"'")
+    if rest and rest[0] in ":=" and tail:
+        value = tail
+    elif not rest.strip("\"':="):
+        following = index + 1
+        while following < len(parts) and parts[following] in (":", "=", ":="):
+            following += 1
+        if following >= len(parts):
+            return None
+        value = parts[following]
+    else:
+        return None
+    if "<" in value or ">" in value or value.startswith("["):
+        return None
+    value = value.strip(_SUFFIX_STRIP)
+    if not value or _SUFFIX_PLAIN_VALUE.fullmatch(value):
+        return None
+    return piece.group()
 
 
 def first_secret_word(text: str, words: frozenset[str], *, skip_paths: bool = False) -> int | None:
@@ -273,7 +372,24 @@ def scope_matches(scope: str, ancestors: Sequence[str]) -> bool:
         return True
     if scope == "top":
         return not ancestors
-    return any(a == scope or a.startswith(scope + " ") for a in ancestors)
+    # 祖先の行の頭に CLI のプロンプト(`FGT # `・`R1(config)#`)が付いていても、外して比べる(不具合の調べ 2026-12-09 の B4)
+    return any(
+        a == scope or a.startswith(scope + " ") or (b := _strip_prompt(a)) == scope or b.startswith(scope + " ")
+        for a in ancestors
+    )
+
+
+# 行の頭の CLI のプロンプト(不具合の調べ 2026-12-09 の A1・B4)。ホスト名(英数字・`_`・`.`・`-`)、任意の `(<モード>)`、`#`・`>`・`$`。
+# プロンプトの後ろの空白は 0 個以上。外した残りを形の一覧・行の頭の形・場所の条件にもう一度当てる(当たる行が増えるだけで、送る行は増えない)
+_PROMPT = re.compile(r"[A-Za-z0-9_.-]{1,63}(?: ?\([A-Za-z0-9_./:-]{0,40}\))? ?[#>$][^\S\n]*")
+
+
+def _strip_prompt(text: str) -> str:
+    """行の頭の CLI のプロンプトを外した残り。プロンプトが無いか、残りが空なら元のまま。"""
+    m = _PROMPT.match(text)
+    if m is None or m.end() >= len(text):
+        return text
+    return text[m.end() :]
 
 
 def scope_label(ancestors: Sequence[str]) -> str:
@@ -331,6 +447,37 @@ _HEADS = tuple((form_id, re.compile(regex)) for form_id, regex in UNSENT_FORM_HE
 _GATE_HEADS = tuple(
     (head_id, re.compile(regex), GATE_HEAD_SCOPES.get(head_id, "*")) for head_id, regex in GATE_HEADS
 )
+
+# 不具合の調べ(2026-12-09)の A1。形の一覧・形の頭・行の頭の形は、元の行のほかに、行の頭の CLI のプロンプトと `no ` を外した残りにも当て、
+# キーワードが大文字の形(`vrrp 1 AUTHENTICATION text …`)は大文字・小文字を問わずにも当てる。当たる行が増えるだけで、送る行は増えない。
+# 大文字・小文字を問わない当て方から外す形: UNS-13(show の出力の `LTE`・`GSM`・`CDMA` の行を送らなくしないため)
+_NO_IGNORECASE_FORMS = frozenset({"UNS-13"})
+_FORMS_I = tuple(
+    (form_id, re.compile(regex, re.IGNORECASE), UNSENT_FORM_SCOPES.get(form_id, "*"))
+    for form_id, regex in UNSENT_FORMS
+    if form_id not in _NO_IGNORECASE_FORMS
+)
+_HEADS_I = tuple(
+    (form_id, re.compile(regex, re.IGNORECASE)) for form_id, regex in UNSENT_FORM_HEADS if form_id not in _NO_IGNORECASE_FORMS
+)
+_GATE_HEADS_I = tuple(
+    (head_id, re.compile(regex, re.IGNORECASE), GATE_HEAD_SCOPES.get(head_id, "*")) for head_id, regex in GATE_HEADS
+)
+_NO_PREFIX = re.compile(r"no (?=\S)", re.IGNORECASE)
+
+
+def _form_bodies(line: str) -> list[str]:
+    """形を当てる文の並び。語を 1 つの空白で区切った元の形、プロンプトを外した形、さらに頭の `no ` を外した形(重なりは除く)。"""
+    body = " ".join(line.split())
+    bodies = [body]
+    stripped = _strip_prompt(body)
+    if stripped != body:
+        bodies.append(stripped)
+    for text in list(bodies):
+        m = _NO_PREFIX.match(text)
+        if m is not None and text[m.end() :] not in bodies:
+            bodies.append(text[m.end() :])
+    return bodies
 # 列の名前を分ける区切り(`_`・`-`・空白)
 _COLUMN_SPLIT = re.compile(r"[_\-\s]+")
 
@@ -340,32 +487,65 @@ def gate_head(line: str, ancestors: Sequence[str] | None = None) -> str | None:
 
     ancestors が None のときは場所の条件を見ない(かたまりの判定。形の一覧の行と同じ扱い)。
     """
-    body = " ".join(line.split())
-    for head_id, regex, scope in _GATE_HEADS:
-        if (ancestors is None or scope_matches(scope, ancestors)) and regex.match(body):
-            return head_id
+    if len(line) > _LONG_LINE_CHARS:  # とても長い行は式にかけない(呼び出し側の判定で送らない側に倒す)
+        return None
+    for body in _form_bodies(line):
+        for heads in (_GATE_HEADS, _GATE_HEADS_I):
+            for head_id, regex, scope in heads:
+                if (ancestors is None or scope_matches(scope, ancestors)) and regex.match(body):
+                    return head_id
     return None
 
 
 def _form_line_ids(text: str) -> set[str]:
-    """行が当たる形の一覧の ID(場所の条件は見ない)と、形の頭の ID。かたまりの判定だけで使う(REQ-198)。"""
-    body = " ".join(text.split())
-    hits = {form_id for form_id, regex, _ in _FORMS if regex.fullmatch(body)}
-    return hits | {form_id for form_id, regex in _HEADS if regex.fullmatch(body)}
+    """行が当たる形の一覧の ID(場所の条件は見ない)と、形の頭の ID。かたまりの判定だけで使う(REQ-198)。
+
+    プロンプト・`no ` を外した形と、大文字・小文字を問わない当て方も見る(不具合の調べ 2026-12-09 の A1)。
+    """
+    if len(text) > _LONG_LINE_CHARS:
+        return set()
+    hits: set[str] = set()
+    for body in _form_bodies(text):
+        hits |= {form_id for forms in (_FORMS, _FORMS_I) for form_id, regex, _ in forms if regex.fullmatch(body)}
+        hits |= {form_id for heads in (_HEADS, _HEADS_I) for form_id, regex in heads if regex.fullmatch(body)}
+    return hits
 
 
 def _is_form_head(text: str) -> bool:
-    """行が形の頭に当たるか(値が次の行にある形。REQ-198)。"""
-    body = " ".join(text.split())
-    return any(regex.fullmatch(body) for _, regex in _HEADS)
+    """行が形の頭に当たるか(値が次の行にある形。REQ-198)。プロンプト・`no `・大文字の形も見る(A1)。"""
+    if len(text) > _LONG_LINE_CHARS:
+        return False
+    return any(regex.fullmatch(body) for body in _form_bodies(text) for heads in (_HEADS, _HEADS_I) for _, regex in heads)
+
+
+# FortiGate の `set name <値>`(UNS-15・17・18。SNMP のコミュニティ名)は、場所の条件に頼る。祖先に `edit` があるのに `config …` が無い
+# (親の行が読めない・構造が壊れている)か、祖先が 1 つも無い(字下げの無い写し)ときは、場所が分からないので送らない
+# (不具合の調べ 2026-12-09 の B4)。記録は UNS-15 の ID にする
+_SET_NAME = re.compile(r"set name .+", re.IGNORECASE)
+_CONFIG_HEAD = re.compile(r"config \S", re.IGNORECASE)
+
+
+def _unknown_set_name_place(body: str, ancestors: Sequence[str]) -> bool:
+    if _SET_NAME.fullmatch(body) is None:
+        return False
+    return not any(_CONFIG_HEAD.match(_strip_prompt(a)) for a in ancestors)
 
 
 def unsent_form(line: str, ancestors: Sequence[str]) -> str | None:
-    """行が形の一覧(秘密語の無い、送らない形)に当たれば、その ID。行は語を1つの空白で区切った形にして fullmatch する。"""
-    body = " ".join(line.split())
-    for form_id, regex, scope in _FORMS:
-        if scope_matches(scope, ancestors) and regex.fullmatch(body):
-            return form_id
+    """行が形の一覧(秘密語の無い、送らない形)に当たれば、その ID。行は語を1つの空白で区切った形にして fullmatch する。
+
+    プロンプト・`no ` を外した形と、大文字・小文字を問わない当て方も見る(不具合の調べ 2026-12-09 の A1)。
+    場所の分からない `set name <値>` は UNS-15 として送らない(B4)。
+    """
+    if len(line) > _LONG_LINE_CHARS:
+        return None
+    for body in _form_bodies(line):
+        for forms in (_FORMS, _FORMS_I):
+            for form_id, regex, scope in forms:
+                if scope_matches(scope, ancestors) and regex.fullmatch(body):
+                    return form_id
+        if _unknown_set_name_place(body, ancestors):
+            return "UNS-15"
     return None
 
 
@@ -409,9 +589,31 @@ def _starts_new_record(line: str) -> bool:
 _SSHD_PASS_IDS = ("MSK-173", "MSK-174", "MSK-175")
 # 行の途中の `<名前>=<値>`(ADR-0215 決定4)。名前は語の頭から。名前を `_`・`-`・`.` で区切った最後の部分が秘密を示す語なら値を伏せる。
 # この一覧や値の決まりを変えたら mask_patterns.LOG_LINE_RULES を上げる
-_KV_NAME = re.compile(r"(?<!\S)([A-Za-z_][\w.-]*)=")
+# 名前の前は空白か行の頭。URL の引数(`?token=…`・`&access_token=…`)と `;` の後ろも見る(不具合の調べ 2026-12-09 の B2)
+_KV_NAME = re.compile(r"(?<![^\s?&;])([A-Za-z_][\w.-]*)=")
 _KV_SPLIT = re.compile(r"[_.-]")
-_KV_SECRET_PARTS = frozenset({"key", "token", "password", "passwd", "pass", "pwd", "secret", "credential", "credentials"})
+_KV_SECRET_PARTS = frozenset(
+    {"key", "token", "password", "passwd", "pass", "pwd", "secret", "credential", "credentials", "pw", "apikey"}
+)
+# 名前の全体(`_`・`-`・`.` を除いて小文字にしたもの)がこれで終われば秘密の名前(`dbpassword`・`accesstoken` など。B2)
+_KV_SECRET_SUFFIXES = ("password", "passwd", "passphrase", "secret", "token", "apikey", "credential", "credentials")
+# 名前の部分の切り方の大文字・小文字の境目(`apiKey` → `api`・`Key`、`APIKey` → `API`・`Key`。B2)
+_CAMEL = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+")
+# URL の引数の値の終わり(B2)
+_URL_VALUE_END = re.compile(r"""[\s&#"'<>;]""")
+
+
+def _is_secret_name(name: str, *, suffixes: bool = True) -> bool:
+    """`<名前>=<値>`・`<名前>: <値>` の名前が秘密を示すか(B2)。
+
+    `_`・`-`・`.` と大文字・小文字の境目で分けた最後の部分が `_KV_SECRET_PARTS` の語か、名前の全体が `_KV_SECRET_SUFFIXES` で終わる。
+    suffixes が偽なら、名前の全体の終わりは見ない(`:` の形。`htpasswd: <利用者>:…` の利用者名まで伏せないため)。
+    """
+    parts = [piece for chunk in _KV_SPLIT.split(name) for piece in (_CAMEL.findall(chunk) or [chunk]) if piece]
+    if parts and parts[-1].lower() in _KV_SECRET_PARTS:
+        return True
+    joined = "".join(_KV_SPLIT.split(name)).lower()
+    return joined in _KV_SECRET_PARTS or (suffixes and joined.endswith(_KV_SECRET_SUFFIXES))
 
 
 def _log_head_end(line: str, start: int) -> int:
@@ -450,9 +652,17 @@ def _secret_pairs(line: str) -> tuple[list[tuple[int, int, str]], str | None]:
             return found, None
         name, value_start = m.group(1), m.end()
         pos = value_start
-        if _KV_SPLIT.split(name)[-1].lower() not in _KV_SECRET_PARTS:
+        if not _is_secret_name(name):
             continue
         if value_start >= len(line) or line[value_start].isspace():
+            continue
+        if m.start() > 0 and line[m.start() - 1] in "?&;" and line[value_start] not in "\"'":
+            # URL の引数・`;` の後ろの値は、空白・`&`・`#`・引用符・`<>`・`;` の前まで(B2)
+            stop = _URL_VALUE_END.search(line, value_start)
+            end = len(line) if stop is None else stop.start()
+            if end > value_start:
+                found.append((value_start, end, name))
+            pos = max(end, value_start)
             continue
         quote = line[value_start]
         if quote in "\"'":
@@ -476,7 +686,12 @@ def _secret_pairs(line: str) -> tuple[list[tuple[int, int, str]], str | None]:
 # 行の途中の秘密のヘッダー・コマンドの秘密の引数(ADR-0219)。この一覧や値の決まりを変えたら mask_patterns.LOG_LINE_RULES を上げる
 # ヘッダーの名前: 名前の前は行の頭・空白・`"`・`'`・`{`・`(`・`,`・`[`(語の途中には当てない)。名前の後ろは `:`(名前が引用符で囲まれた形は
 # 閉じる引用符の後ろの `:`)と、0 個以上の空白
-_HEADER = re.compile(r"""(?<![^\s"'{(,\[])(?P<name>[A-Za-z][A-Za-z0-9-]*)(?P<close>["']?):[^\S\n]*""")
+# 名前の前が `\r\n` の表記(`\r`・`\n` の 2 文字。F5 のモニターの send の文字列)でもよい(不具合の調べ 2026-12-09 の B1)。その形の値は、
+# 次の `\r`・`\n` の表記か `"` の前まで
+_HEADER = re.compile(
+    r"""(?:(?<![^\s"'{(,\[])|(?<=\\[rn]))(?P<name>[A-Za-z][A-Za-z0-9-]*)(?P<close>["']?):[^\S\n]*"""
+)
+_ESCAPED_EOL = re.compile(r"""\\[rn]|\"""")
 _HEADER_NAMES = frozenset(name.lower() for name in SECRET_HEADER_NAMES)
 _AUTH_SCHEMES = frozenset(scheme.lower() for scheme in AUTH_SCHEMES)
 _SCHEME_AND_SPACE = re.compile(r"\S+\s+")
@@ -503,9 +718,35 @@ _COMMAND_LEAD = re.compile(r"""^.*[|;&(`"'=]""")
 _CRYPT_HASH = re.compile(CRYPT_HASH)
 
 
+# ハッシュの候補の並び(不具合の調べ 2026-12-09 の A8)。`$<方式>$` から、ハッシュに使う文字と `$` の続きの終わりまでを 1 回で取り、
+# 残りの条件(続きに `$` が 1 つ以上あり、最後の `$` の後ろが 8 文字以上)は下で確かめる。CRYPT_HASH と同じ物に当たるが、
+# `$1$$1$…` のような長い 1 行で 2 乗にならない(続きの途中から始まる候補は、同じ終わりを持つので確かめずに飛ばす)
+_CRYPT_RUN = re.compile(
+    r"(?<![A-Za-z0-9_])\$(?P<scheme>" + "|".join(CRYPT_HASH_SCHEMES) + r")\$[A-Za-z0-9./+=,$-]*"
+)
+# LDAP の形のハッシュ(`{SSHA}…`。不具合の調べ 2026-12-09 の B2)。方式の名前の後ろに base64 などの続きが 8 文字以上
+_LDAP_HASH = re.compile(
+    r"(?<![A-Za-z0-9_])\{(?P<scheme>(?i:SSHA|SHA|SMD5|MD5|CRYPT|SSHA256|SSHA384|SSHA512|SHA256|SHA384|SHA512"
+    r"|PBKDF2(?:-SHA(?:1|256|512))?|ARGON2|BCRYPT|NS-MTA-MD5|CLEARTEXT|PLAIN))\}[A-Za-z0-9./+=$_-]{8,}"
+)
+
+
 def _crypt_hashes(line: str) -> list[tuple[int, int, str]]:
-    """行の中のパスワードのハッシュの、(始まり, 終わり, 記録の語 `$<方式>$…`)の並び。`$<方式>$` から続きの終わりまでを1つにする。"""
-    return [(m.start(), m.end(), f"${m.group('scheme')}$…") for m in _CRYPT_HASH.finditer(line)]
+    """行の中のパスワードのハッシュの、(始まり, 終わり, 記録の語 `$<方式>$…`)の並び。`$<方式>$` から続きの終わりまでを1つにする。
+
+    LDAP の形(`{SSHA}…`)も 1 つの記号にする(記録の語は `{<方式>}…`)。
+    """
+    found: list[tuple[int, int, str]] = []
+    if "$" in line:
+        pos = 0
+        while (m := _CRYPT_RUN.search(line, pos)) is not None:
+            rest = line[m.end("scheme") + 1 : m.end()]
+            if "$" in rest and len(rest.rsplit("$", 1)[1]) >= 8:
+                found.append((m.start(), m.end(), f"${m.group('scheme')}$…"))
+            pos = max(m.end(), m.start() + 1)
+    if "{" in line:
+        found.extend((m.start(), m.end(), f"{{{m.group('scheme')}}}…") for m in _LDAP_HASH.finditer(line))
+    return found
 
 
 def _shown_name(name: str) -> str:
@@ -585,6 +826,10 @@ def _secret_headers(line: str) -> tuple[list[tuple[int, int, str]], str | None]:
                 if span is not None:
                     found.append((span[0], span[1], label))
                 continue
+        elif not opened and not close and name_start >= 2 and line[name_start - 2] == "\\":
+            # `\r\n` の表記の後ろの形は、次の `\r`・`\n` の表記か `"` の前まで(B1)
+            eol = _ESCAPED_EOL.search(line, value_start)
+            end = len(line) if eol is None else eol.start()
         elif not opened and not close:  # 引用符の無い形は行の終わりまで
             end = len(line)
         else:
@@ -726,6 +971,124 @@ def _secret_options(line: str) -> tuple[list[tuple[int, int, str]], str | None]:
     return found, None
 
 
+# 不具合の調べ(2026-12-09)の B1・B2 で足した、行の途中の秘密の形。この一覧や値の決まりを変えたら mask_patterns.LOG_LINE_RULES を上げる。
+# `<名前>: <値>`・`"<名前>": <値>`・`<名前> = <値>`(名前は `_is_secret_name` か秘密のヘッダーの名前)。名前の前は行の頭・空白・`"`・`'`・
+# `{`・`(`・`,`・`[`。引用符の無い名前の `:` は、後ろに空白があるときだけ(`sip:…`・時刻・IPv6 に当てない)
+_KV_COLON = re.compile(
+    r"""(?<![^\s"'{(,\[])(?P<q>["']?)(?P<name>[A-Za-z_][\w.-]*)(?P=q)"""
+    r"""(?:(?P<colon>[^\S\n]*:)|(?P<eq>[^\S\n]+=))(?P<space>[^\S\n]*)"""
+)
+# F5 の iRule の `HTTP::header insert|replace [lws] <名前> <値>`(B1)
+_IRULE_HEADER = re.compile(
+    r"""HTTP::header[^\S\n]+(?:insert|replace)[^\S\n]+(?:lws[^\S\n]+)?(?P<q>["']?)(?P<name>[A-Za-z][A-Za-z0-9-]*)(?P=q)[^\S\n]+"""
+)
+
+
+def _name_part_count(name: str) -> int:
+    """名前を `_`・`-`・`.` と大文字・小文字の境目で分けた部分の数(`api_key` → 2、`apiKey` → 2、`Token` → 1)。"""
+    return sum(len(_CAMEL.findall(chunk)) or 1 for chunk in _KV_SPLIT.split(name) if chunk)
+
+# `Bearer <値>`(行のどこでも。B2)。値は 8 文字以上(`Bearer x` のような文の語は伏せない。REQ-315 の何もしない形)
+_BEARER = re.compile(r"""(?<![A-Za-z0-9_-])[Bb]earer[^\S\n]+(?P<value>[^\s,;"'}\])\\]{8,})""")
+# 決まった形のトークン(B2)。AWS のアクセスキー ID(AKIA・ASIA + 16 文字)、GitHub のトークン(ghp_ など + 36 文字以上、github_pat_)
+_TOKEN_SHAPES = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})(?![A-Za-z0-9])"
+)
+
+
+# `token <値>`(不具合の調べ 2026-12-09 の第 2 回。ADR-0137 の追記)。`token` だけの語は一覧に入れず(`token.txt`・認証の方式の `Token`・
+# 列の名前に多い)、空白の後ろの値が 16 文字以上の英数字(と `+`・`/`・`=`・`_`・`.`・`-`)の並びで、数字と英字の両方を含むときだけ値を伏せる
+_TOKEN_VALUE = re.compile(r"(?<![\w.-])token[^\S\n]+(?P<value>[A-Za-z0-9+/=_.-]{16,})(?![^\s,;])", re.IGNORECASE)
+# 1 語の名前の `<名前>: <値>`(`token:`・`pw:`・`pass:`)で伏せる値の形(不具合の調べ 2026-12-09 の第 2 回。ADR-0219 の追記)。
+# 空白を含まず 8 文字以上で、数字・アドレス・時刻の並び(数字と `.`・`:`・`,`・`/`・`-` だけ)、英小文字とハイフンだけの語、頭だけ大文字の
+# 語(`Enabled`・`Disabled`)、`<…>` でないもの。`Tests pass: 5`・`Token: abc`・`PW: neighbor …` は伏せない
+_ONE_WORD_PLAIN = re.compile(r"[\d.:,/-]+|[a-z]+(?:-[a-z]+)*|[A-Z][a-z]+(?:-[a-z]+)*")
+_ONE_WORD_MIN = 8
+
+
+def _one_word_value(value: str) -> bool:
+    """1 語の名前の `:` の値が、伏せる形か。"""
+    return (
+        len(value) >= _ONE_WORD_MIN
+        and not any(ch.isspace() for ch in value)
+        and not value.startswith("<")
+        and _ONE_WORD_PLAIN.fullmatch(value) is None
+    )
+
+
+def _quoted_or_word_span(line: str, start: int) -> tuple[int, int] | Literal["vague"] | None:
+    """start からの値の伏せる範囲。引用符の値は中(認証の方式の語は残す)、引用符の無い値は `_unquoted_header_span` の決まり。
+
+    引用符が閉じない・中に `\\` があれば "vague"。値が無いか記号だけなら None。
+    """
+    if start >= len(line):
+        return None
+    if line[start] in "\"'":
+        close = _closing_quote(line, start + 1, line[start])
+        if close is None:
+            return "vague"
+        return _header_value_span(line, start + 1, close)
+    return _unquoted_header_span(line, start)
+
+
+def _extra_secrets(line: str) -> tuple[list[tuple[int, int, str]], str | None]:
+    """B1・B2 で足した行の途中の秘密の、(伏せる始まり, 終わり, 記録の語)の並びと、はっきりしない形の記録の語。"""
+    found: list[tuple[int, int, str]] = []
+    if ":" in line or "=" in line:
+        for m in _KV_COLON.finditer(line):
+            name = m.group("name")
+            colon = m.group("colon") is not None
+            if colon and _is_secret_header(name):
+                continue  # ヘッダーの `:` の形は _secret_headers が受け持つ
+            one_word = colon and _name_part_count(name) < 2
+            if one_word and name.lower() not in _KV_SECRET_PARTS:
+                # `-`・`_`・`.`・大文字の境目の無い 1 語の名前は、show の出力やログの文に多いので、ふつうは当てない(ADR-0219 決定2)。
+                # 名前が `_KV_SECRET_PARTS` の語(`token:`・`pw:`・`pass:`)のときだけ、値の形を見て当てる(下の `_one_word_value`)
+                continue
+            if not (_is_secret_name(name, suffixes=not colon) or name.lower() in _HEADER_NAMES):
+                continue
+            if colon and not m.group("q") and not m.group("space") and m.end() < len(line):
+                continue  # 引用符の無い名前の `:` の後ろに空白が無い形(`sip:…` など)は当てない
+            label = f"{_shown_name(name)}: …"
+            name_start = m.start("name")
+            opened = line[name_start - 1] if not m.group("q") and name_start > 0 and line[name_start - 1] in "\"'" else ""
+            if opened:  # 名前が引用符の中で始まる形(`"token: <値>"`)は、同じ引用符の前まで
+                close = _closing_quote(line, m.end(), opened)
+                span = "vague" if close is None else _header_value_span(line, m.end(), close)
+            else:
+                span = _quoted_or_word_span(line, m.end())
+            if one_word:
+                # 1 語の名前は、値がはっきりした秘密らしい形のときだけ伏せる。はっきりしない形でも行ごと送らないにはしない(今までどおり)
+                if span != "vague" and span is not None and _one_word_value(line[span[0] : span[1]]):
+                    found.append((span[0], span[1], label))
+                continue
+            if span == "vague":
+                return found, label
+            if span is not None:
+                found.append((span[0], span[1], label))
+    if "token" in line.lower():
+        for m in _TOKEN_VALUE.finditer(line):
+            value = m.group("value")
+            if any(ch.isdigit() for ch in value) and any(ch.isalpha() for ch in value):
+                found.append((m.start("value"), m.end("value"), "token …"))
+    if "HTTP::header" in line:
+        for m in _IRULE_HEADER.finditer(line):
+            name = m.group("name")
+            if not (_is_secret_header(name) or _is_secret_name(name)):
+                continue
+            label = f"{_shown_name(name)}: …"
+            span = _quoted_or_word_span(line, m.end())
+            if span == "vague":
+                return found, label
+            if span is not None:
+                found.append((span[0], span[1], label))
+    for m in _BEARER.finditer(line):
+        if not _SYMBOL_ONLY.fullmatch(m.group("value")):
+            found.append((m.start("value"), m.end("value"), "Bearer …"))
+    found.extend((m.start(), m.end(), "<token>") for m in _TOKEN_SHAPES.finditer(line))
+    return found, None
+
+
 def _midline_secrets(text: str, *, masked: bool) -> tuple[list[tuple[int, int, str]], str | None]:
     """行の途中の秘密(`<名前>=<値>`・ヘッダー・引数・パスワードのハッシュ)の、(伏せる始まり, 終わり, 記録の語)の並びと、はっきりしない形の記録の語。
 
@@ -737,18 +1100,23 @@ def _midline_secrets(text: str, *, masked: bool) -> tuple[list[tuple[int, int, s
     pairs, vague_pair = _secret_pairs(text)
     headers, vague_header = _secret_headers(text)
     options, vague_option = _secret_options(text)
+    extras, vague_extra = _extra_secrets(text)  # 不具合の調べ(2026-12-09)の B1・B2
     if vague_pair is not None:
         return [], f"{_shown_name(vague_pair)}=…"
     if vague_header is not None:
         return [], vague_header
     if vague_option is not None:
         return [], vague_option
+    if vague_extra is not None:
+        return [], vague_extra
+    if masked:  # 伏せた後の文では、値が記号だけのものは伏せ直さない
+        extras = [span for span in extras if not _SYMBOL_ONLY.fullmatch(text[span[0] : span[1]])]
     spans = [
         (start, end, f"{_shown_name(name)}=…")
         for start, end, name in pairs
         if not (masked and _SYMBOL_ONLY.fullmatch(text[start:end]))
     ]
-    spans = sorted([*spans, *headers, *options, *_crypt_hashes(text)], key=lambda span: (span[0], span[1]))
+    spans = sorted([*spans, *headers, *options, *extras, *_crypt_hashes(text)], key=lambda span: (span[0], span[1]))
     merged: list[tuple[int, int, str]] = []
     for start, end, label in spans:
         if merged and start < merged[-1][1]:
@@ -804,14 +1172,25 @@ class Masker:
         show の差分の道(payload._show_body)は judge を通らずこれだけを見るため、見えない文字もここで見る(ADR-0143 決定5)。
         """
         return (
-            has_unseen_char(text) or first_secret_word(text, self._words, skip_paths=True) is not None
+            len(text) > _LONG_LINE_CHARS  # とても長い値は判定にかけず秘密の側に倒す(不具合の調べ 2026-12-09 の A8)
+            or has_unseen_char(text) or first_secret_word(text, self._words, skip_paths=True) is not None
             or first_secret_value(text) is not None
         )
 
     def is_secret_column(self, name: object) -> bool:
         """show の表の列の名前が秘密か。`_`・`-`・空白で区切った部分のどれかが秘密語に(大文字・小文字を問わず)当たる(REQ-277)。"""
         folded = _folded_words(self._words)
-        return any(piece.lower() in folded for piece in _COLUMN_SPLIT.split(str(name)) if piece)
+        pieces = [piece for piece in _COLUMN_SPLIT.split(str(name)) if piece]
+        if any(piece.lower() in folded for piece in pieces):
+            return True
+        # 不具合の調べ(2026-12-09)の B3。`pw`・`apiKey`・`KEYSTRING`・`access_token` のような名前も秘密の列にする。
+        # 大文字・小文字の境目で分けた最後の部分が、強い語(`_COLUMN_STRONG`)のときだけ見る(`SnmpIndex`・`TOKEN_BUCKET` などを秘密の列に
+        # しすぎないため)。区切りを除いた名前の全体が、`-` を除いた秘密語(`keystring` = `key-string`)か `_KV_SECRET_SUFFIXES` で終わる名前も秘密
+        camel = [part.lower() for piece in pieces for part in _CAMEL.findall(piece)]
+        if camel and camel[-1] in _COLUMN_STRONG:
+            return True
+        joined = "".join(pieces).lower()
+        return bool(joined) and (joined in _dehyphened_words(self._words) or joined.endswith(_KV_SECRET_SUFFIXES))
 
     def judge(self, line: str, ancestors: Sequence[str] = ()) -> LineJudgement:
         """1行を判定する。ancestors は祖先の行(外側から順、字下げを除く)。
@@ -905,6 +1284,9 @@ class Masker:
     def _judge_base(self, line: str, ancestors: Sequence[str], symbols: SymbolTable) -> LineJudgement:
         if has_unseen_char(line):
             return LineJudgement("unsent", None, None, f"[{scope_label(ancestors)}] {UNSEEN_SHAPE}")
+        if len(line) > _LONG_LINE_CHARS and any(len(part) > _LONG_LINE_CHARS for part in line.splitlines()):
+            # とても長い行は式にかけずに送らない(不具合の調べ 2026-12-09 の A8)。形に行の中身を残さない
+            return LineJudgement("unsent", None, None, f"[{scope_label(ancestors)}] {LONG_LINE_SHAPE}")
         if "\n" in line:
             for part in line.splitlines():
                 form_id = unsent_form(part, ancestors)
@@ -979,6 +1361,39 @@ class Masker:
         return self.symbols.symbol(str(value))
 
 
+class PlainMasker(Masker):
+    """秘密語を伏せない判定(AI の面の「秘密語を伏せて送る」を外したとき。ADR-0270 決定2)。
+
+    行はそのまま送る(伏せない・秘密語で送らない側にしない)。見えない文字のある行だけは、今までどおり送らない(ADR-0142。
+    秘密語の扱いではないため)。秘密語の一覧は空にするので、割れた秘密の行のかたまりも作らない。PEM の塊は今までどおり送らない。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(secret_words=(), patterns=())
+
+    def gated(self, text: str) -> bool:
+        return has_unseen_char(text)
+
+    def is_secret_column(self, name: object) -> bool:
+        return False
+
+    def judge(self, line: str, ancestors: Sequence[str] = ()) -> LineJudgement:
+        return self.judge_alone(line, ancestors)
+
+    def judge_alone(self, line: str, ancestors: Sequence[str] = ()) -> LineJudgement:
+        if has_unseen_char(line):
+            return super().judge_alone(line, ancestors)
+        return LineJudgement("plain", line)
+
+    def mask_value(self, value: object) -> str:
+        return str(value)
+
+
+def make_masker(secret_words: Sequence[str], mask_secrets: bool = True) -> Masker:
+    """AI に送る文の判定。mask_secrets が偽なら伏せない判定(PlainMasker。ADR-0270 決定2)。"""
+    return Masker(secret_words=secret_words) if mask_secrets else PlainMasker()
+
+
 def ancestors_by_indent(lines: Sequence[str], masker: Masker | None = None) -> list[tuple[str, ...]]:
     """各行の祖先の行(外側から順、字下げを除く)を字下げから決める。空行は直前の状態を引き継ぐ。
 
@@ -1005,22 +1420,39 @@ def pem_blocks(lines: Sequence[str]) -> list[tuple[int, int]]:
     """PEM ブロックの範囲(開始と終了の行の位置。0始まり、両端を含む)。
 
     `-----BEGIN ` を含む行から `-----END ` を含む行まで。終端が無ければ最後の行まで。ラベル(鍵か証明書か)は問わない。
+
+    不具合の調べ(2026-12-09)の「低」: 開始・終了は大文字・小文字を問わず、ハイフン 4〜5 本(`_PEM_BEGIN_RE`・`_PEM_END_RE`)。
+    PuTTY の鍵の `Private-Lines: <行数>` の行は、その行から後ろの行数の行までをブロックにする。
     """
     blocks: list[tuple[int, int]] = []
     start: int | None = None
+    skip_to = -1
     for index, line in enumerate(lines):
+        if index <= skip_to:
+            continue
         if start is None:
-            if PEM_BEGIN in line:
+            begin = _PEM_BEGIN_RE.search(line)
+            if begin is not None:
                 start = index
-                if PEM_END in line[line.index(PEM_BEGIN) + len(PEM_BEGIN) :]:  # 1行に収まったブロック
+                if _PEM_END_RE.search(line, begin.end()):  # 1行に収まったブロック
                     blocks.append((start, index))
                     start = None
-        elif PEM_END in line:
+                continue
+            putty = _PUTTY_PRIVATE.match(line)
+            if putty is not None:
+                end = min(index + int(putty.group(1)), len(lines) - 1)
+                blocks.append((index, end))
+                skip_to = end
+        elif _PEM_END_RE.search(line):
             blocks.append((start, index))
             start = None
     if start is not None:
         blocks.append((start, len(lines) - 1))
     return blocks
+
+
+# 不具合の調べ(2026-12-09)の B5。秘密の行の引用符が閉じないときに、続きとしてかたまりにする行の数の上限
+_QUOTE_SPAN = 8
 
 
 def _looks_like_fresh_line(line: str) -> bool:
@@ -1047,7 +1479,6 @@ def wrapped_secret_groups(
     - A: 秘密語のある長い行 → 続く長い行と、その次の行まで(折り返しのファイルでなければ、次の行が新しい設定の行に見えるところで止める)
     - C: 秘密語で終わるか、秘密語 + 1桁の数字で終わる行(表の pass に当たる行を除く) → 2行
     - D: 秘密語のある行で、次の行が新しい設定の行に見えない → 2行
-
     どの判定も、行 i+1 が新しい記録の始まり(`_starts_new_record`。ログの時刻・`ls -l`・`ps`)なら行 i につなげない。A の続きは
     その行の手前で止める。ADR-0222 の広げも同じ(ADR-0247 決定1)。秘密語は、パス・ファイル名の語の中を数えない(決定3)。
     形の一覧の行(場所の条件は見ない)と形の頭の行も「秘密語のある行」として扱う(REQ-198)。形の頭の行は C でも 2行にする。
@@ -1105,6 +1536,19 @@ def wrapped_secret_groups(
                 group = (i, i + 1)
         if group is None and found and not _looks_like_fresh_line(following):
             group = (i, i + 1)
+        if group is None and found and row.count('"') % 2 == 1:
+            # 不具合の調べ(2026-12-09)の B5: 秘密の行の引用符が閉じていなければ、閉じるまでの続きの行もかたまりにする(上限 _QUOTE_SPAN 行)
+            j, quotes = i + 1, row.count('"') + following.count('"')
+            while (
+                quotes % 2 == 1
+                and j + 1 < len(rows)
+                and j - i < _QUOTE_SPAN
+                and rows[j + 1].strip()
+                and not _starts_new_record(rows[j + 1])
+            ):
+                j += 1
+                quotes += rows[j].count('"')
+            group = (i, j)
         return group
 
     groups: list[tuple[int, int]] = []
@@ -1146,6 +1590,15 @@ def block_index(lines: Sequence[str], masker: Masker | None = None) -> dict[int,
 def pem_start_shape(line: str) -> str:
     """PEM ブロックの開始行の形。`-----BEGIN` より前の語と、ラベルまでを残す(本体は含まない)。"""
     body = line.strip()
+    if PEM_BEGIN not in body:
+        begin = _PEM_BEGIN_RE.search(body)
+        if begin is None:  # PuTTY の `Private-Lines:` の行など。行の中身は残さない
+            return "Private-Lines: …" if _PUTTY_PRIVATE.match(body) else f"{PEM_BEGIN}----- …"
+        # 小文字・ハイフン 4 本などの形(不具合の調べ 2026-12-09 の「低」)。ラベルは英大文字・数字・空白だけを残す
+        label = re.split(r"-{4,5}", body[begin.end() :], maxsplit=1)[0]
+        label = label if re.fullmatch(r"[A-Za-z0-9 ]{0,40}", label) else ""
+        words = [fold_word(w) for w in body[: begin.start()].split()]
+        return " ".join([*words, f"{PEM_BEGIN}{label.upper().strip()}-----", "…"])
     head, _, rest = body.partition(PEM_BEGIN)
     label = rest.split("-----", 1)[0]
     words = [fold_word(w) for w in head.split()]

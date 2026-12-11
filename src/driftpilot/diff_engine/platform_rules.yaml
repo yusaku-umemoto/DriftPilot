@@ -5,11 +5,11 @@
 # 既定を外すには、これを含まない(または default_enabled: false にした)自分のルールファイルを --rules で渡す。
 rules:
   - id: fortigate-enc-value
-    description: FortiGate の ENC が付く値(表示のたびに再暗号化される)を固定値にする。比較対象外として件数を結果に出す
+    description: FortiGate の ENC が付く値(表示のたびに再暗号化される)を固定値にする。比較対象外として件数を結果に出す。既定では無効(ENC の値も比べる。ADR-0268)
     pattern: '^(\s*set \S+ ENC )\S+\s*$'
     replacement: '\1<encrypted>'
     scope: config
-    default_enabled: true
+    default_enabled: false  # 既定では比べる(ADR-0268。ADR-0025 決定5 の ENC の行を改める)。--enable-rule で外せる
     platform: fortinet
     exclusion_reason: reencrypted_value
   - id: fortigate-conf-file-ver

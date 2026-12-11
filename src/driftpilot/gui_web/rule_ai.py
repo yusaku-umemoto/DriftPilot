@@ -59,7 +59,7 @@ from driftpilot.messages import (
     with_prompt_limit_hint,
 )
 from driftpilot.raw_keys import MAX_PATTERN_CHARS
-from driftpilot.screen_model.batch_model import effective_base_url
+from driftpilot.screen_model.batch_model import shown_base_url
 from driftpilot.screen_model.model import (
     SendBasis,
     basis_change,
@@ -347,7 +347,7 @@ class RuleAi:
             "prompt_title": RULE_AI_PROMPT_TITLE,
             "prompt": prompt,  # 送る全文(読むだけ。キー・CLI の場所は入れない)
             "destination": rule_ai_destination(
-                destination_of(settings)[1], display_model(settings), effective_base_url(settings)
+                destination_of(settings)[1], display_model(settings), shown_base_url(settings)
             ),
             "omitted": after.omitted,
             "omitted_text": rule_ai_omitted(after.omitted),

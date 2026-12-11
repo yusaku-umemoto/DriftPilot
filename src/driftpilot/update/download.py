@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -26,8 +27,8 @@ from typing import Any
 from driftpilot import __version__
 from driftpilot.llm_analyzer.http_json import ssl_context
 from driftpilot.messages import UPDATE_REASON_UNREACHABLE
-from driftpilot.messages import UPDATE_TEXTS as _T
-from driftpilot.update.check import INSTALL_MAC_APP, INSTALL_WINDOWS_ZIP, _http_reason
+# HttpsOnlyRedirect は check.py に移した(check の既定の fetch も使う)。ここからも今までどおり読める
+from driftpilot.update.check import INSTALL_MAC_APP, INSTALL_WINDOWS_ZIP, HttpsOnlyRedirect, _http_reason
 from driftpilot.update.errors import ContentError, DownloadError, IntegrityError, UpdateCancelled
 
 # 決まった値(REQ-253 §2)
@@ -43,8 +44,19 @@ SIG_MAX_BYTES = 1024  # SHA256SUMS.txt.sig は 1 KiB まで
 ZIP_MAX_ENTRIES = 20000
 ZIP_MAX_TOTAL_BYTES = 2 * 1024**3
 READ_TIMEOUT_SECONDS = 30
+DOWNLOAD_MAX_SECONDS = 60 * 60  # 1 つの取り込みの全体の上限(少しずつしか届かないまま続くのを切る。何も届かない 30 秒は READ_TIMEOUT)
+SUBPROCESS_TIMEOUT_SECONDS = 10 * 60  # hdiutil attach・ditto の時間切れ(時間切れなら子を止めて失敗にする)
+DETACH_TIMEOUT_SECONDS = 60  # hdiutil detach の時間切れ
 CHUNK_BYTES = 64 * 1024
 PART_SUFFIX = ".part"
+# 取ってきてよい URL に含めない文字の並び(大文字と小文字は区別しない)
+URL_FORBIDDEN_PARTS = ("/../", "/./", "?", "#", "\\", "%2e")
+# Windows で作れない名前(拡張子が付いても同じ)
+WINDOWS_RESERVED_NAMES = frozenset(
+    ["con", "prn", "aux", "nul", "conin$", "conout$"]
+    + [f"com{n}" for n in range(1, 10)]
+    + [f"lpt{n}" for n in range(1, 10)]
+)
 
 # zip の中の形(packaging/build_windows.ps1。先頭は DriftPilot/)
 ZIP_ROOT = "DriftPilot"
@@ -69,21 +81,15 @@ def asset_name(kind: str, version: str) -> str:
 
 
 def is_download_url(url: Any) -> bool:
-    """取ってきてよい URL か(DOWNLOAD_PREFIX で始まり、空白・制御文字を含まない)。"""
-    return (
-        isinstance(url, str)
-        and url.startswith(DOWNLOAD_PREFIX)
-        and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url)
-    )
-
-
-class HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
-    """転送先(リダイレクト)は https:// だけ許す。ほかは HTTPError にする(つながない)。"""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201 - urllib の形のまま
-        if not isinstance(newurl, str) or not newurl.lower().startswith("https://"):
-            raise urllib.error.HTTPError(req.full_url, code, _T["redirect_not_https"], headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+    """取ってきてよい URL か(DOWNLOAD_PREFIX で始まり、空白・制御文字と、上の階層へ出る形・問い合わせ・断片を含まない)。"""
+    if not isinstance(url, str) or not url.startswith(DOWNLOAD_PREFIX):
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
+    lowered = url.lower()
+    if any(part in lowered for part in URL_FORBIDDEN_PARTS):
+        return False
+    return not (lowered.endswith("/..") or lowered.endswith("/."))
 
 
 def build_opener() -> urllib.request.OpenerDirector:
@@ -119,13 +125,16 @@ def download(
     cancel: threading.Event | None = None,
     urlopen: Urlopen | None = None,
     timeout: float = READ_TIMEOUT_SECONDS,
+    max_seconds: float = DOWNLOAD_MAX_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> Path:
     """url を GET して dest に書き、dest を返す。
 
     url が DOWNLOAD_PREFIX で始まらなければ、つながずに IntegrityError。dest の隣の .part に 64 KiB ずつ書き、
     塊ごとに cancel(立っていれば UpdateCancelled)を見て、progress(取れたバイト数)を呼ぶ。expected_size を超えたら
     その場で止める。読み終えて大きさが expected_size と同じときだけ dest に名前を変える(ほかは .part を消し、dest は作らない)。
-    HTTP の誤り・つながらない・時間切れは DownloadError(文は REQ-252 の理由の文)。
+    HTTP の誤り・つながらない・時間切れは DownloadError(文は REQ-252 の理由の文)。1 回の読みの待ちは timeout 秒、
+    取り込みの全体は max_seconds 秒まで(超えたら DownloadError)。
     """
     if not is_download_url(url):
         raise IntegrityError
@@ -136,6 +145,7 @@ def download(
     opener = urlopen or default_urlopen
     request = urllib.request.Request(url, headers=request_headers(), method="GET")
     received = 0
+    deadline = clock() + max_seconds
     try:
         if cancel is not None and cancel.is_set():
             raise UpdateCancelled
@@ -147,6 +157,8 @@ def download(
                 while True:
                     if cancel is not None and cancel.is_set():
                         raise UpdateCancelled
+                    if clock() > deadline:
+                        raise DownloadError(UPDATE_REASON_UNREACHABLE)  # 全体の時間の上限
                     chunk = response.read(CHUNK_BYTES)
                     if not chunk:
                         break
@@ -177,6 +189,13 @@ def download(
 # --- zip(Windows) ---
 
 
+def _windows_unsafe_part(part: str) -> bool:
+    """Windows で別の名前に変わる・作れない部分か(末尾が点・空白の名前、CON・NUL・COM1 などの予約名。拡張子付きも)。"""
+    if part.endswith((".", " ")):
+        return True
+    return part.split(".", 1)[0].rstrip(" ").casefold() in WINDOWS_RESERVED_NAMES
+
+
 def _entry_problem(info: zipfile.ZipInfo) -> bool:
     """項目の名前・種類が許されない形か(真なら許さない)。"""
     for name in (info.filename, info.orig_filename):
@@ -189,6 +208,8 @@ def _entry_problem(info: zipfile.ZipInfo) -> bool:
         return True
     parts = name[:-1].split("/") if name.endswith("/") else name.split("/")
     if any(part in ("", ".", "..") for part in parts):
+        return True
+    if any(_windows_unsafe_part(part) for part in parts):
         return True
     if len(parts) >= 2 and parts[1].casefold() in ZIP_FORBIDDEN_TOP:
         return True
@@ -269,10 +290,19 @@ def extract_zip(zip_path: Path | str, dest: Path | str) -> Path:
 # --- dmg(Mac) ---
 
 
+class _CommandTimedOut(ContentError):
+    """外のコマンドが時間切れになった(subprocess.run が子を止めた)。"""
+
+
 def _run_checked(run: Run, argv: list[str]) -> None:
-    """外のコマンドを引数の一覧で呼ぶ(shell は使わない)。失敗は ContentError。"""
+    """外のコマンドを引数の一覧で呼ぶ(shell は使わない)。失敗は ContentError、時間切れは _CommandTimedOut。
+
+    時間切れ(SUBPROCESS_TIMEOUT_SECONDS)のときは subprocess.run が子を止める。
+    """
     try:
-        result = run(argv, check=False, capture_output=True)
+        result = run(argv, check=False, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise _CommandTimedOut from None
     except (OSError, subprocess.SubprocessError):
         raise ContentError from None
     if getattr(result, "returncode", 1) != 0:
@@ -280,10 +310,10 @@ def _run_checked(run: Run, argv: list[str]) -> None:
 
 
 def _detach(run: Run, mount: Path) -> None:
-    """hdiutil detach。失敗したら -force でもう一度。どちらの失敗も例外にしない。"""
+    """hdiutil detach。失敗したら -force でもう一度。どちらの失敗(時間切れも)も例外にしない。"""
     for argv in ([HDIUTIL, "detach", str(mount)], [HDIUTIL, "detach", "-force", str(mount)]):
         try:
-            result = run(argv, check=False, capture_output=True)
+            result = run(argv, check=False, capture_output=True, timeout=DETACH_TIMEOUT_SECONDS)
         except (OSError, subprocess.SubprocessError):
             continue
         if getattr(result, "returncode", 1) == 0:
@@ -305,10 +335,14 @@ def copy_app_from_dmg(
     mount = Path(mkdtemp())
     attached = False
     try:
-        _run_checked(
-            run,
-            [HDIUTIL, "attach", "-nobrowse", "-noautoopen", "-readonly", "-mountpoint", str(mount), str(dmg)],
-        )
+        try:
+            _run_checked(
+                run,
+                [HDIUTIL, "attach", "-nobrowse", "-noautoopen", "-readonly", "-mountpoint", str(mount), str(dmg)],
+            )
+        except _CommandTimedOut:
+            attached = True  # 時間切れのときは取り付けた後かもしれないので、外しておく
+            raise
         attached = True
         source = mount / APP_NAME
         if source.is_symlink() or not source.is_dir():

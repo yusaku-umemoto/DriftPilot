@@ -3,7 +3,8 @@
 通信はしない(送るのは custom_http_client)。定義はプロファイル(llm-profiles.json)の custom の欄と、書き出したファイルに入る。
 
 決まり(custom_problem。読むときも書くときも、画面の保存でも同じ):
-- url: https だけ(http は loopback だけ。http_json.is_allowed_url)。# は書けない。問い合わせのキーにキーらしい名前は書けない
+- url: https か http(http_json.is_allowed_url。loopback 以外の http は保存の知らせで注意する)。# と利用者名・パスワード(@ の前)は書けない。
+  問い合わせのキーにキーらしい名前は書けない
 - auth: bearer・api-key・x-api-key・none。キーは保管庫だけで、定義には入れない
 - headers: 文字列だけ。キーらしい名前と、DriftPilot・送信の部品が自分で付ける名前は書けない
 - body: JSON のオブジェクト。文字列の値に {{prompt}} が要る。知らない印は書けない(キーの名前には差し込まない)
@@ -112,6 +113,8 @@ def _url_problem(url: Any) -> str | None:
         return "invalid"
     if not is_allowed_url(url):
         return "scheme"
+    if "@" in urlsplit(url).netloc:  # 利用者名・パスワードを URL に書かない(base_url と同じ。REQ-199 §2)
+        return "credentials"
     if any(is_keylike(key) for key, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)):
         return "keylike"
     return None

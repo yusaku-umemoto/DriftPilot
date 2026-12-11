@@ -3,6 +3,10 @@
 hier_config はツリー化と単体ヘルパーにだけ使い、Config View は使わない。
 """
 
+import hashlib
+import threading
+from collections import OrderedDict
+
 from hier_config import HConfig
 
 from driftpilot.config_parser.acls import extract_acls
@@ -18,7 +22,7 @@ from driftpilot.config_parser.flat_tree import DuplicateLine, FlatNode, FlatTree
 from driftpilot.config_parser.fortinet_tree import FortinetStructureError
 from driftpilot.config_parser.global_ import extract_global
 from driftpilot.config_parser.indentation import repair_indentation
-from driftpilot.config_parser.interfaces import extract_interfaces
+from driftpilot.config_parser.interfaces import extract_interfaces, interface_name_renames, rename_interfaces
 from driftpilot.config_parser.ipsec import extract_ipsec
 from driftpilot.config_parser.ir import (
     IR,
@@ -162,6 +166,7 @@ __all__ = [
     "Vrf",
     "Vrrp",
     "Vxlan",
+    "align_interface_names",
     "field_conflicts",
     "parse_config",
     "parse_config_traced",
@@ -244,6 +249,7 @@ def parse_config_traced(text: str, platform: str | None = None) -> tuple[IR, HCo
         # 手動の NAT(最上位の `nat (…) …`)。ASA と見立てた config だけ、行が無くても空の一覧を置く(REQ-303)
         ir["vendor_specific"]["cisco_asa"] = {"nat": extract_asa_nat(tree, interpreted)}
     ir["unparsed"] = interpreted.unparsed(tree)
+    _remember_conflicts(text, platform, interpreted.conflicts)
     return ir, tree, interpreted
 
 
@@ -282,16 +288,60 @@ def top_level_merged_lines(text: str, platform: str | None = None) -> tuple[int,
 
 
 def field_conflicts(text: str, platform: str | None = None) -> tuple[FieldConflict, ...]:
-    """同じ項目に違う値が書かれていた記録(AOS-Switch のポートの VLAN の所属と trunk。ADR-0228 の追記、REQ-334)。
+    """同じ項目に違う値が書かれていた記録(AOS-Switch のポートの VLAN の所属と trunk。ADR-0228 の追記、REQ-334。
+    どの A型の config でも、インターフェースの塊の中の ip_address・vrf・channel_group。2026-12-09 のバグの調べの直し)。
 
-    parse_config_traced と同じ読み方の結果の記録を返すので、IR と警告は食い違わない。平坦な機種(B型・D型)と、AOS-Switch と
-    見立てない config は空(軽い道: 見立てなければ読み直さない)。値と行番号は持たない。diff_engine の警告 duplicate_line が使う。
+    parse_config_traced と同じ読み方の結果の記録を返すので、IR と警告は食い違わない。平坦な機種(B型・D型)は空。
+    直前に同じ文字列を parse_config_traced で読んでいれば、その記録を使う(読み直さない)。値と行番号は持たない。
+    diff_engine の警告 duplicate_line が使う。
     """
     if flat_platform(platform) is not None:
         return ()
-    if not _prepare_a_type(text)[3]:
-        return ()
+    key = _conflict_key(text, platform)
+    with _CONFLICT_LOCK:
+        cached = _CONFLICT_CACHE.get(key)
+    if cached is not None:
+        return cached
     return tuple(parse_config_traced(text, platform)[2].conflicts)
+
+
+# A型で読んだ直近の config の食い違いの記録(文字列の SHA-256 と機種 → 記録)。compare_configs が同じ文字列を
+# 読み直さないため。本文は持たない
+_CONFLICT_CACHE: "OrderedDict[tuple[str, str | None], tuple[FieldConflict, ...]]" = OrderedDict()
+_CONFLICT_CACHE_SIZE = 8
+_CONFLICT_LOCK = threading.Lock()
+
+
+def align_interface_names(
+    before: IR, after: IR, platform: str | None = None
+) -> tuple[IR, IR, dict[str, str], dict[str, str]]:
+    """片方だけが Cisco の決まった短縮の名前(`Gi0/1` と `GigabitEthernet0/1`)のインターフェースを、正式な名前にそろえる。
+
+    (変更前の IR, 変更後の IR, 変更前でそろえた短縮 → 正式な名前, 変更後でそろえた短縮 → 正式な名前) を返す。そろえた側の IR は
+    interfaces だけを置き換えた浅い写しで、元の IR は変えない。A型(Cisco 系)だけに当て、平坦な機種(B型・D型)はそのまま返す。
+    ほかのカテゴリの中のインターフェースの名前(OSPF の passive-interface など)はそろえない。2026-12-09 のバグの調べの直し。
+    """
+    if flat_platform(platform) is not None:
+        return before, after, {}, {}
+    before_renames, after_renames = interface_name_renames(before["interfaces"], after["interfaces"])
+    if before_renames:
+        before = {**before, "interfaces": rename_interfaces(before["interfaces"], before_renames)}  # type: ignore[typeddict-item]
+    if after_renames:
+        after = {**after, "interfaces": rename_interfaces(after["interfaces"], after_renames)}  # type: ignore[typeddict-item]
+    return before, after, before_renames, after_renames
+
+
+def _conflict_key(text: str, platform: str | None) -> tuple[str, str | None]:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(), platform
+
+
+def _remember_conflicts(text: str, platform: str | None, conflicts: list[FieldConflict]) -> None:
+    key = _conflict_key(text, platform)
+    with _CONFLICT_LOCK:
+        _CONFLICT_CACHE[key] = tuple(conflicts)
+        _CONFLICT_CACHE.move_to_end(key)
+        while len(_CONFLICT_CACHE) > _CONFLICT_CACHE_SIZE:
+            _CONFLICT_CACHE.popitem(last=False)
 
 
 def _parse_flat_traced(text: str, flat: FlatPlatform) -> tuple[IR, FlatTree, InterpretedLines]:

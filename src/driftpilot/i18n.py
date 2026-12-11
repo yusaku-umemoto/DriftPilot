@@ -47,7 +47,7 @@ def language_setting_of(data: bytes | None) -> str:
     if data is None:
         return DEFAULT_LANGUAGE
     try:
-        parsed = tomllib.loads(data.decode("utf-8"))
+        parsed = tomllib.loads(data.decode("utf-8-sig"))  # 頭の BOM(メモ帳などが付ける)は読み飛ばす(llm_settings と同じ)
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return DEFAULT_LANGUAGE
     section = parsed.get(_GUI_SECTION, {})
@@ -95,10 +95,44 @@ def _mac_first_language(output: str) -> str | None:
     return None
 
 
+def _bounded_run(command: list[str], *, timeout: float, **_ignored: Any) -> "subprocess.CompletedProcess[str]":
+    """外のコマンドを呼び、標準出力を文字で返す。時間切れ後の待ちにも時間切れを付ける(孫が出力を持ったままでも戻る)。
+
+    時間切れ・起動できないときは例外(subprocess.SubprocessError・OSError)。呼ぶ側が英語に倒す。
+    """
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    extra: dict[str, Any] = {"start_new_session": True} if os.name == "posix" else ({"creationflags": flags} if flags else {})
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        **extra,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix":
+                import signal
+
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=1)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass
+        raise
+    return subprocess.CompletedProcess(command, proc.returncode, (out or b"").decode("utf-8", errors="replace"), "")
+
+
 def os_language(
     *,
     platform: str | None = None,
-    run: Callable[..., Any] = subprocess.run,
+    run: Callable[..., Any] | None = None,
     ui_language: Callable[[], int] | None = None,
     getlocale: Callable[[], tuple[str | None, str | None]] = locale.getlocale,
 ) -> str:
@@ -108,6 +142,7 @@ def os_language(
     外のコマンドは引数の一覧で呼び、shell は使わない。
     """
     platform = _runtime()[2] if platform is None else platform
+    run = run or _bounded_run
     try:
         if platform == "darwin":
             done = run(

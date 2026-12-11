@@ -32,6 +32,7 @@ from typing import Any
 
 import driftpilot
 from driftpilot.cli import trash
+from driftpilot.storage.files import open_new_private
 from driftpilot.cli.pilot_call import (
     _M,
     SCHEMA,
@@ -393,7 +394,7 @@ def _export(call: RecordsRequest, cancel: threading.Event, state: _CallState) ->
     meta = [(name, len(data), _sha256(data)) for name, data in blobs]
     zip_path = call.output_dir / ZIP_NAME
     try:
-        with open(zip_path, "xb") as fh:
+        with open_new_private(zip_path, "wb") as fh:
             state.written.append(zip_path)
             with zipfile.ZipFile(fh, "w", zipfile.ZIP_DEFLATED) as archive:
                 _write_member(archive, MANIFEST_NAME, _manifest_text(meta).encode("utf-8"))

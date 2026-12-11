@@ -55,7 +55,7 @@ from typing import Any
 from driftpilot.gui_web import app_icon as app_icon_module
 from driftpilot.gui_web import bundled_files
 from driftpilot.gui_web import theme as theme_module
-from driftpilot.gui_web.bridge import Api
+from driftpilot.gui_web.bridge import Api, create_window_with_public_api
 from driftpilot.gui_web.compare_api import CompareApi
 from driftpilot.gui_web.session import WebSession
 from driftpilot.gui_web.settings_api import SettingsApi
@@ -179,13 +179,28 @@ def watch_drop(window: Any, on_drop: Callable[[Any], None]) -> None:
     anchor.events.drop += on_drop
 
 
+def _kill_running_cli() -> None:
+    """LLM の CLI の子を止める口(cli_client.kill_running)があれば呼ぶ。無い・例外が出ても何もしない。"""
+    try:
+        from driftpilot.llm_analyzer import cli_client
+
+        kill_running = getattr(cli_client, "kill_running", None)
+        if callable(kill_running):
+            kill_running()
+    except Exception:  # noqa: BLE001 - 終わる処理を止めない
+        pass
+
+
 def _finish(code: int) -> None:
     """全部の窓が閉じた後に、プロセスを必ず終わらせる(REQ-111 §2)。
 
     ① ほかの非デーモンのスレッドを合わせて最大 EXIT_WAIT_SECONDS 秒待つ(保存の途中の呼び出しを終わらせるため)
     ② 標準出力と標準エラーを flush する(窓だけの配る形では None のことがある)
     ③ _exit(code)
+
+    ① の前に、動いている LLM の CLI の子を止める(B29。cli_client に kill_running があるときだけ。失敗しても終わるのは止めない)
     """
+    _kill_running_cli()
     deadline = time.monotonic() + EXIT_WAIT_SECONDS
     current, main = threading.current_thread(), threading.main_thread()
     for thread in threading.enumerate():
@@ -293,58 +308,66 @@ def run(
         if launch is None
         else {"launch_notice": launch.get("notice"), "started_marker": launch.get("started_marker")}
     )
-    if sample:
-        webview.create_window(
-            TITLE, url=themed_url(page_url(PAGE), theme), js_api=Api(), **window_geometry(screens, size=SIZE)
-        )
-    elif settings:
-        api = SettingsApi()
-        window = webview.create_window(SETTINGS_TITLE, js_api=api, **themed_window(settings_window, theme))
-        api._attach(window)  # 知らせ(送っている最中)と「閉じる」に使う
-        # 保存できたら動いている間のアイコンを切り替える(WebSession が無いので、ここで直接つなぐ。REQ-373)
-        api._set_publish(lambda kinds, origin=None: app_icon.follow([window]))
-        # 窓の上の × で閉じたときも「更新する」の準備を止めて捨てる(REQ-253 §5)。偽の窓に events が無くても動く
-        events = getattr(window, "events", None)
-        if events is not None and hasattr(events, "closed"):
-            events.closed += api._on_closed
-    elif batch:
-        session = WebSession(
-            create_window=webview.create_window,
-            settings_window=settings_window,
-            batch_window=batch_window,
-            watch_drop=watch_drop,
-            app_icon=app_icon,
-            **launch_args,
-        )
-        session.open_batch()  # 比較の窓をつながないので「比較画面で開く」は押せない
-    else:
-        # 設定の窓と一括比較の窓は、比較の画面の「設定…」「一括比較…」で同じ create_window で開く(start の後でも呼べる)。
-        # 一括比較の窓のドロップは、WebSession が窓の読み込みの後に watch_drop で受ける。
-        # AI の窓(ADR-0160)も同じ create_window で開く。ドロップは受けない(画面の drop.js が既定の動きを止めるだけ)
-        session = WebSession(
-            create_window=webview.create_window,
-            settings_window=settings_window,
-            batch_window=batch_window,
-            watch_drop=watch_drop,
-            ai_window=ai_window,
-            log_view_window=log_view_window,
-            app_icon=app_icon,
-            **launch_args,
-        )
-        # 音声入力(ADR-0233)。比較の画面のときだけ持つ。子の起動・止めるのは hub(窓を閉じる処理は待たせない)
-        voice = VoiceHub()
-        compare = CompareApi(session, voice=voice)
-        window = webview.create_window(
-            COMPARE_TITLE,
-            url=themed_url(page_url(COMPARE_PAGE), theme),
-            js_api=compare,
-            min_size=COMPARE_MIN_SIZE,
-            text_select=True,
-            **window_geometry(screens, size=COMPARE_SIZE),
-        )
-        session.attach_compare(compare, window)  # 知らせ・閉じる・ファイルのダイアログと、閉じたら設定・一括比較の窓も閉じる
-        # ファイルのドロップは、読み込みの後に Python の側で受ける(画面のスクリプトからパスを受け取る口は作らない)
-        window.events.loaded += lambda: watch_drop(window, compare._on_drop)
+    # 窓に渡す js_api は、公開のメソッドだけを持つ入れ物に包む(B11。pywebview は _ で始まる名前・点の名前も呼べるため)
+    create_window = create_window_with_public_api(webview.create_window)
+    try:
+        if sample:
+            create_window(
+                TITLE, url=themed_url(page_url(PAGE), theme), js_api=Api(), **window_geometry(screens, size=SIZE)
+            )
+        elif settings:
+            api = SettingsApi()
+            window = create_window(SETTINGS_TITLE, js_api=api, **themed_window(settings_window, theme))
+            api._attach(window)  # 知らせ(送っている最中)と「閉じる」に使う
+            # 保存できたら動いている間のアイコンを切り替える(WebSession が無いので、ここで直接つなぐ。REQ-373)
+            api._set_publish(lambda kinds, origin=None: app_icon.follow([window]))
+            # 窓の上の × で閉じたときも「更新する」の準備を止めて捨てる(REQ-253 §5)。偽の窓に events が無くても動く
+            events = getattr(window, "events", None)
+            if events is not None and hasattr(events, "closed"):
+                events.closed += api._on_closed
+        elif batch:
+            session = WebSession(
+                create_window=create_window,
+                settings_window=settings_window,
+                batch_window=batch_window,
+                watch_drop=watch_drop,
+                app_icon=app_icon,
+                **launch_args,
+            )
+            session.open_batch()  # 比較の窓をつながないので「比較画面で開く」は押せない
+        else:
+            # 設定の窓と一括比較の窓は、比較の画面の「設定…」「一括比較…」で同じ create_window で開く(start の後でも呼べる)。
+            # 一括比較の窓のドロップは、WebSession が窓の読み込みの後に watch_drop で受ける。
+            # AI の窓(ADR-0160)も同じ create_window で開く。ドロップは受けない(画面の drop.js が既定の動きを止めるだけ)
+            session = WebSession(
+                create_window=create_window,
+                settings_window=settings_window,
+                batch_window=batch_window,
+                watch_drop=watch_drop,
+                ai_window=ai_window,
+                log_view_window=log_view_window,
+                app_icon=app_icon,
+                **launch_args,
+            )
+            # 音声入力(ADR-0233)。比較の画面のときだけ持つ。子の起動・止めるのは hub(窓を閉じる処理は待たせない)
+            voice = VoiceHub()
+            compare = CompareApi(session, voice=voice)
+            window = create_window(
+                COMPARE_TITLE,
+                url=themed_url(page_url(COMPARE_PAGE), theme),
+                js_api=compare,
+                min_size=COMPARE_MIN_SIZE,
+                text_select=True,
+                **window_geometry(screens, size=COMPARE_SIZE),
+            )
+            session.attach_compare(compare, window)  # 知らせ・閉じる・ファイルのダイアログと、閉じたら設定・一括比較の窓も閉じる
+            # ファイルのドロップは、読み込みの後に Python の側で受ける(画面のスクリプトからパスを受け取る口は作らない)
+            window.events.loaded += lambda: watch_drop(window, compare._on_drop)
+    except Exception as exc:  # noqa: BLE001 - 窓を開く前の想定外の例外。型名だけを添えて案内して終わる
+        if voice is not None:
+            voice.close()
+        tell(_bundle_notice() or gui_web_start_failed(type(exc).__name__))
+        return 2
     try:
         # gui= と http_server= は渡さない(既定のまま)。Windows の exe のときだけ、WebView2 の作業のデータを
         # 設定のフォルダーの webview の中に置く(ADR-0186 決定2)。private_mode は渡さない(既定の真のまま)。

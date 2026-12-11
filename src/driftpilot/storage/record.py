@@ -32,6 +32,7 @@ from driftpilot.diff_engine.normalization import builtin_rules, select_rules
 from driftpilot.messages import STORE_TEXTS as _T
 from driftpilot.raw_keys import RawOptionsError, options_from_plain, options_to_plain
 from driftpilot.segmentation import Exposure
+from driftpilot.storage.files import write_new_atomic
 
 # 最上位のキー。読み込みでは全部があることを確かめる(欠けたものを「無い」と読まない)
 RECORD_KEYS = ("schema_version", "saved_at", "inputs", "settings", "tools", "contains_config_values", "result")
@@ -317,7 +318,7 @@ def build_record(
         inputs[side] = {
             "name": sides[side].name,
             "path": _path(source_paths, side),
-            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest() if read else None,
+            "sha256": hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest() if read else None,
             "line_count": len(text.splitlines()) if read else None,
             "command": seg.selected.command if seg and seg.selected else None,
             "default_exposure": exposure.state if exposure else None,
@@ -437,8 +438,10 @@ def save(record: Mapping[str, Any], path: str | os.PathLike[str], *, label: str 
         target = target / default_filename(record, label)
     text = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
     try:
-        with open(target, "x", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
+        data = text.encode("utf-8")  # 孤立サロゲートなど UTF-8 にできない文字は、書く前に断る
+        write_new_atomic(target, lambda fh: fh.write(data))
+    except UnicodeEncodeError as exc:
+        raise StorageError(_T["cannot_write"].format(target=target, reason=type(exc).__name__)) from exc
     except FileExistsError as exc:
         raise StorageError(_T["exists"].format(target=target)) from exc
     except FileNotFoundError as exc:
@@ -459,7 +462,7 @@ def load(path: str | os.PathLike[str]) -> StoredRecord:
 def load_raw(path: str | os.PathLike[str]) -> tuple[Any, StoredRecord]:
     """load と同じ決まりで読み、読み込んだ JSON の値(dict)も返す(開いた保存を保存し直すため。REQ-242 §4)。"""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = Path(path).read_text(encoding="utf-8-sig")  # BOM 付きの UTF-8 も読む
     except UnicodeDecodeError as exc:
         raise StorageFormatError(_T["not_utf8"].format(path=path)) from exc
     except OSError as exc:
@@ -468,6 +471,8 @@ def load_raw(path: str | os.PathLike[str]) -> tuple[Any, StoredRecord]:
         record = json.loads(text)
     except json.JSONDecodeError as exc:
         raise StorageFormatError(_T["not_json"].format(path=path, error=exc)) from exc
+    except (RecursionError, ValueError) as exc:  # 深すぎる入れ子・桁の多すぎる整数
+        raise StorageFormatError(_T["not_json"].format(path=path, error=type(exc).__name__)) from exc
     return record, from_record(record)
 
 

@@ -30,6 +30,9 @@ F5 BIG-IP の形(tmsh の `<人>@(<名前>)(…)(tmos)# `・bash の `[<人>@<�
 機器の名前は `<名前>`(人・状態・パーティション・場所を含めない。tmsh と bash が混ざっても同じ名前なら 1 台)。
 F5 の形の行は F5 の規則だけで読み、ほかの形では数えない(XR と同じ)。Huawei の名前と採った行も、ほかの形では数えない。
 
+長いホスト名(21〜63 文字。`人@` は省略可)のプロンプト(`LONG_PROMPT`。ADR-0014 の追記)は、ほかのどの形でも機器が見つからなかったときだけ、
+同じ基準(出るのが 2 回以上・コマンドの形が 1 回以上)で見分ける(`splitter` の規則 long と同じく、今見つかるログの結果を変えない)。
+
 今の区間の切り分け(`detect_prompt`・`split_log`)は変えない。ここは比較の窓の知らせと書き出しのためだけの部品。
 行の中身は変えない(見分けるときだけ、ページ送りの印と制御文字を外した行を見る)。
 """
@@ -44,9 +47,11 @@ from driftpilot.segmentation.splitter import (
     BRACKET_PROMPT,
     CANDIDATE,
     COMMAND_SHAPED,
-    CONTROL,
+    LONG_PROMPT,
+    MAX_PROMPT_LEN,
     PAGER,
     _asa_command,
+    _clean_line,
     _erase_pager,
     _f5_match,
     _fortigate_match,
@@ -93,10 +98,13 @@ def _lines(text: str) -> list[str]:
 
 
 def _plain(line: str) -> str:
-    """見分けるための行: 行末の改行を外し、ページ送りの印と制御文字を消したもの。書き出す行には使わない。"""
+    """見分けるための行: 行末の改行を外し、ページ送りの印と制御文字を消したもの。書き出す行には使わない。
+
+    バックスペースは直前の 1 文字を消してから外す(`splitter._clean_line` と同じ。`R1#shwo\\b\\bow run` は `R1#show run`)。
+    """
     body = line.rstrip("\n")
     body = PAGER.sub(_erase_pager, body)
-    return CONTROL.sub("", body)
+    return _clean_line(body)
 
 
 def _general_hosts(plains: list[str]) -> list[str]:
@@ -116,6 +124,29 @@ def _general_hosts(plains: list[str]) -> list[str]:
         if COMMAND_SHAPED.match(m.group("rest").strip()):
             score[key] += 1
     return [key for key in freq if score[key] >= 1 and freq[key] >= 2]
+
+
+def _long_match(line: str) -> re.Match | None:
+    """行が長いホスト名のプロンプト(上限の 20 文字を超える `LONG_PROMPT`)で始まるときだけ当たりを返す。"""
+    m = LONG_PROMPT.match(line)
+    return m if m and len(m.group("prefix")) > MAX_PROMPT_LEN else None
+
+
+def _long_hosts(plains: list[str]) -> list[str]:
+    """長いホスト名のプロンプトで機器と決まった名前(ログに最初に出た順。ADR-0014 の追記)。名前は `device_key` と同じ決まり。"""
+    total: collections.Counter = collections.Counter()
+    score: collections.Counter = collections.Counter()
+    for line in plains:
+        if _xr_match(line):
+            continue
+        m = _long_match(line)
+        if not m:
+            continue
+        key = device_key(m.group("prefix"))
+        total[key] += 1
+        if COMMAND_SHAPED.match(m.group("rest").strip()):
+            score[key] += 1
+    return [key for key in total if score[key] >= 1 and total[key] >= 2]
 
 
 def _fortigate_hosts(plains: list[str]) -> list[str]:
@@ -308,6 +339,9 @@ def _line_host(plain: str, known: frozenset[str], huawei: tuple[str, ...] = ()) 
     m = AX_PROMPT.match(plain)
     if m and _host_head_ok(m.group("host")) and m.group("host") in known:
         return m.group("host")
+    m = _long_match(plain)
+    if m and device_key(m.group("prefix")) in known:
+        return device_key(m.group("prefix"))
     return None
 
 
@@ -329,6 +363,9 @@ def _hosts_in_order(lines: list[str]) -> tuple[list[str], list[str], tuple[str, 
         | set(_asa_hosts(rest))
         | set(_ax_hosts(rest))
     )
+    if not found:
+        # 長いホスト名のプロンプトは、ほかのどの形でも見つからなかったときだけ見る(ADR-0014 の追記)
+        found = set(_long_hosts(rest))
     known = frozenset(found)
     order: list[str] = []
     for plain in plains:

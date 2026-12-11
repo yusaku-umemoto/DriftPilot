@@ -42,6 +42,9 @@
   入れ子の段の 1 行の形で行全体の判定が「そのまま送る」でないものも、木が行全体を葉 1 つにするので、同じ判定で入らず未解釈になる
 - iRule・iApp のテンプレートの本文(Tcl の塊。f5_tree)の行も、`{}`(名前の無い見出し)の中の葉も、同じ判定を通ってから入る
 - `lines` は並びを無視して、要素ごとの追加・削除で比べる(core の `_SET_LISTS`)。値だけが変わった葉は、削除 1 件と追加 1 件で出る
+- Tcl の塊(iRule など)のまとまりの `lines` には、本文の行の並びを表す 1 行 `tcl-body lines <N> order <8 桁の16進>`(tcl_order_line)を足す
+  (B21。2026-12-09)。並びの入れ替えと同じ行の増減は、この行の削除 1 件と追加 1 件で出る。16 進は行の順位の並びのハッシュで、本文は入らない。
+  並びは送る側の判定を通って `lines` に入った本文の行だけで作る
 - 名前の無い見出し `{}` は、同じ親の下の項目が 1 つにまとまる。どの葉がどの項目に属していたかは、汎用の形では分からなくなる
   (行は失わない。単純比較の差分には出る)
 
@@ -51,13 +54,14 @@
 判定器は利用者が設定で足した語を使わない既定のもの。1 回の extract で 1 つ作る。
 """
 
+import hashlib
 import ipaddress
 import re
 from bisect import insort
 from dataclasses import dataclass
 from typing import Any, cast
 
-from driftpilot.config_parser.f5_tree import SCOPE_HEADING, SCOPE_IMISH
+from driftpilot.config_parser.f5_tree import SCOPE_HEADING, SCOPE_IMISH, SCOPE_TCL
 from driftpilot.config_parser.flat_tree import DuplicateLine, FlatNode, FlatTree
 from driftpilot.config_parser.ir import (
     Acl,
@@ -104,6 +108,9 @@ KIND_ROUTE = "route"
 _BLOCK_SUFFIX = ":block"
 
 _TARGET = "vendor_specific.f5_bigip.config"
+# Tcl の塊の本文の並びを表す行の頭と、16 進の桁数(B21)
+TCL_ORDER_HEAD = "tcl-body lines "
+TCL_ORDER_DIGITS = 8
 _ID_GENERIC_BLOCK = "vendor_specific.f5_generic.block"
 
 # 見出しそのものを IR に写すもの(子が 1 つも写らなくても、見出しの行は解釈済み)
@@ -121,7 +128,8 @@ _DEFERRED_IDS = frozenset(
 
 _VLAN_RANGE = range(1, 4095)
 # アドレスの形: `<A>`・`<A>%<数>`・`<A>/<長さ>`・`<A>%<数>/<長さ>`・`<A>/<長さ>%<数>`
-_ADDR_FORM = re.compile(r"(?P<a>[0-9A-Fa-f:.]+)(?:%(?P<r1>\d+))?(?:/(?P<n>\d+))?(?:%(?P<r2>\d+))?")
+# 数は ASCII の 0-9 で 10 桁まで(全角などを数と見ない。長すぎる数で int() が落ちない)
+_ADDR_FORM = re.compile(r"(?P<a>[0-9A-Fa-f:.]+)(?:%(?P<r1>[0-9]{1,10}))?(?:/(?P<n>[0-9]{1,10}))?(?:%(?P<r2>[0-9]{1,10}))?")
 
 
 class _Mapped:
@@ -558,7 +566,7 @@ PATTERNS: tuple[Pattern, ...] = (
         "A は IPv4・IPv6 として読めるものだけで、原文のまま(`%` 付きは写さない)。`host` が写れたときだけ `remote-port` も写す",
     ),
     Pattern(
-        "global.f5.logging_port", KIND_SYSLOG_SERVER, r"remote-port (\d+)", "global.logging_hosts[]", "remote-port 514", _logging_port,
+        "global.f5.logging_port", KIND_SYSLOG_SERVER, r"remote-port ([0-9]{1,10})", "global.logging_hosts[]", "remote-port 514", _logging_port,
         note="同じ見出しの `remote-port <N>`。`host` が写れたときだけ、その要素の後ろに ` remote-port <N>` を付ける(`host` が無ければ汎用の形)",
     ),
     Pattern(
@@ -579,7 +587,7 @@ PATTERNS: tuple[Pattern, ...] = (
         note="speed = 語の原文",
     ),
     Pattern(
-        "interfaces.f5.mtu", KIND_INTERFACE, r"mtu (\d+)", "interfaces.<名前>.mtu", "mtu 9000", _mtu, note="mtu = 数",
+        "interfaces.f5.mtu", KIND_INTERFACE, r"mtu ([0-9]{1,10})", "interfaces.<名前>.mtu", "mtu 9000", _mtu, note="mtu = 数",
     ),
     Pattern(
         "interfaces.f5.description", KIND_INTERFACE, r"description (.+)", "interfaces.<名前>.description", 'description "uplink"', _description,
@@ -591,12 +599,12 @@ PATTERNS: tuple[Pattern, ...] = (
     ),
     # --- VLAN・Self IP ---
     Pattern(
-        "vlans.f5.tag", KIND_VLAN, r"tag (\d+)", "vlans[<N>]", "tag 101", _vlan_tag,
+        "vlans.f5.tag", KIND_VLAN, r"tag ([0-9]{1,10})", "vlans[<N>]", "tag 101", _vlan_tag,
         note="`net vlan <名前>` の `tag <N>`(1〜4094)。vlans[\"<N>\"] の id = N、name = `<名前>`(`/Common/` を含む原文)。範囲の外は写さない。"
         "同じ N の VLAN が 2 つあれば後の行の値を使い、食い違いの警告に出す",
     ),
     Pattern(
-        "interfaces.f5.vlan_mtu", KIND_VLAN, r"mtu (\d+)", "interfaces.<VLAN の名前>.mtu", "mtu 1500", _vlan_interface_mtu,
+        "interfaces.f5.vlan_mtu", KIND_VLAN, r"mtu ([0-9]{1,10})", "interfaces.<VLAN の名前>.mtu", "mtu 1500", _vlan_interface_mtu,
         note="その名前の Interface(Self IP と同じ鍵。無ければ作る。type は svi)の mtu",
     ),
     Pattern(
@@ -638,7 +646,9 @@ PATTERNS: tuple[Pattern, ...] = (
         note="見出しのノード(行そのもの。語を削らない。F5 の見出し・Tcl の塊の見出し・名前の無い見出し `{}`)。まとまりの鍵は見出しのテキスト。"
         "判定が「そのまま送る」なら、子の葉が全部送らない側でも `{\"lines\": [], \"blocks\": {}}` で置く。"
         "送らない行(見出しのテキストの判定が「そのまま送る」でないもの)は置かず、その中の行も読まずに未解釈のまま。"
-        "同じ親の下の同じテキストの見出しは木で 1 つにまとまる(名前の無い見出し `{}` も)。IR に写す子を持つ見出しは、写さなかった子が残るときだけ鍵を置く",
+        "同じ親の下の同じテキストの見出しは木で 1 つにまとまる(名前の無い見出し `{}` も)。IR に写す子を持つ見出しは、写さなかった子が残るときだけ鍵を置く。"
+        "Tcl の塊の見出しのまとまりの lines には、本文の行の並びを表す 1 行 `tcl-body lines <N> order <8 桁の16進>`(行の順位の並びの sha256 の頭 8 桁。"
+        "本文は入らない)を足す。並びの入れ替え・同じ行の増減がこの行の違いで出る",
     ),
     Pattern(
         "vendor_specific.f5_generic.leaf", SCOPE_LEAF, r".+", _TARGET + "(.lines / .blocks.<見出し>.lines)",
@@ -734,7 +744,35 @@ def _generic_child(
         return
     interpreted.mark(child, pattern.id)
     sub_lines, sub_blocks = _read(child.children, (*ancestors, child.text), interpreted, ctx)
+    if child.scope_id == SCOPE_TCL:
+        _add_tcl_order(child, (*ancestors, child.text), sub_lines, ctx)
     blocks[child.text] = {"lines": sub_lines, "blocks": sub_blocks}
+
+
+def tcl_order_line(texts: list[str]) -> str:
+    """Tcl の本文の行の並び(texts)を表す 1 行 `tcl-body lines <N> order <8 桁の16進>`(B21)。
+
+    N は行の数(同じ行も数える)。16 進は、各行を「本文の行の集合を昇順にしたときの順位」に置き換えた並びの sha256 の頭 8 桁。
+    行の中身はハッシュに入れない(順位だけ)ので、この行から本文は逆算できない。並びの入れ替えと、同じ行の増減で値が変わる。
+    """
+    rank = {text: index for index, text in enumerate(sorted(set(texts)))}
+    digest = hashlib.sha256(",".join(str(rank[text]) for text in texts).encode("ascii")).hexdigest()[:TCL_ORDER_DIGITS]
+    return f"{TCL_ORDER_HEAD}{len(texts)} order {digest}"
+
+
+def _add_tcl_order(node: FlatNode, names: tuple[str, ...], lines: list[str], ctx: _Ctx) -> None:
+    """Tcl の塊(iRule など)の葉の集合 lines に、本文の行の並びを表す 1 行を足す(B21)。
+
+    `lines` は並びを無視し同じ行を 1 つにする集合なので、本文の行の入れ替え・同じ行の増減が差分に出ない。並びは、送る側の判定を通って
+    lines に入った行だけで作る(送らない行は並びにも入れない)。入った行が無ければ足さない。足す行も同じ判定を通す。
+    """
+    kept = set(lines)
+    texts = [child.text for child in node.children if child.scope_id is None and child.text in kept]
+    if not texts:
+        return
+    order = tcl_order_line(texts)
+    if order not in kept and ctx.judge(order, names):
+        insort(lines, order)
 
 
 def _read_mapped(

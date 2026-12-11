@@ -16,6 +16,8 @@ import sys
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
+from driftpilot import __version__
+
 HERE = SPECPATH  # この spec のあるフォルダー（packaging/）
 ICONS = f"{HERE}/icons"
 ICON_WINDOWS = f"{ICONS}/DriftPilot.ico"   # Windows の exe（ADR-0173 決定5）
@@ -49,6 +51,34 @@ def analysis(script):
     )
 
 
+def windows_version_info(file_name):
+    """Windows の exe の「詳細」タブに出る版の情報。Windows のときだけ作る（Mac のビルドには影響しない）。"""
+    if sys.platform != "win32":
+        return None
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct, VSVersionInfo,
+    )
+
+    numbers = [int(part) for part in __version__.split(".")[:3] if part.isdigit()]
+    quad = tuple((numbers + [0, 0, 0, 0])[:4])
+    return VSVersionInfo(
+        ffi=FixedFileInfo(filevers=quad, prodvers=quad, mask=0x3F, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0),
+        kids=[
+            StringFileInfo([StringTable("041104b0", [
+                StringStruct("CompanyName", "DriftPilot"),
+                StringStruct("FileDescription", "DriftPilot"),
+                StringStruct("FileVersion", __version__),
+                StringStruct("InternalName", file_name),
+                StringStruct("LegalCopyright", "Apache-2.0"),
+                StringStruct("OriginalFilename", f"{file_name}.exe"),
+                StringStruct("ProductName", "DriftPilot"),
+                StringStruct("ProductVersion", __version__),
+            ])]),
+            VarFileInfo([VarStruct("Translation", [0x0411, 1200])]),
+        ],
+    )
+
+
 gui = analysis("gui_main.py")
 cli = analysis("cli_main.py")
 
@@ -59,6 +89,7 @@ gui_exe = EXE(
     exclude_binaries=True,
     name="DriftPilot",
     console=False,  # 画面版はコンソールの窓を出さない
+    version=windows_version_info("DriftPilot"),
     # Mac の EXE にアイコンを渡すと、PyInstaller が Pillow で変換しようとして止まる。Mac は BUNDLE で付ける
     icon=ICON_WINDOWS if sys.platform == "win32" else None,
 )
@@ -69,6 +100,7 @@ cli_exe = EXE(
     exclude_binaries=True,
     name="driftpilot-cli",
     console=True,
+    version=windows_version_info("driftpilot-cli"),
     icon=ICON_WINDOWS if sys.platform == "win32" else None,
 )
 
@@ -85,6 +117,7 @@ if sys.platform == "darwin":
         name="DriftPilot.app",
         bundle_identifier="io.github.yusaku-umemoto.driftpilot",
         icon=ICON_MAC,
+        version=__version__,  # Finder の「情報を見る」に出る版（CFBundleShortVersionString）。渡さないと 0.0.0 になる
         # マイクの許可の理由(ADR-0233 決定7 / REQ-341)。録音は PartsPilot の子プロセスが行うが、許可は DriftPilot のものとして扱われる。
         # 日本語の文は packaging/mac/ja.lproj/InfoPlist.strings(上の datas で入れる)
         info_plist={

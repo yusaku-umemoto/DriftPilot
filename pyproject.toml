@@ -9,13 +9,13 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "hier-config>=3.7.1,<4",
-    "ntc-templates",
+    "ntc-templates<10",
     "pyyaml>=6,<7",
-    "textfsm",
+    "textfsm<3",
     # 設定画面が config.toml の決まった行だけを書き換える(コメント・並びを保つ。REQ-93 / ADR-0071 決定3)
     "tomlkit==0.15.2",
     # 更新の署名(Ed25519)の確かめ(ADR-0188 決定4 / REQ-253 §9。Apache-2.0 または BSD-3-Clause)
-    "cryptography>=50",
+    "cryptography>=50,<51",
 ]
 
 [project.scripts]
@@ -25,7 +25,8 @@ driftpilot = "driftpilot.cli:main"
 test = ["pytest", "pytest-xdist"]
 # LLM 解析の既定の接続(REQ-16)と、API キーの OS の保管庫(REQ-34 / ADR-0033)。
 # 入れなくても比較の全機能は動く(LLM 解析は「未実施(理由)」になる。保管庫は「使えない」として飛ばす)
-llm = ["openai>=3.31,<4", "keyring>=25.7,<26"]
+# truststore: OS の証明書の保管庫で TLS を確かめる(llm_analyzer/http_json.py が import する)
+llm = ["openai>=3.31,<4", "keyring>=25.7,<26", "truststore>=0.10.5,<1"]
 # 比較画面。pywebview の HTML で描く画面(ADR-0074 / REQ-103・REQ-107。`driftpilot gui`)。wxPython は REQ-249 で外した(ADR-0185)
 # 入れなくても CLI の全機能は動く(`driftpilot gui` は「pywebview が入っていません」になる)
 gui = ["pywebview>=6.2.1,<7"]

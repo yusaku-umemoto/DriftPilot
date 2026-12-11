@@ -1,6 +1,6 @@
 """利用者が定義した形式 custom-http-json で1回送る接続の実装(ADR-0073 決定5。REQ-101 §3)。
 
-送り方は http_json と同じ(標準ライブラリの urllib・https だけで http は loopback だけ・リダイレクトを断る・
+送り方は http_json と同じ(標準ライブラリの urllib・https か http〔loopback 以外の http は暗号化されない注意を使う側が出す〕・リダイレクトを断る・
 一時的な失敗だけ再試行・キーと応答の本文を例外に入れない)。メソッドは POST、本文は JSON。
 送る見出しは、定義の固定の見出し・選んだ認証の見出し1つだけ(none なら無し)・content-type: application/json。
 本文は定義のひな形に model・prompt・max_output_tokens を差し込んだもの。回答は answer_path の位置の文字列。

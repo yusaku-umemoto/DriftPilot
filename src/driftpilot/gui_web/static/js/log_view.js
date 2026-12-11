@@ -327,7 +327,7 @@ async function reload() {
 // --- 出力（選んでいる区間の行だけ） ---
 
 async function loadOutput() {
-  const result = await call("output");
+  const result = await call("output", 0);
   if (!result.ok) {
     text(statusMain, result.message);
     return;
@@ -336,7 +336,42 @@ async function loadOutput() {
     return; // 遅れて届いた古い出力
   }
   outputRevision = result.output.revision;
-  drawOutput(result.output);
+  const total = result.output.total ?? result.output.lines.length;
+  drawOutput(result.output, total > result.output.lines.length);
+  await loadMoreOutput(total);
+}
+
+// 行が多い区間は Python が OUTPUT_PAGE 行ずつ渡す。最初の 1 ページを描いたあと、続きを順に求めて足す
+// （区間を選び直したら、描き直しで paintToken が進むので止める）。全部そろったらコピーを使えるようにし、探し直す
+async function loadMoreOutput(total) {
+  const token = paintToken;
+  if (output.lines.length >= total) {
+    return;
+  }
+  while (output.lines.length < total) {
+    const result = await call("output", output.lines.length);
+    if (token !== paintToken) {
+      return;
+    }
+    if (!result.ok) {
+      text(statusMain, result.message);
+      return;
+    }
+    if (result.output.revision !== outputRevision || result.output.lines.length === 0) {
+      break;
+    }
+    const painted = rendered === output.lines.length;
+    for (const line of result.output.lines) {
+      output.lines.push(line);
+    }
+    if (painted) {
+      paintMore(token, CHUNK);
+    }
+  }
+  $("copy-output").disabled = output.lines.length === 0;
+  $("copy-with-command").disabled = output.lines.length === 0;
+  sizeOutputTable(output.lines);
+  runFind(false);
 }
 
 // 文字の幅（等幅の文字数）。Tab は次の TAB_WIDTH の倍数まで進む。全角の文字は 2 文字分として見積もる。
@@ -558,7 +593,8 @@ function elementFor(index) {
   return offset === 1 && index === 0 ? (promptEl ?? undefined) : rowEls[index - offset];
 }
 
-function drawOutput(next) {
+// more は続きのページがあるとき（そろうまで「コピー」は押せない）
+function drawOutput(next, more = false) {
   output = next;
   paintToken += 1;
   rendered = 0;
@@ -568,8 +604,8 @@ function drawOutput(next) {
   $("output-wrap").scrollTop = 0;
   $("output-wrap").scrollLeft = 0;
   sizeOutputTable(next.lines);
-  $("copy-output").disabled = next.lines.length === 0;
-  $("copy-with-command").disabled = next.lines.length === 0;
+  $("copy-output").disabled = next.lines.length === 0 || more;
+  $("copy-with-command").disabled = next.lines.length === 0 || more;
   runFind(false); // 探す文字は変えず、今の区間の行で探し直す（描く前に当たりを作る）
   if (bodyOffset() === 1) {
     promptEl = promptRowFor(); // 表の 1 行目。本文の行は paintMore がこの後ろに足す

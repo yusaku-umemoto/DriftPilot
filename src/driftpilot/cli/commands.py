@@ -11,6 +11,7 @@ LLM 解析(--llm / --llm-dry-run)は、ここで設定とキーを読んで clie
 
 import argparse
 import dataclasses
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,7 +43,9 @@ from driftpilot.messages import (
     cli_api_error_line,
     cli_err_all_segments_conflict,
     cli_err_cannot_write,
+    cli_err_output_exists,
     cli_err_platform_rejected,
+    cli_err_unknown_config_platform,
     common_env_ignored_note,
     compare_llm_confirm_hint,
     gui_web_unavailable,
@@ -56,16 +59,19 @@ from driftpilot.messages import (
     user_prompt_template_ignored,
     version_line,
     workdir_api_key_ignored,
+    plain_http_warning,
+    workdir_destination,
     workdir_limits_ignored,
     workdir_model_ignored,
 )
 from driftpilot.cli.output import open_machine_file, write_machine
-from driftpilot.cli.render import pair_label, to_json, to_json_all, to_text, to_text_all
+from driftpilot.cli.render import pair_label, to_json, to_json_all, to_text, to_text_all, visible
 from driftpilot.config_parser import flat_docs
 from driftpilot.config_parser.pattern_docs import render_json, render_markdown
-from driftpilot.config_parser.platforms import CONFIG_PLATFORMS
+from driftpilot.config_parser.platforms import CONFIG_PLATFORM_NAMES, CONFIG_PLATFORMS
 from driftpilot.batch_io import ResultsWriteError, multi_filename, pair_record, write_records
 from driftpilot.core import (
+    AUTO_PLATFORM,
     DEFAULT_MAX_TOTAL_DIFFS,
     CompareError,
     CompareOutcome,
@@ -97,6 +103,7 @@ from driftpilot.llm_settings import (
     LlmSettings,
     SettingsError,
     load_settings,
+    plain_http_destination,
     premise_problem,
     with_cli_limits,
 )
@@ -186,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     pat = sub.add_parser("patterns", help=_H["patterns.help"])
     pat.add_argument("--format", choices=["markdown", "json"], default="markdown", help=_H["format_markdown"])
     pat.add_argument("--output", metavar="PATH", help=_H["output"])
+    pat.add_argument("--force", action="store_true", help=_H["force"])
     pat.add_argument("--platform", choices=CONFIG_PLATFORMS, help=_H["patterns.platform"])
     cov = sub.add_parser("coverage", help=_H["coverage.help"])
     cov.add_argument("paths", nargs="+", metavar="PATH", help=_H["coverage.paths"])
@@ -214,9 +222,11 @@ def build_parser() -> argparse.ArgumentParser:
     scmd = sub.add_parser("show-commands", help=_H["show_commands.help"])
     scmd.add_argument("--format", choices=["markdown", "json"], default="markdown", help=_H["format_markdown"])
     scmd.add_argument("--output", metavar="PATH", help=_H["output"])
+    scmd.add_argument("--force", action="store_true", help=_H["force"])
     mpat = sub.add_parser("mask-patterns", help=_H["mask_patterns.help"])
     mpat.add_argument("--format", choices=["markdown", "json"], default="markdown", help=_H["format_markdown"])
     mpat.add_argument("--output", metavar="PATH", help=_H["output"])
+    mpat.add_argument("--force", action="store_true", help=_H["force"])
     mcov = sub.add_parser("mask-coverage", help=_H["mask_coverage.help"])
     mcov.add_argument("paths", nargs="+", metavar="PATH", help=_H["mask_coverage.paths"])
     mcov.add_argument("--format", choices=["text", "json"], default="text", help=_H["format_text"])
@@ -287,6 +297,9 @@ def _run_mask_coverage(args: argparse.Namespace) -> int:
 
 def _write_output(args: argparse.Namespace, text: str) -> int:
     if args.output:
+        # 既にあるファイルは、--force が無ければ上書きしない(compare・batch の --output と同じ決まり)。--force なら今までどおり上書き
+        if not args.force and os.path.lexists(args.output):
+            raise CliError(cli_err_output_exists(args.output))
         try:
             with open_machine_file(args.output, "w") as fh:
                 fh.write(text)
@@ -344,6 +357,16 @@ def _run_coverage_show(args: argparse.Namespace) -> int:
 
 def _request(args: argparse.Namespace) -> CompareRequest:
     """引数とファイルから core への要求を組み立てる。ファイルの読み込みはここまで。"""
+    platform = args.platform
+    if (
+        args.kind == "config"
+        and platform
+        and not args.show_command
+        and platform != AUTO_PLATFORM
+        and platform not in CONFIG_PLATFORM_NAMES
+    ):
+        # 知らない名前に「--platform と --show-command の両方を指定」と出すと、直し方が逆になる(core の文より先に出す)
+        raise CliError(cli_err_unknown_config_platform(platform, sorted(CONFIG_PLATFORM_NAMES)))
     rules = _load_rules(args.rules) if args.rules else None
     return CompareRequest(
         before=_side(args.before),
@@ -447,6 +470,7 @@ def load_llm_settings(
     profile は --llm-profile、prompt_profile は --llm-prompt-profile の名前。読めない・無い名前は CliError
     (「エラー: …」で 2。送らない。無い指示文の名前で別の文に切り替えない。ADR-0079 決定2)。
     read_prompt=False(llm-check)は指示文のファイルを読まない(接続テストの文は変えないため)。
+    送り先が暗号化されない http なら、注意の 1 行を標準エラーに出す(llm-check も。ADR-0073 の追記 2026-12-09)。
     """
     try:
         settings = load_settings(profile=profile, prompt_profile=prompt_profile, read_prompt=read_prompt)
@@ -454,6 +478,12 @@ def load_llm_settings(
         raise CliError(str(exc)) from exc
     if settings.ignored_workdir_api_key:
         print(workdir_api_key_ignored(Path(WORKDIR_CONFIG).absolute()), file=sys.stderr)
+    if read_prompt and settings.base_url_source == "workdir" and settings.base_url:
+        # 送り先の接続先が作業フォルダの設定の値。送る前に送り先と出どころを出す(ADR-0035 の追記 2026-12-09。llm-check は今の表示のまま)
+        print(workdir_destination(settings.base_url, Path(WORKDIR_CONFIG).absolute()), file=sys.stderr)
+    if (plain := plain_http_destination(settings)) is not None:
+        # 送り先が暗号化されない http(https でも loopback でもない)。送らずに止めはせず、注意の 1 行だけ出す(ADR-0073 の追記 2026-12-09)
+        print(plain_http_warning(plain), file=sys.stderr)
     if settings.ignored_workdir_model:
         print(workdir_model_ignored(settings.profile_name), file=sys.stderr)
     if settings.common_env_ignored:
@@ -723,8 +753,67 @@ def _run(args: argparse.Namespace) -> int:
     return _run_compare(args)
 
 
+EXIT_INTERRUPTED = 130  # Ctrl+C(シェルの決まり。128 + SIGINT)
+
+
+def _prepare_streams() -> None:
+    """人向けの出力で、コンソールの文字コードで表せない文字があっても全部が止まらないようにする(ADR-0023 決定2は保つ)。
+
+    encoding は変えず、表せない文字だけ `\\u3042` のような表記にする。reconfigure が無い・標準出力が無いときは何もしない。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="backslashreplace")
+        except (ValueError, OSError, TypeError):
+            pass
+
+
+def _silence_stdout() -> None:
+    """閉じられたパイプへ書いて失敗したとき、終了時の flush でもう一度失敗しないよう標準出力を devnull に付け替える。"""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _report_internal(exc: BaseException, argv: list[str] | None) -> int:
+    """想定外の例外。型の名前だけを標準エラーに出して 2(中身は入れない)。pilot-call は error の 1 行も標準出力に書く。"""
+    name = type(exc).__name__
+    words = sys.argv[1:] if argv is None else argv
+    try:
+        from driftpilot.cli import pilot_call
+
+        if pilot_call.is_pilot_call_argv(words):
+            return pilot_call._fail("internal_error", pilot_call._M["internal_error"].format(error_type=name), "")
+    except Exception:  # noqa: BLE001 — ここでも落ちたら下の 1 行だけにする
+        pass
+    print(f"{CLI_ERROR_PREFIX}{name}", file=sys.stderr)
+    return EXIT_ERROR
+
+
 def main(argv: list[str] | None = None) -> int:
-    """比較を実行して終了コード(差分なし 0 / 差分あり 1 / エラー 2 / 選択待ち 3)を返す。"""
+    """比較を実行して終了コード(差分なし 0 / 差分あり 1 / エラー 2 / 選択待ち 3)を返す。
+
+    想定外の例外は、型の名前だけを標準エラーに出して 2(traceback で 1=差分あり と取り違えさせない)。
+    閉じられたパイプへの書き込みは黙って 2、Ctrl+C は 130。
+    """
+    _prepare_streams()
+    try:
+        return _main(argv)
+    except BrokenPipeError:
+        _silence_stdout()
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+    except Exception as exc:  # noqa: BLE001 — 想定外の例外の最後の受け皿
+        return _report_internal(exc, argv)
+
+
+def _main(argv: list[str] | None) -> int:
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
@@ -739,5 +828,5 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except (CliError, ValueError) as exc:
-        print(f"{CLI_ERROR_PREFIX}{exc}", file=sys.stderr)
+        print(f"{CLI_ERROR_PREFIX}{visible(str(exc))}", file=sys.stderr)
         return EXIT_ERROR

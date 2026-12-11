@@ -216,6 +216,8 @@ def save_caution() -> str:
 
 # duplicate_line の detail["item"] の表示名(AOS-Switch のポートの食い違い。REQ-334)
 _CONFLICT_ITEM = {"untagged_vlan": "untagged の VLAN", "channel_group": "束ねる先（trunk）"}
+# インターフェースの塊の中で 2 回書かれた項目(2026-12-09 のバグの調べの直し)
+_CONFLICT_ITEM.update({"ip_address": "IP アドレス（secondary でないもの）", "vrf": "VRF", "channel-group": "束ねる先（channel-group）"})
 
 
 # くっついたコマンドの知らせで、残ったコマンドを画面の文に出す最大の字数(これを超えたら先頭だけ出して「…」を付ける。ADR-0263 決定3)
@@ -283,11 +285,24 @@ def warning_message(w: SafetyWarning) -> str:
         return f"{_SIDE_LABEL[w.side or 'before']}: {_hint_text(d['kind'], d['count'], d.get('width'), d.get('form'))}"
     if w.kind == "platform_auto":
         return _platform_auto_message(w)
+    if w.kind == "interface_alias":
+        # 2026-12-09 のバグの調べの直し。出すのはインターフェースの名前だけ(先頭の 3 組まで)
+        pairs = w.detail["pairs"]
+        shown = "、".join(f"{short} と {full}" for short, full in pairs[:3]) + (" ほか" if len(pairs) > 3 else "")
+        return (
+            f"{_SIDE_LABEL[w.side or 'before']}のインターフェースの名前が Cisco の決まった短縮だったので、もう片方の正式な名前と"
+            f"同じインターフェースとして比べました（{shown}。{w.detail['count']} 組）。"
+        )
     if w.kind == "raw_ignored_many":
         d = w.detail
         return (
             f"{_SIDE_LABEL[w.side or 'before']}の行の半分を超える {d['ignored']} 行を、単純比較の設定で無視しています"
             f"（{d['lines']} 行のうち）。無視する行の式を確かめてください。"
+        )
+    if "unexplained_lines" in w.detail:
+        return (
+            f"ツリーの差分のうち {w.detail['unexplained_lines']} 行が、構造化比較の差分に見当たりません。"
+            "構造化比較で読めていない設定の変更があるかもしれません。単純比較で確かめてください。"
         )
     return (
         f"ツリーの差分は {w.detail['tree_diff_lines']} 行ありますが、構造化比較の差分は 0 件です。"
@@ -407,6 +422,9 @@ _INPUT_FORM_TEXT = {
 def _input_form_message(w: SafetyWarning) -> str:
     side = _SIDE_LABEL[w.side or "before"]
     kind = w.detail["kind"]
+    if kind == "encoding:utf-16-no-bom":
+        # 案内だけのとき(「BOM の無い UTF-16 のようです。」)と違い、読み直した(ADR-0138 の追記)
+        return f"{side}のファイルは BOM の無い UTF-16 でした。UTF-16 として読み直しました。"
     if kind in _INPUT_FORM_TEXT:
         return f"{side}のファイルは {_INPUT_FORM_TEXT[kind]} でした。"
     return f"{side}の入力の形を直しました({kind})。"
@@ -539,6 +557,10 @@ def unpaired_side_line(side: str, count: int) -> str:
     return f"{UNPAIRED_SIDE_LABEL[side]}: {count} 件"
 
 
+def skipped_os_files_line(count: int) -> str:
+    return f"飛ばした OS のファイル: {count} 件(.DS_Store・Thumbs.db・desktop.ini・._ で始まるもの。比べません)"
+
+
 def pairing_text(pairing: "Pairing") -> str:
     """--pair-by-name の一覧。見出し・件数の行は一括比較画面と同じ関数で作る(REQ-27 §A-2)。"""
     lines = [*pairing_heading(pairing), ""]
@@ -548,6 +570,8 @@ def pairing_text(pairing: "Pairing") -> str:
     for side, names in (("before", pairing.before_only), ("after", pairing.after_only)):
         lines.append(f"  {unpaired_side_line(side, len(names))}")
         lines += [f"    {name}" for name in names]
+    if pairing.skipped_os_files:
+        lines.append(skipped_os_files_line(len(pairing.skipped_os_files)))
     return "\n".join(lines) + "\n"
 
 
@@ -558,6 +582,7 @@ def pairing_summary_lines(pairing: "Pairing") -> list[str]:
         *pairing_heading(pairing),
         paired_count_line(len(pairing.pairs)),
         f"{unpaired_count_line(len(pairing.before_only) + len(pairing.after_only))}({sides})",
+        *([skipped_os_files_line(len(pairing.skipped_os_files))] if pairing.skipped_os_files else []),
     ]
 
 
@@ -730,6 +755,8 @@ _LLM_REASON = {
     "platform_not_sir": "機種に Si-R を指定していますが、中身が別の機種に見えるため、AI に送っていません",
     # 上限の文字数は llm_reason で埋める(読み込むときに llm_analyzer を読まないため。ADR-0158 決定5)
     "full_text_too_long": "全文が上限（{max_full_text_chars} 文字）を超えるので送っていません。チェックを外すと差分だけを送れます",
+    # 全文を付けないときも送る文が上限を超えた(ADR-0259 の追記 2026-12-09)。上限の文字数は llm_reason で埋める
+    "prompt_too_long": "送る文が上限（{max_prompt_chars} 文字）を超えるので送っていません。差分の件数の上限を下げるか、比べる範囲を狭めてください",
     # 毎回付ける前提の文が送れない(ADR-0172 決定4)。どの行かは出さない
     "premise_refused": (
         "毎回付ける前提の文に、伏せる対象か送れない行があるため、AI に送っていません。"
@@ -776,6 +803,9 @@ def llm_reason(llm: LlmAnalysis) -> str:
         # 送ろうとしたときの全文の上限は補足の欄にある。無い古い保存は、そのころの固定の上限(150,000)で断っていた(ADR-0259)
         used = llm.detail.get("max_full_text_chars")
         text = full_text_too_long(used if type(used) is int else LEGACY_MAX_FULL_TEXT_CHARS)
+    if llm.reason == "prompt_too_long":
+        limit = llm.detail.get("max_prompt_chars")
+        text = text.format(max_prompt_chars=f"{limit:,}" if type(limit) is int else "?")
     if _rate_limited(llm):
         # 保存した結果・一括比較の列・CLI の text の欄(秒は保存しないので出さない。ADR-0168 決定4)
         text = f"{LLM_RATE_LIMITED}。しばらく待ってから、もう一度試してください"
@@ -898,7 +928,7 @@ def llm_screen_lines(llm: LlmAnalysis, *, retry_after: int | None = None) -> lis
         lines.append(f"AI 解析: 未実施({llm_rate_limited(retry_after)}(HTTP {RATE_LIMIT_STATUS}))")
     elif llm.status != "done":
         lines.append(f"AI 解析: 未実施({llm_reason(llm)})")
-        if llm.reason == "full_text_too_long":
+        if llm.reason in ("full_text_too_long", "prompt_too_long"):
             # 送る文の長さで送らなかったときも、上限を変えられる場所を 1 行添える(ADR-0259 決定5。CLI・wx・保存には足さない)
             lines.append(PROMPT_LIMIT_SCREEN_HINT)
     if llm.truncated:
@@ -915,6 +945,22 @@ def llm_screen_lines(llm: LlmAnalysis, *, retry_after: int | None = None) -> lis
         lines.append("送信内容: なし(送れる差分がありません。送信していません)")
         lines += llm_unsent_shape_lines(llm)
     return lines
+
+
+def workdir_destination(base_url: str, path: Path) -> str:
+    """送り先の接続先が作業フォルダの設定ファイル(driftpilot.toml)の値のとき、送る前の確認と CLI に出す 1 行(ADR-0035 の追記)。"""
+    return f"送り先の接続先: {base_url}（作業フォルダの設定の値です: {path}）。心当たりが無ければ送らないでください"
+
+
+# 暗号化されない接続先(https でも loopback でもない http。http_json.is_plain_http_url)の注意(ADR-0073 の追記 2026-12-09)。
+# NOTE は設定の窓の保存の知らせに続ける文、MARK は送る前の確認で接続先の後ろに付ける印
+PLAIN_HTTP_NOTE = "この接続先は暗号化されません。伏せ字の後の config と API キーが、ネットワークをそのまま流れます"
+PLAIN_HTTP_MARK = "（暗号化なし）"
+
+
+def plain_http_warning(base_url: str) -> str:
+    """CLI で AI に送るとき(--llm・--llm-dry-run・batch・llm-check)、標準エラーに出す 1 行。"""
+    return f"注意: 接続先 {base_url} は暗号化されません（http）。伏せ字の後の config と API キーが、ネットワークをそのまま流れます"
 
 
 def workdir_api_key_ignored(path: Path) -> str:
@@ -1632,8 +1678,9 @@ _CUSTOM_PROBLEM_MESSAGE = {
     ("url", "empty"): f"{SETTINGS_FIELD_CUSTOM_URL} を入れてください",
     ("url", "fragment"): f"{SETTINGS_FIELD_CUSTOM_URL} に # は書けません",
     ("url", "invalid"): f"{SETTINGS_FIELD_CUSTOM_URL} に空白や ASCII でない文字は書けません",
-    ("url", "scheme"): f"{SETTINGS_FIELD_CUSTOM_URL} は https にしてください（http は localhost だけ）",
+    ("url", "scheme"): f"{SETTINGS_FIELD_CUSTOM_URL} は https か http にしてください",
     ("url", "keylike"): f"{SETTINGS_FIELD_CUSTOM_URL} の問い合わせに、キーらしい名前は書けません。キーは保管庫に保存してください",
+    ("url", "credentials"): f"{SETTINGS_FIELD_CUSTOM_URL} に利用者名やパスワードは書けません。キーは保管庫に保存してください",
     ("auth", "choice"): f"{SETTINGS_FIELD_AUTH}の選択が違います",
     ("headers", "line"): "が 名前: 値 の形ではありません",
     ("headers", "name_empty"): "の名前が空です",
@@ -1757,7 +1804,7 @@ def profile_bundle_unreadable(reason: str) -> str:
 # 手元の CLI を呼ぶ形式(codex-cli・claude-code-cli。REQ-102 §4。pywebview の設定画面だけ)。欄の名前・注記・知らせ
 SETTINGS_FIELD_CLI_PATH = "CLI の場所"
 SETTINGS_BUTTON_CHOOSE_CLI = "選ぶ…"
-SETTINGS_NOTE_CLI_PATH = "空なら PATH から codex（Claude Code CLI は claude）を探します"
+SETTINGS_NOTE_CLI_PATH = "空なら PATH から codex（Claude Code CLI は claude）を探します。Mac では ~/.local/bin・/opt/homebrew/bin・/usr/local/bin も探します"
 SETTINGS_FIELD_TIMEOUT = "時間の上限（秒）"
 SETTINGS_NOTE_CLI_LOGIN = "この形式は CLI のログインを使います。キーは使いません"
 # Codex CLI は利用者の ~/.codex/config.toml を読まない(--ignore-user-config。判断の記録 5)。送る前の確認と設定画面に出す
@@ -1782,7 +1829,7 @@ def env_suffix_taken(name: str) -> str:
 
 
 def cli_timeout_invalid() -> str:
-    return f"{SETTINGS_FIELD_TIMEOUT}は 1 以上の整数にしてください（空なら 60）。保存していません"
+    return f"{SETTINGS_FIELD_TIMEOUT}は 1 以上 86,400 以下の整数にしてください（86,400 秒は 1 日。空なら 60）。保存していません"
 
 
 # CLI の2形式の Thinking の深さの欄(cli_effort。ADR-0157 決定10〜12。pywebview の設定画面だけ)
@@ -2217,12 +2264,19 @@ LLM_PREVIEW_TITLE = "AI に送る内容の確認"
 LLM_PREVIEW_PAYLOAD = "送信内容(マスク後。このあとに答えの書き方の決まり(固定の文)だけを足して送ります):"
 LLM_PREVIEW_SEND = "送信する"
 LLM_PREVIEW_DONT_SEND = "送信しない"
+# 答えた確認が、待っている確認と違う(古い確認への答え)。送らない
+LLM_PREVIEW_CHANGED = "確認が変わりました。送っていません。新しい確認を見て、もう一度選んでください"
 # 送る前の確認で指示を直せる形(REQ-266 / ADR-0193 決定4。pywebview の比較の窓と AI の窓だけ)
 LLM_PREVIEW_INSTRUCTIONS = "指示（直せます）"
 LLM_PREVIEW_DIFF = "差分（伏せた後。直せません）"
 LLM_PREVIEW_FULL = "変更後の全文（伏せた後。直せません）"
 LLM_PREVIEW_RESET = "元に戻す"
 LLM_PREVIEW_EDIT_NOTE = "指示の欄は、この1回だけ直して送れます。差分の欄は直せません。"
+# 送る前の確認の「送る文をすべてコピー」(ADR-0270 決定3)。欄に出していない答えの書き方の決まりも含めてコピーする
+LLM_PREVIEW_COPY = "送る文をすべてコピー"
+LLM_PREVIEW_COPY_DONE = "コピーしました（答えの書き方の決まりも含みます）"
+# 秘密語を伏せずに送るときの、送る前の確認の帯(ADR-0270 決定2)
+LLM_PREVIEW_UNMASKED = "秘密語を伏せずに送ります。パスワードや鍵の値もそのまま AI に届きます"
 DIALOG_CANCEL = "キャンセル"  # pywebview のダイアログの取り消しのボタン(wx は OS の標準のボタン)
 
 
@@ -2730,6 +2784,8 @@ def instruction_too_long(max_chars: int) -> str:
 COMPARE_FULL_TEXT = "差分＋全文を送る"
 # オンの間だけチェックボックスの下に出す短い案内(決定10)
 COMPARE_FULL_TEXT_NOTE = "全文を送ると、伏せられない形の秘密に当たる行が増えます。IP アドレス、ホスト名、説明文はそのまま送ります"
+# 「秘密語を伏せて送る」を外したときの注意(ADR-0270 決定2)
+COMPARE_SEND_UNMASKED_NOTE = "秘密語を伏せずに送ります。パスワードや鍵の値もそのまま AI に届きます。見えない文字のある行と証明書の塊は今までどおり送りません"
 # 追加の質問で全文を作り直したら、番号がずれていた・作れなかった(決定7)
 COMPARE_FULL_TEXT_MISMATCH = "全文を作れませんでした。比較し直してから送ってください"
 # 押せない理由(チェックのすぐ下の注記と title に出す。決定9・ADR-0175 決定2)
@@ -2874,6 +2930,7 @@ GUI_WEB_TEXTS.update(
         "compare.filter.title": COMPARE_FILTER_TITLE,
         # 「差分＋全文を送る」(ADR-0158 / REQ-218)
         "compare.llm.full_text": COMPARE_FULL_TEXT,
+        "compare.llm.send_masked": "秘密語を伏せて送る",
     }
 )
 
@@ -4637,7 +4694,8 @@ CLI_HELP = {
     "main.version": "版を表示して終わる",
     "format_text": "出力形式(既定: text)",
     "format_markdown": "出力形式(既定: markdown)",
-    "output": "標準出力ではなく、このファイルへ UTF-8 で書く",
+    "output": "標準出力ではなく、このファイルへ UTF-8 で書く。既にあるファイルは上書きしない(上書きするときは --force)",
+    "force": "--output のファイルが既にあっても上書きする",
     "compare.help": "2つのファイルを比較する",
     "compare.before": "変更前のファイル",
     "compare.after": "変更後のファイル",
@@ -4671,8 +4729,9 @@ CLI_HELP = {
     "compare.prompt": "端末ログを分けるのに使うプロンプトの文字。自動の見分けより先に使い、変更前と変更後の両方に当てる",
     "compare.rules": (
         "正規化ルールのファイル。省略すると同梱の機種のルールを使う(--platform fortinet の config では、"
-        "ENC の付く値を比較対象外にするルールなど2つが既定で効き、外した件数を結果に出す)。"
-        "この既定を外すには、そのルールを含まないか default_enabled: false にした自分のルールファイルを --rules で渡す"
+        "#conf_file_ver= の行を空にするルールが既定で効く。ENC の付く値は既定で比べる)。"
+        "ENC の付く値を比べないときは --enable-rule fortigate-enc-value --enable-rule fortigate-conf-file-ver を付ける"
+        "(比較対象外として件数を結果に出す)。既定を外すには、そのルールを含まないか default_enabled: false にした自分のルールファイルを --rules で渡す"
     ),
     "compare.enable_rule": "有効にするルール ID(繰り返し可)。指定すると既定で有効なルールは使わず、ここに書いた ID だけを使う",
     "compare.save": "比較結果を JSON で保存する。既存のディレクトリなら名前を自動で付ける。上書きはしない(既定: 保存しない)",
@@ -4812,6 +4871,11 @@ CLI_ERR_LLM_MAX_TOTAL_DIFFS_ALONE = "--llm-max-total-diffs は --all-segments �
 CLI_ERR_LLM_MAX_TOTAL_DIFFS_RANGE = "--llm-max-total-diffs は 1 以上にしてください(無制限の指定はありません)"
 
 
+def cli_err_output_exists(path: str) -> str:
+    """--output のファイルが既にあって、--force も無いときの文。"""
+    return f"--output {path}: 既にあります。上書きしません(上書きするときは --force を付けます)"
+
+
 def cli_err_cannot_write(path: str, reason: str) -> str:
     """出力のファイルを書けなかったときの文。"""
     return f"{path}: 書けません ({reason})"
@@ -4820,6 +4884,14 @@ def cli_err_cannot_write(path: str, reason: str) -> str:
 def cli_err_platform_rejected(platform: str, reason: str) -> str:
     """coverage-show の --platform に使えない名前を渡したときの文。reason は使えない理由。"""
     return f"--platform {platform} は使えません。{reason}"
+
+
+def cli_err_unknown_config_platform(platform: str, names: list[str]) -> str:
+    """config の比較(--kind config)に、config の機種に無い --platform の名前を渡したときの文。"""
+    return (
+        f"--platform {platform} は config の機種の名前ではありません。使える名前: {', '.join(names)}。"
+        "show の出力を比べるときは --kind show と --show-command を一緒に指定してください"
+    )
 
 
 def cli_err_all_segments_conflict(names: list[str]) -> str:
@@ -5083,6 +5155,10 @@ LLMP_ERRORS = {
     "timeout_seconds": "{prefix}timeout_seconds は 1 以上の整数にしてください",
     "cli_effort_not_cli": "{prefix}cli_effort は CLI の形式(codex-cli・claude-code-cli)のときだけ書けます",
     "cli_effort_choice": "{prefix}cli_effort は {choices} にしてください",
+    # 数の上限・モデルの形・接続先の形(調査 2026-12-09)
+    "too_large": "{prefix}{field} は {limit} 以下にしてください",
+    "model_form": "{prefix}model は、英数字で始まり英数字と ._:/@-[] だけの {limit} 文字までにしてください(CLI の形式)",
+    "base_url_scheme": "{prefix}base_url は https か http にしてください",
     # ファイルの欄
     "wire_names_shape": '{where}.wire_names は {{"{token}": "<送る名前>"}} の形にしてください',
     "thinking_param_shape": '{where}.thinking_param は {{"name": <送る名前>, "on": <値>, "off": <値>}} の形にしてください',
@@ -5117,8 +5193,9 @@ LLMP_CUSTOM_PROBLEMS = {
     ("url", "empty"): "url は空でない文字列にしてください",
     ("url", "fragment"): "url に # は書けません",
     ("url", "invalid"): "url は空白や ASCII でない文字を含まない URL にしてください",
-    ("url", "scheme"): "url は https にしてください(http は localhost だけ)",
+    ("url", "scheme"): "url は https か http にしてください",
     ("url", "keylike"): "url の問い合わせにキーらしい名前は書けません(キーは保管庫に保存してください)",
+    ("url", "credentials"): "url に利用者名やパスワードは書けません(キーは保管庫に保存してください)",
     ("headers", "shape"): "headers は、文字列から文字列への表にしてください",
     ("headers", "name_empty"): "headers の名前は空にできません",
     ("headers", "name"): "headers の名前に使えない文字があります",
@@ -5172,6 +5249,8 @@ BUNDLE_ERRORS = {
     "dup_name": "{path}: {label}[{index}].name が重複しています(大文字・小文字は区別しません)",
     "changed": "{source}: 確かめた後に変わりました",
     "names_changed": "{source}: 確かめた後に、今のプロファイルの名前が変わりました",
+    "too_many": "{path}: {name} は {limit} 件までにしてください",
+    "name_form": "{where}.name は {limit} 文字までにし、制御文字や向きを変える文字を入れないでください",
 }
 
 # 設定のファイル(config.toml)の誤り。section は [llm] などの表の名前
@@ -5246,6 +5325,7 @@ UPDATE_TEXTS = {
     "plan_staging_location": "準備のフォルダーの場所",
     "no_new_content": "新しい中身がありません",
     "ditto_failed": "ditto が {code} で終わりました",
+    "manifest_mismatch": "準備のフォルダーの中身が、確かめた時と違います",
     "url_not_api": "GitHub の API でない URL にはつなぎません",
     "redirect_not_https": "https でない転送先には進みません",
 }

@@ -13,11 +13,16 @@
 - subprocess.Popen で動かす(shell は使わない。引数はリスト)。CLI を新しいプロセスのまとまりにして動かし
   (Mac は新しいセッション、Windows は新しいプロセスグループで窓を出さない)、時間切れや途中の例外(Ctrl+C など)では
   まとまりごと止める(npm の入口が本体を別のプロセスで動かすため。判断の記録 2)
+- 動いている CLI と一時フォルダは覚えておき、kill_running() でまとめて止めて消す(窓を閉じた・取り消したとき。atexit でも呼ぶ)
+- モデルの名前は決まった文字だけ(is_cli_model。Windows の .cmd は cmd.exe を通るため)。CLI は PATH の絶対パスのフォルダーだけから探す
 """
 
+import atexit
+import contextlib
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -33,8 +38,16 @@ from driftpilot import i18n
 from driftpilot.llm_analyzer.client import LLMClientUnavailable, LLMConnectionError, LLMError, LLMResponseError
 
 # 利用者に見える文(日本語・英語。REQ-258)。鍵の組は両方で同じ
-_TEXTS_JA = {"default_model": "CLI の既定のモデル", "effort_invalid": "cli_effort の値が使えません"}
-_TEXTS_EN = {"default_model": "CLI default model", "effort_invalid": "The cli_effort value cannot be used"}
+_TEXTS_JA = {
+    "default_model": "CLI の既定のモデル",
+    "effort_invalid": "cli_effort の値が使えません",
+    "model_invalid": "モデルの名前に使えない文字があります",
+}
+_TEXTS_EN = {
+    "default_model": "CLI default model",
+    "effort_invalid": "The cli_effort value cannot be used",
+    "model_invalid": "The model name has characters that cannot be used",
+}
 _T = i18n.choose(_TEXTS_JA, _TEXTS_EN)
 
 CODEX_CLI = "codex-cli"
@@ -51,8 +64,20 @@ CLI_EFFORTS: dict[str, tuple[str, ...]] = {
 }
 # cli_effort があって時間の上限が書かれていないときの上限(秒。ADR-0157 決定11)
 CLI_EFFORT_TIMEOUT_SECONDS = 300
+# 時間の上限に書ける最も大きな値(秒。1 日)。これより大きい値は OS の待ちで OverflowError になり得るので受けない
+MAX_CLI_TIMEOUT_SECONDS = 86_400
+# CLI のモデルの名前に使える形(英数字で始まり、英数字と ._:/@-[] だけ。長さは 200 文字まで)。
+# Windows の npm の入口(.cmd)は cmd.exe を通るので、" & | < > ^ % などを引数に入れない(claude-opus-4-5・
+# gpt-5.1-codex・us.anthropic.…:0・openai/gpt-oss-20b・sonnet[1m] などは通る)
+CLI_MODEL_MAX_CHARS = 200
+_CLI_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\-\[\]]*")
+# kill_running で止めた後、終わるのを待つ秒
+KILL_WAIT_SECONDS = 5
 # 届いたところから読むとき、行が来ない間に中止を見る間隔(秒)
 STREAM_POLL_SECONDS = 0.2
+
+# Mac で PATH の後ろに足す、CLI がよく入っている場所(ADR-0267 決定1)。~ は CLI に渡す環境の HOME
+MAC_CLI_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")
 
 # Windows の作り方の印(Windows 以外の subprocess には無いので値で持つ)
 CREATE_NO_WINDOW = 0x08000000
@@ -60,6 +85,7 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 # テストで差し替える
 _IS_WINDOWS = sys.platform.startswith("win")
+_IS_MAC = sys.platform == "darwin"
 _popen = subprocess.Popen
 _monotonic = time.monotonic
 
@@ -120,8 +146,19 @@ class CliSpec:
     stream_args: BuildArgs | None = None
 
 
+def is_cli_model(model: object) -> bool:
+    """CLI に渡せるモデルの名前か(英数字で始まり、英数字と ._:/@-[] だけ、CLI_MODEL_MAX_CHARS 文字まで)。"""
+    return (
+        isinstance(model, str) and len(model) <= CLI_MODEL_MAX_CHARS and _CLI_MODEL.fullmatch(model) is not None
+    )
+
+
 def _model_args(model: str | None) -> list[str]:
-    return ["--model", model] if model else []
+    if not model:
+        return []
+    if not is_cli_model(model):  # 最後の守り(設定の読み込み・取り込みでも断る)。値は文に入れない
+        raise ValueError(_T["model_invalid"])
+    return ["--model", model]
 
 
 def _effort_args(kind: str, effort: str | None) -> list[str]:
@@ -205,11 +242,117 @@ CLI_SPECS: dict[str, CliSpec] = {
 }
 
 
+def with_mac_dirs(env: Mapping[str, str]) -> dict[str, str]:
+    """Mac なら、PATH の後ろに MAC_CLI_DIRS を足した環境(ADR-0267 決定1)。PATH に元からある場所の順は変えない。
+
+    Finder や Dock から開いたアプリの PATH には、ターミナルで使える場所が入らない。CLI を探すのにも、CLI に渡すのにも使う
+    (npm で入れた CLI は、同じ場所の node を PATH から探す)。HOME が無い・絶対パスでないときは ~ の場所を足さない。
+    """
+    result = dict(env)
+    if not _IS_MAC or "PATH" not in result:
+        return result
+    home = result.get("HOME") or "~"  # 無ければ ~ のまま残り、下の絶対パスの確かめで外れる
+    dirs = [d.replace("~", home, 1) for d in MAC_CLI_DIRS]
+    now = result["PATH"].split(os.pathsep) if result["PATH"] else []
+    result["PATH"] = os.pathsep.join([*now, *(d for d in dirs if os.path.isabs(d) and d not in now)])
+    return result
+
+
 def find_cli(kind: str, cli_path: str | None, env: Mapping[str, str]) -> str | None:
-    """CLI のプログラムの絶対パス。cli_path が無ければ、env の PATH から探す(Windows の .cmd などは shutil.which に任せる)。"""
-    search = next((value for name, value in env.items() if name.upper() == "PATH"), None)
-    found = shutil.which(cli_path if cli_path else CLI_SPECS[kind].program, path=search)
-    return None if found is None else os.path.abspath(found)
+    """CLI のプログラムの絶対パス。見つからない・使えない形なら None。
+
+    - cli_path にフォルダーの部分があれば、絶対パスのときだけそこを見る(相対パスは今のフォルダー次第で別の物が動くので断る)
+    - 名前だけ(cli_path が無いときは CLI の名前)なら、env の PATH のうち絶対パスのフォルダーだけを順に探す。
+      空の項目・. などの相対の項目は飛ばす。Windows の shutil.which は名前だけを渡すと今のフォルダーを先に探すので、
+      いつも「フォルダー + 名前」を渡す(フォルダーの部分があれば、そこだけを見る。PATHEXT の .cmd なども shutil.which が足す)
+    """
+    name = cli_path if cli_path else CLI_SPECS[kind].program
+    if os.path.dirname(name):
+        if not os.path.isabs(name):
+            return None
+        found = shutil.which(name)
+        return None if found is None else os.path.abspath(found)
+    search = next((value for key, value in env.items() if key.upper() == "PATH"), None)
+    # env に PATH が無ければ、今までの shutil.which(path=None) と同じに今の環境の探す場所(os.get_exec_path)
+    folders = os.get_exec_path() if search is None else search.split(os.pathsep)
+    for folder in folders:
+        if not folder or not os.path.isabs(folder):
+            continue
+        found = shutil.which(os.path.join(folder, name))
+        if found is not None:
+            return os.path.abspath(found)
+    return None
+
+
+class _Running:
+    """動いている CLI の1つ(kill_running が止めるため)。killed は kill_running が止めたか。"""
+
+    def __init__(self, process: subprocess.Popen, env: Mapping[str, str]) -> None:
+        self.process = process
+        self.env = env
+        self.killed = False
+
+
+_running_lock = threading.Lock()
+_running: set[_Running] = set()
+_work_dirs: set[tempfile.TemporaryDirectory] = set()
+
+
+@contextlib.contextmanager
+def _work_dir():
+    """毎回の一時フォルダ。kill_running が後始末できるように、使っている間は覚えておく。"""
+    tmp = tempfile.TemporaryDirectory(prefix="driftpilot-cli-", ignore_cleanup_errors=True)
+    with _running_lock:
+        _work_dirs.add(tmp)
+    try:
+        yield Path(tmp.name)
+    finally:
+        with _running_lock:
+            _work_dirs.discard(tmp)
+        tmp.cleanup()
+
+
+def _register(process: subprocess.Popen, env: Mapping[str, str]) -> _Running:
+    run = _Running(process, env)
+    with _running_lock:
+        _running.add(run)
+    return run
+
+
+def _unregister(run: _Running) -> None:
+    with _running_lock:
+        _running.discard(run)
+
+
+def kill_running() -> int:
+    """動いている CLI を全部、子のプロセスごと止め、一時フォルダを消す。止めた数を返す。
+
+    窓を閉じたとき・取り消したときに呼ぶ口(atexit でも呼ぶ)。止められた送信は LLMConnectionError で終わり、
+    届く前の失敗でも ask で呼び直さない。例外は外へ出さない。
+    """
+    with _running_lock:
+        targets = list(_running)
+        dirs = list(_work_dirs)
+    for run in targets:
+        run.killed = True
+        try:
+            _kill_tree(run.process, run.env)
+        except Exception:  # noqa: BLE001 - 止める途中の失敗で、ほかの CLI を止めるのをやめない
+            pass
+    for run in targets:
+        try:
+            run.process.wait(timeout=KILL_WAIT_SECONDS)
+        except Exception:  # noqa: BLE001
+            pass
+    for tmp in dirs:
+        try:
+            tmp.cleanup()
+        except Exception:  # noqa: BLE001
+            pass
+    return len(targets)
+
+
+atexit.register(kill_running)
 
 
 def _spawn_options() -> dict[str, object]:
@@ -338,7 +481,8 @@ class _Seen:
 class CliClient:
     """手元の CLI に文を渡し、回答の本文を返す。キーは持たない。
 
-    env は CLI に渡す環境変数(入口がキーの環境変数を除いて作る。llm_settings.cli_env)。CLI を探す PATH もここから取る。
+    env は CLI に渡す環境変数(入口がキーの環境変数を除いて作る。llm_settings.cli_env)。CLI を探す PATH もここから取る
+    (Mac では、よくある場所を後ろに足す。with_mac_dirs)。
     api_key・base_url は build_request の呼び方に合わせて受け取るだけ(持たない・使わない)。
     作るときに CLI の場所を決め、見つからなければ LLMClientUnavailable(比較は完走し、理由が cli_not_found になる)。
     """
@@ -361,10 +505,11 @@ class CliClient:
             raise ValueError(_T["effort_invalid"])
         self._spec = CLI_SPECS[kind]
         self._kind = kind
-        self._env = dict(env)
+        self._env = with_mac_dirs(env)
         self._model = model or None
         self._effort = effort
-        self._timeout = timeout_seconds
+        # 設定の読み込みでも上限を見るが、ここでも 1 日に抑える(大きすぎる値で OS の待ちが OverflowError にならないように)
+        self._timeout = min(timeout_seconds, MAX_CLI_TIMEOUT_SECONDS)
         program = find_cli(kind, cli_path, self._env)
         if program is None:
             raise LLMClientUnavailable()
@@ -379,8 +524,7 @@ class CliClient:
 
     def ask(self, prompt: str) -> str:
         data = prompt.encode("utf-8")
-        with tempfile.TemporaryDirectory(prefix="driftpilot-cli-", ignore_cleanup_errors=True) as tmp:
-            work = Path(tmp)
+        with _work_dir() as work:
             answer_file = work / ANSWER_FILE
             argv = [self._program, *self._spec.build_args(work, answer_file, self._model, self._effort)]
             answer, failure = self._run(argv, work, data, answer_file)
@@ -409,8 +553,7 @@ class CliClient:
             return self.ask(prompt)
         data = prompt.encode("utf-8")
         seen = _Seen(on_delta, on_thinking)
-        with tempfile.TemporaryDirectory(prefix="driftpilot-cli-", ignore_cleanup_errors=True) as tmp:
-            work = Path(tmp)
+        with _work_dir() as work:
             argv = [self._program, *stream_args(work, work / ANSWER_FILE, self._model, self._effort)]
             answer, failure = self._run_stream(argv, work, data, seen)
         if isinstance(failure, LLMResponseError) and not seen.received:
@@ -436,6 +579,18 @@ class CliClient:
             process = None  # 見つからない・動かす権限が無い・形式が違う
         if process is None:
             return None, LLMClientUnavailable()
+        run = _register(process, self._env)
+        try:
+            answer, failure = self._watch_stream(process, data, on_delta)
+        finally:
+            _unregister(run)
+        if run.killed:  # kill_running で止めた(呼び直さない)
+            return None, LLMConnectionError()
+        return answer, failure
+
+    def _watch_stream(
+        self, process: subprocess.Popen, data: bytes, on_delta: "_Seen"
+    ) -> tuple[str | None, LLMError | None]:
         lines: queue.Queue[bytes | None] = queue.Queue()
         # 標準入力と標準出力はそれぞれのスレッドが持ち、終わったら閉じる(主のスレッドは止めて待つだけ)
         threading.Thread(target=_feed, args=(process.stdin, data), daemon=True).start()
@@ -506,15 +661,22 @@ class CliClient:
             process = None  # 見つからない・動かす権限が無い・形式が違う
         if process is None:
             return None, LLMClientUnavailable()
+        run = _register(process, self._env)
         timed_out = False
         try:
             stdout, _ = _communicate(process, data, self._timeout)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OverflowError):  # OverflowError: 待つ秒が OS の受けられる値より大きい
             timed_out = True
             stdout = None
         except BaseException:
             _stop(process, self._env)  # Ctrl+C などでも CLI を残さない
             raise
+        finally:
+            _unregister(run)
+        if run.killed:  # kill_running で止めた
+            if timed_out:
+                _stop(process, self._env)
+            return None, LLMConnectionError()
         if timed_out:
             _stop(process, self._env)
             return None, LLMConnectionError()

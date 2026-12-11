@@ -9,7 +9,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 
 from driftpilot.core import BatchProgress, BatchSummary, CompareRequest, Job, JobResult, LlmRequest, run_batch
-from driftpilot.screen_model.worker import Post
+from driftpilot.screen_model.worker import Post, deliver
 
 
 class BatchWorker:
@@ -70,6 +70,7 @@ class BatchWorker:
                 approved=self.approved,
             )
         except Exception as exc:  # noqa: BLE001 - スレッドの中で消さずに画面へ返す
-            self._post(self._on_failed, exc)
+            deliver(self._post, self._on_failed, exc, None)
         else:
-            self._post(self._on_done, summary)
+            # 完了の処理が想定外の例外を出したら、失敗の処理で知らせ直す(門を持ったまま止まらない。B26)
+            deliver(self._post, self._on_done, summary, self._on_failed)

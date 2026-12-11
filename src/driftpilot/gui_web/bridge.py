@@ -7,11 +7,15 @@
 
 pywebview は読まない(画面を開かずにテストする)。表示部品の名前は、読み込み済みの webview からだけ取る。
 pywebview は js_api の _ で始まらない属性をたどって画面に出すので、内部の属性とメソッドは _ で始める。
+ただし pywebview 6.2.1 は、画面からの呼び出しの名前の _ を確かめず、点でつないだ名前もたどる(util.js_bridge_call)。
+そこで窓に渡す js_api は、public_api で公開のメソッドだけを持つ入れ物に包む(create_window_with_public_api)。
 """
 
+import inspect
 import json
 import platform
 import sys
+import types
 from collections.abc import Callable
 from typing import Any
 
@@ -59,6 +63,72 @@ class Api:
         if not isinstance(keys, list) or not all(isinstance(key, str) and key in GUI_WEB_TEXTS for key in keys):
             return _failure(gui_web_unknown_text())
         return {"ok": True, "messages": {key: GUI_WEB_TEXTS[key] for key in keys}}
+
+
+class PublicApi:
+    """public_api が返す入れ物の元の型。属性を持たない(__slots__ が空。__dict__ も __weakref__ も無い)。"""
+
+    __slots__ = ()
+
+
+def _forwarder(name: str, target: Callable[..., Any]) -> Callable[..., Any]:
+    """target(束縛メソッド)を呼ぶだけの関数。点の名前でたどっても内部へ届かない形にする。
+
+    - target は関数の closure の中だけに持つ(__closure__ は tuple で、getattr では中身へ進めない)
+    - __globals__・__builtins__ は、この関数だけの空に近い dict(モジュールの dict を見せない)
+    - __wrapped__ は付けない(functools.wraps を使わない)
+    """
+
+    def make(target: Callable[..., Any]) -> Callable[..., Any]:
+        def call(*args):  # type: ignore[no-untyped-def]  # 注記を付けない(__annotate__ を作らない)
+            return target(*args)
+
+        return call
+
+    template = make(target)
+    func = types.FunctionType(template.__code__, {"__builtins__": {}}, name, None, template.__closure__)
+    func.__qualname__ = name
+    return func
+
+
+def public_api(api: Any) -> PublicApi:
+    """api の公開のメソッド(_ で始まらない、メソッドか関数の属性)だけを持つ入れ物を返す。
+
+    pywebview は dir() で関数を並べて画面にスタブを作る(util.inject_pywebview の get_functions)ので、
+    入れ物でも今までどおり全部の公開メソッドが画面から呼べる。入れ物から元の api・_window などへはたどれない。
+    """
+    if isinstance(api, PublicApi):
+        return api
+    methods: dict[str, Any] = {"__slots__": ()}
+    for name in dir(api):
+        if name.startswith("_"):
+            continue
+        attr = getattr(api, name)
+        if not getattr(attr, "_serializable", True):
+            continue
+        if inspect.ismethod(attr) or inspect.isfunction(attr):
+            methods[name] = staticmethod(_forwarder(name, attr))
+    return type("PublicApi", (PublicApi,), methods)()
+
+
+def original_api(container: PublicApi) -> Any:
+    """入れ物の元の api(テストで窓に渡した api を確かめるため)。closure の中から取る。"""
+    for name in dir(container):
+        if not name.startswith("_"):
+            target = getattr(container, name).__closure__[0].cell_contents
+            return getattr(target, "__self__", None)
+    return None
+
+
+def create_window_with_public_api(create_window: Callable[..., Any]) -> Callable[..., Any]:
+    """create_window を包む。js_api があれば public_api で包んでから渡す(B11)。"""
+
+    def create(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("js_api") is not None:
+            kwargs["js_api"] = public_api(kwargs["js_api"])
+        return create_window(*args, **kwargs)
+
+    return create
 
 
 def receive_script(event: dict[str, Any]) -> str:

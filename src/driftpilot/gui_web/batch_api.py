@@ -255,7 +255,7 @@ from driftpilot.screen_model.batch_model import (
     approval_view,
     batch_report,
     declined,
-    effective_base_url,
+    shown_base_url,
     finish,
     folder_guide,
     handed_answer,
@@ -299,6 +299,7 @@ from driftpilot.screen_model.model import (
     plan_llm,
     with_current_premise,
 )
+from driftpilot.screen_model.settings_model import workdir_destination_note
 from driftpilot.screen_model.settings_model import (
     ProfileChoices,
     destination_of,
@@ -588,7 +589,7 @@ class BatchApi(Api):
 
         「内容を確かめる…」の確認は、どう答えても送らない(画面は閉じたら [] と false を渡す)。
         """
-        return self._call(self._answer_approval, checked, yes)
+        return self._call(self._keeping_gate(self._answer_approval), checked, yes)
 
     def rebuild_approval(self, template: Any) -> dict[str, Any]:
         """送信前の確認の「直した指示文で作り直す」(REQ-313)。template は欄の文。
@@ -681,7 +682,7 @@ class BatchApi(Api):
         instruction は指示の欄の文(REQ-313)。None か直す前と同じなら、確認に出した文をそのまま送る。違えば確かめて、
         直した指示＋ファイル名の欄をつないだ文を送る(断ったら送らず門を返す)。
         """
-        return self._call(self._answer_pair_ai, number, yes, instruction)
+        return self._call(self._keeping_gate(self._answer_pair_ai), number, yes, instruction)
 
     def result(self) -> dict[str, Any]:
         """1 つの表の行(組の順)と、対にならなかったファイルの行。"""
@@ -908,10 +909,12 @@ class BatchApi(Api):
             number, _preview, shown, _summary = self._approval
             # 「内容を確かめる…」はボタンが 1 つの確認(送るボタンもチェックの列も出さない。保存はできる)
             check_only = self._ai_action == AI_CHECK
+            # 接続先が作業フォルダの設定の値なら、送り先と「作業フォルダの設定の値です」を要約の後ろに必ず出す(ADR-0035 の追記)
+            workdir = workdir_destination_note(self._settings) if self._settings is not None else None
             approval = {
                 "id": number,
                 "title": BATCH_APPROVAL_TITLE,
-                "summary": "\n".join(shown.summary),
+                "summary": "\n".join([*shown.summary, *([workdir] if workdir is not None else [])]),
                 "limits": "\n".join(shown.limits) if shown.limits else None,
                 "rows_title": BATCH_APPROVAL_ROWS,
                 "columns": [BATCH_APPROVAL_COL_JOB, BATCH_APPROVAL_COL_SENT, BATCH_APPROVAL_COL_MASKED, BATCH_APPROVAL_COL_UNSENT],
@@ -1491,25 +1494,102 @@ class BatchApi(Api):
     def _start(self, jobs: list[Job], llm: LlmRequest | None, approved: dict[str, str] | None, stage: str) -> bool:
         """ロックの中で呼ぶ。門を取れたら一括比較を始めて True。"""
         assert self._prepared is not None and self._edit is not None
+        held_before = self._session.owner is self
         if not self._session.acquire(self):
             return False  # 比較の画面が走っている
-        self._late_notice = None
-        self._progress = [0, max(len(jobs), 1)]
-        self._worker = BatchWorker(
-            jobs,
-            # 機種が自動の組は auto のまま本体へ渡す(判定は run_compare が 1 回。AI の 1 段目と 2 段目も同じ。判断の記録 1)
-            prepare=batch_edit.prepare_with_auto(self._prepared.prepare(), self._edit.auto_platform),
-            llm=llm,
-            approved=approved,
-            post=self._post,
-            on_progress=self._on_progress,
-            on_result=lambda result: self._on_result(stage, result),
-            on_done=lambda summary: self._on_stage_done(stage, summary),
-            on_failed=self._on_failed,
-            runner=self._runner,
-        )
-        self._worker.start()
+        try:
+            self._late_notice = None
+            self._progress = [0, max(len(jobs), 1)]
+            this: list[BatchWorker] = []  # このワーカー(後始末で、今のワーカーかを見分ける)
+
+            def guarded(callback: Callable[[Any], None]) -> Callable[[Any], None]:
+                def call(value: Any) -> None:
+                    try:
+                        callback(value)
+                    except Exception as exc:  # noqa: BLE001 - 想定外の例外でも、門を持ったまま止まらないよう後始末する(B26)
+                        self._recover_gate(this[0] if this else None, exc)
+
+                return call
+
+            self._worker = BatchWorker(
+                jobs,
+                # 機種が自動の組は auto のまま本体へ渡す(判定は run_compare が 1 回。AI の 1 段目と 2 段目も同じ。判断の記録 1)
+                prepare=batch_edit.prepare_with_auto(self._prepared.prepare(), self._edit.auto_platform),
+                llm=llm,
+                approved=approved,
+                post=self._post,
+                on_progress=self._on_progress,
+                on_result=lambda result: self._on_result(stage, result),
+                on_done=guarded(lambda summary: self._on_stage_done(stage, summary)),
+                on_failed=guarded(self._on_failed),
+                runner=self._runner,
+            )
+            this.append(self._worker)
+            self._worker.start()
+        except BaseException:
+            # 門を取った後、ワーカーを始める前に想定外の例外が出た。門を持ったまま止まらないよう、返してから上へ渡す
+            # (確認の後の 2 段目など、前から門を持っていたときは呼ぶ側の後始末(_recover_gate)が返す)
+            self._worker = None
+            if not held_before:
+                self._session.release(self)
+            raise
         return True
+
+    def _gate_in_use(self) -> bool:
+        """ロックの中で呼ぶ。この窓が門を持っているべき処理があるか(走っているワーカー・送信前の確認・組の案の確認と送信)。"""
+        return (
+            self._worker is not None
+            or self._approval is not None
+            or self._pair_ai is not None
+            or self._pair_asking is not None
+        )
+
+    def _keeping_gate(self, func: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+        """確認の答えの処理を包む。想定外の例外が出たら、門を返す後始末(_recover_gate)をしてから上へ渡す(画面は失敗の文を受け取る)。"""
+
+        def run(*args: Any) -> dict[str, Any]:
+            try:
+                return func(*args)
+            except _BadRequest:
+                raise
+            except Exception as exc:
+                self._recover_gate(None, exc)
+                raise
+
+        return run
+
+    def _recover_gate(self, worker: BatchWorker | None, exc: BaseException) -> None:
+        """完了・失敗の処理や確認の答えの処理で、想定外の例外が出たときの後始末(B26)。
+
+        worker がまだ今のワーカーなら外す。門を持っているべき処理(_gate_in_use)が残っていなければ、門を返し、AI の段・比べ直しの途中の
+        印を戻して、始めたときの結果と行に戻す。次の処理(自動送信の確認など)が門を持っていれば触らない(二重に返さない)。
+        閉じている途中でなければ、失敗を型の名前だけで知らせる。最後に画面を描き直させる。後始末そのものの失敗は捨てる。
+        """
+        try:
+            with self._lock:
+                if worker is not None and self._worker is worker:
+                    self._worker = None
+                if not self._gate_in_use():
+                    self._session.release(self)
+                    self._ai_action = None
+                    self._edited_template = None
+                    self._shown = dict(self._results)
+                    self._running = None
+                    self._progress_text = ""
+                    if self._recheck is not None:
+                        try:
+                            self._revert_recheck()
+                        except Exception:  # noqa: BLE001 - 戻せなくても門と知らせは戻す
+                            self._recheck = None
+                    self._result_revision += 1
+                if not self._closing:
+                    self._late_notice = {"id": self._next_serial(), **self._notice(type(exc).__name__, BATCH_FAILED_TITLE)}
+        finally:
+            self._session.gate_changed(self)
+            try:
+                self._changed()
+            except Exception:  # noqa: BLE001 - 閉じた窓への知らせの失敗は捨てる
+                pass
 
     # --- AI で解析・内容を確かめる(REQ-213 §4〜§6。送るかどうかの判断は _answer_approval だけ) ---
 
@@ -1875,7 +1955,8 @@ class BatchApi(Api):
                 self._running = None  # 止まった組を「実行中」のまま残さない
                 self._result_revision += 1
             if not self._closing:
-                body = f"{type(exc).__name__}: {exc}"
+                # 例外の文は出さない(入力の中身や道のりが入りうる)。型の名前だけ(ほかの口と同じ決まり)
+                body = type(exc).__name__
                 self._late_notice = {"id": self._next_serial(), **self._notice(body, BATCH_FAILED_TITLE)}
         self._session.gate_changed(self)
         self._changed()
@@ -2108,6 +2189,8 @@ class BatchApi(Api):
         with self._lock:
             if target is None:
                 return self._ok()  # 取り消した
+            if self._approval is not pending or self._closing:
+                return self._ok()  # ダイアログの間に確認が終わった・変わった・窓を閉じた。書かない
             try:
                 written = save_payloads(pending[1], target)
             except ResultsWriteError as exc:
@@ -2331,8 +2414,9 @@ class BatchApi(Api):
 
         pairs は組の一覧が変わった(組にした・解除した)とき。片方だけのファイルのチェックと候補を消す。
         """
+        prepared = edit.to_prepared()  # 作れてから 2 つを一緒に入れる(途中で失敗しても _edit と _prepared が食い違わない)
         self._edit = edit
-        self._prepared = edit.to_prepared()
+        self._prepared = prepared
         gone = set(cleared)
         for job_id in gone:
             self._answer_sources.pop(job_id, None)  # 結果を消した組の答えの送り先も消す(REQ-232 §2)
@@ -2650,7 +2734,13 @@ class BatchApi(Api):
                 "file_names": "".join(text for kind, text in parts.pieces if kind == FILE_NAMES),
                 "reset": LLM_PREVIEW_RESET,
                 "edit_note": BATCH_PAIR_AI_EDIT_NOTE,
-                "destination": batch_pair_ai_destination(name, display_model(settings), effective_base_url(settings)),
+                "destination": " ".join(
+                    [
+                        batch_pair_ai_destination(name, display_model(settings), shown_base_url(settings)),
+                        # 接続先が作業フォルダの設定の値なら、そのことを続けて出す(ADR-0035 の追記)
+                        *([note] if (note := workdir_destination_note(settings)) is not None else []),
+                    ]
+                ),
                 "held_back_title": BATCH_PAIR_AI_HELD_BACK,
                 "held_back": list(targets.held_back),
                 "note": BATCH_PAIR_AI_NOTE,
@@ -2790,9 +2880,17 @@ class BatchApi(Api):
         def run(asking: _PairAsking) -> None:
             self._pair_ask_in_thread(asking, client, prompt, before, after)
 
-        self._pair_asking = _PairAsking(run, revision, number, self._status)
+        asking = _PairAsking(run, revision, number, self._status)
+        previous = self._status
+        self._pair_asking = asking
         self._status = BATCH_PAIR_AI_ASKING
-        self._pair_asking.start()
+        try:
+            asking.start()
+        except BaseException:
+            # スレッドを始められなかった。送っている印を残すと門を返せないので外す(門は呼ぶ側の後始末が返す。B26)
+            self._pair_asking = None
+            self._status = previous
+            raise
 
     def _pair_ask_in_thread(
         self,

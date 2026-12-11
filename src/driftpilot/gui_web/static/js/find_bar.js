@@ -69,6 +69,9 @@ export function composingEnter(event) {
   return event.isComposing === true || event.keyCode === 229;
 }
 
+// 当たりを集める上限。超えたら集めるのをやめる
+const MAX_HITS = 10000;
+
 function escapePattern(query) {
   return query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -144,8 +147,11 @@ function canHighlight() {
 }
 
 // 行を作る。overlayOpen() は重ねて出る面が開いているか、shownTable() は今探す表（表示中のタブの表の 1 つ。無ければ null）、
-// getTexts() は画面の文（log_view.find.count・log_view.find.none の入った鍵と文の組）を返す
-export function createFindBar({ overlayOpen, shownTable, getTexts }) {
+// getTexts() は画面の文（log_view.find.count・log_view.find.none の入った鍵と文の組）を返す。
+// dataSource(table) は、見えている行だけを作る表（単純比較の表。ADR-0272 決定4）のデータを返す（ほかの表は null で、DOM を探す）。
+// データは { count() 行の数, cells(pos) 5 つのセルの文字（探さない行は null）, key(pos), shown() 描いている位置の [始め, 終わり),
+// row(pos) 描いている行の tr か null, reveal(pos) その行を真ん中に出して描く }。描き直したら repaint() を呼んでもらう
+export function createFindBar({ overlayOpen, shownTable, getTexts, dataSource = () => null }) {
   const $ = (id) => document.getElementById(id);
   const bar = $("find-bar");
   const input = $("find-input");
@@ -198,17 +204,100 @@ export function createFindBar({ overlayOpen, shownTable, getTexts }) {
     return range;
   }
 
-  // 今の表の見えている行のセルから、query の当たりを全部集める。文字（DOM）は読むだけ
+  // 上限 MAX_HITS 件で集めるのをやめ、数の表示に + を足す
+  let capped = false;
+  // 今の当たりがデータから探したものなら、そのデータ（描いている行の当たりだけ、tr と range を付ける）
+  let source = null;
+  // tr と range を付けた当たり（描き直したら外して付け直す）
+  let attached = [];
+
+  // データの表の、描いている行の当たりに tr と range を付ける（当たりは位置の順なので、始めの位置を二分探索で探す）
+  function attach() {
+    for (const hit of attached) {
+      hit.tr = null;
+      hit.cell = null;
+      hit.range = null;
+    }
+    attached = [];
+    if (source === null || hits.length === 0) {
+      return;
+    }
+    const [from, to] = source.shown();
+    let low = 0;
+    let high = hits.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (hits[mid].pos < from) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    const highlight = canHighlight();
+    let cellOf = null;
+    let nodes = [];
+    let lengths = [];
+    for (let at = low; at < hits.length && hits[at].pos < to; at += 1) {
+      const hit = hits[at];
+      const tr = source.row(hit.pos);
+      if (tr === null || tr.cells[hit.column] === undefined) {
+        continue;
+      }
+      hit.tr = tr;
+      hit.cell = tr.cells[hit.column];
+      if (highlight) {
+        if (cellOf !== hit.cell) {
+          cellOf = hit.cell;
+          nodes = textNodesOf(hit.cell);
+          lengths = nodes.map((node) => node.data.length);
+        }
+        hit.range = rangeFor(nodes, lengths, hit.start, hit.end);
+      }
+      attached.push(hit);
+    }
+  }
+
+  // データの表から、query の当たりを集める（描いていない行も。位置の順）
+  function collectData(data, query) {
+    const found = [];
+    const total = data.count();
+    for (let pos = 0; pos < total && !capped; pos += 1) {
+      const cells = data.cells(pos);
+      if (cells === null) {
+        continue;
+      }
+      const key = data.key(pos);
+      let nth = 0;
+      for (let column = 0; column < cells.length && !capped; column += 1) {
+        for (const [start, end] of findRanges(cells[column], query)) {
+          if (found.length >= MAX_HITS) {
+            capped = true;
+            break;
+          }
+          found.push({ tr: null, cell: null, column, start, end, key, pos, nth, range: null });
+          nth += 1;
+        }
+      }
+    }
+    return found;
+  }
+  // 今の表の見えている行のセルから、query の当たりを集める。文字（DOM）は読むだけ
   function collect(query) {
     const found = [];
+    capped = false;
+    attached = [];
     const table = shownTable();
+    source = table === null ? null : dataSource(table);
     if (query === "" || table === null || table.tBodies.length === 0) {
       return found;
+    }
+    if (source !== null) {
+      return collectData(source, query);
     }
     const highlight = canHighlight();
     const rows = Array.from(table.tBodies[0].rows);
     rows.forEach((tr, pos) => {
-      if (!visibleRow(tr)) {
+      if (capped || !visibleRow(tr)) {
         return;
       }
       const key = tr.dataset.index !== undefined ? `i${tr.dataset.index}` : `p${pos}`;
@@ -225,9 +314,16 @@ export function createFindBar({ overlayOpen, shownTable, getTexts }) {
           lengths = nodes.map((node) => node.data.length);
         }
         for (const [start, end] of ranges) {
+          if (found.length >= MAX_HITS) {
+            capped = true;
+            break;
+          }
           const range = highlight ? rangeFor(nodes, lengths, start, end) : null;
           found.push({ tr, cell, start, end, key, pos, nth, range });
           nth += 1;
+        }
+        if (capped) {
+          break;
         }
       }
     });
@@ -247,11 +343,20 @@ export function createFindBar({ overlayOpen, shownTable, getTexts }) {
     }
   }
 
+  // データの表を描き直した後: 当たりを探し直さず、描いている行の印だけ付け直す
+  function repaint() {
+    if (bar.hidden || source === null || hits.length === 0) {
+      return;
+    }
+    paint();
+  }
+
   function paint() {
     clearMarks();
     if (hits.length === 0) {
       return;
     }
+    attach();
     if (canHighlight()) {
       const all = new Highlight();
       for (const hit of hits) {
@@ -261,7 +366,7 @@ export function createFindBar({ overlayOpen, shownTable, getTexts }) {
       }
       CSS.highlights.set(HIGHLIGHT_ALL, all);
     } else {
-      markedRows = Array.from(new Set(hits.map((hit) => hit.tr)));
+      markedRows = Array.from(new Set(hits.map((hit) => hit.tr).filter((tr) => tr !== null)));
       for (const tr of markedRows) {
         tr.classList.add(ROW_CLASS);
       }
@@ -277,7 +382,7 @@ export function createFindBar({ overlayOpen, shownTable, getTexts }) {
       label =
         hits.length === 0
           ? texts["log_view.find.none"]
-          : texts["log_view.find.count"].replace("{current}", String(current + 1)).replace("{total}", String(hits.length));
+          : texts["log_view.find.count"].replace("{current}", String(current + 1)).replace("{total}", String(hits.length) + (capped ? "+" : ""));
     }
     text(count, label);
     prev.disabled = hits.length === 0;
@@ -287,10 +392,20 @@ export function createFindBar({ overlayOpen, shownTable, getTexts }) {
   // 今の当たりの行を表の縦の真ん中に出す（ADR-0256 決定1）。横に長い行は、当たった所が見える向きに枠を動かす。行は選ばない
   function reveal() {
     const hit = hits[current];
-    if (hit === undefined || !hit.tr.isConnected) {
+    if (hit === undefined) {
       return;
     }
-    hit.tr.scrollIntoView({ block: "center", inline: "nearest" });
+    if (source !== null) {
+      source.reveal(hit.pos); // 真ん中に出して描く（描いた後の repaint で、この当たりにも tr と range が付く）
+      if (hit.tr === null) {
+        return;
+      }
+    } else {
+      if (!hit.tr.isConnected) {
+        return;
+      }
+      hit.tr.scrollIntoView({ block: "center", inline: "nearest" });
+    }
     const wrap = hit.tr.closest(".pilot-table-wrap");
     if (wrap === null) {
       return;
@@ -380,6 +495,8 @@ export function createFindBar({ overlayOpen, shownTable, getTexts }) {
     composing = false;
     clearMarks();
     hits = [];
+    attached = [];
+    source = null;
     current = -1;
     if (bar.hidden) {
       return;
@@ -487,5 +604,5 @@ export function createFindBar({ overlayOpen, shownTable, getTexts }) {
   // 最初から、当たりが 0 のときの形（「前へ」「次へ」を押せない）にしておく
   showCount();
 
-  return { refresh, reset, open };
+  return { refresh, reset, open, repaint };
 }

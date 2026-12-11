@@ -15,6 +15,28 @@ from driftpilot.llm_analyzer import ConnectionCheckResult, LLMClient, send_conne
 Post = Callable[..., Any]
 
 
+def deliver(
+    post: Post,
+    callback: Callable[[Any], None],
+    value: Any,
+    on_failed: Callable[[BaseException], None] | None,
+) -> None:
+    """ワーカーのスレッドの最後に、結果を post で画面へ返す(B26)。
+
+    返す処理(post が同期で呼ぶコールバック)が想定外の例外を出したら、on_failed があればそれで知らせ直す
+    (画面が門を返し、実行中でなくする道)。知らせ直しも失敗したら捨てる(スレッドの中で消さずに上げても、受ける人がいない)。
+    """
+    try:
+        post(callback, value)
+    except Exception as exc:  # noqa: BLE001 - 完了の処理の失敗で、門を持ったまま止まらないようにする
+        if on_failed is None:
+            return
+        try:
+            post(on_failed, exc)
+        except Exception:  # noqa: BLE001 - 知らせ直しの失敗は捨てる
+            pass
+
+
 class RunGate:
     """比較画面と一括比較画面で、同時に走らせないための門(ADR-0029 決定9)。メインスレッドからだけ触る。
 
@@ -111,11 +133,11 @@ class CompareWorker:
                 should_cancel=self._cancel.is_set,
             )
         except CompareCancelled as exc:
-            self._post(self._on_cancelled, exc)
+            deliver(self._post, self._on_cancelled, exc, self._on_failed)
         except Exception as exc:  # noqa: BLE001 - スレッドの中で消さずに画面へ返す
-            self._post(self._on_failed, exc)
+            deliver(self._post, self._on_failed, exc, None)
         else:
-            self._post(self._on_done, outcome)
+            deliver(self._post, self._on_done, outcome, self._on_failed)
 
 
 class ConnectionCheckWorker:
@@ -150,6 +172,6 @@ class ConnectionCheckWorker:
         try:
             result = self._sender(self._client)
         except Exception as exc:  # noqa: BLE001 - スレッドの中で消さずに画面へ返す
-            self._post(self._on_failed, exc)
+            deliver(self._post, self._on_failed, exc, None)
         else:
-            self._post(self._on_done, result)
+            deliver(self._post, self._on_done, result, self._on_failed)

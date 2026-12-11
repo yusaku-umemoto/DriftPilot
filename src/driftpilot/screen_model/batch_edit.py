@@ -206,7 +206,8 @@ def from_manifest_file(path: str | Path) -> EditableBatch:
             del defaults["platform"]
             _move_default_command(data)  # show_command だけを defaults に残さない(書かれた値のとおりに開く)
         for job in jobs:
-            if not isinstance(job, dict):
+            # id が文字でない(リスト・辞書・数など)組は auto に入れない。下の load_manifest が ManifestError で断る
+            if not isinstance(job, dict) or not isinstance(job.get("id"), str):
                 continue
             if job.get("platform") == AUTO_PLATFORM:
                 del job["platform"]
@@ -873,8 +874,10 @@ def _selection(index: int, text: str) -> dict[str, Any] | None:
         return None
     if index == 1:
         return {"command": text}
-    # 数字だけなら整数。ほかは文字のまま渡し、parse_manifest の「1 以上の整数」で断ってもらう
-    return {"segment": int(text) if text.isascii() and text.isdigit() else text}
+    # 半角の数字だけ(12 桁まで)なら整数。ほかは文字のまま渡し、parse_manifest の「1 以上の整数」で断ってもらう
+    # (桁の上限は settings_model の数の欄と同じ。とても長い数字で int() が ValueError にならないように)
+    is_number = text.isascii() and text.isdecimal() and len(text) <= 12
+    return {"segment": int(text) if is_number else text}
 
 
 def settings_changes(batch: EditableBatch, job_id: str | None, values: Mapping[str, Any]) -> dict[str, Any]:

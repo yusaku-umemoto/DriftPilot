@@ -38,7 +38,7 @@ def add_parser(sub: Any) -> None:
 def _confirmed(yes: bool) -> bool:
     if yes:
         return True
-    if not sys.stdin.isatty():
+    if sys.stdin is None or not sys.stdin.isatty():
         print(LLM_CHECK_NOT_A_TERMINAL, file=sys.stderr)
         return False
     print(LLM_CHECK_ASK, end="", file=sys.stderr, flush=True)

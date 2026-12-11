@@ -1,8 +1,11 @@
 """標準ライブラリの HTTP で JSON を1回送る共通の部分(REQ-100 §3。Claude の部品と、api-key の見出しの OpenAI 互換の部品)。
 
 依存を足さない(urllib)。TLS は truststore が入っていれば OS の証明書を使い、無ければ ssl の既定の設定を使う。
-送り先は https だけ。http は 127.0.0.1・::1・localhost のときだけ許す(キーを平文で外に流さない)。
+送り先は https か http(scheme はこの 2 つだけ。host の無い URL・ポートのおかしい URL は断る)。
+https でも loopback(127.0.0.1・::1・localhost)でもない http は送るが、暗号化されないので、使う側が注意を出す
+(is_plain_http_url。ADR-0073 の追記 2026-12-09。LAN の中の AI サーバーはふつう http のため)。
 リダイレクトにはついていかない(キーを別の送り先に渡さない)。3xx は LLMResponseError(状態コード) にする。
+loopback へは環境変数・OS のプロキシを通さない(LoopbackDirect)。応答は 32 MiB・全体 30 分まで読む(超えたら LLMResponseError)。
 例外は client.py の3つに写す。キーと応答の本文は例外の文に入れない。
 エラーの本文は先頭 64 KiB だけ読み、api_error.from_body で掃除した文と待つ秒にして LLMResponseError の属性 api_error に持たせる
 (ADR-0168 決定2・3)。生の本文は読む関数の中の変数にだけ置く。
@@ -13,6 +16,7 @@
 import http.client
 import json
 import ssl
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -26,6 +30,13 @@ from driftpilot.llm_analyzer.client import LLMConnectionError, LLMError, LLMResp
 RETRY_STATUS_CODES = frozenset({500, 502, 503, 504, 529})
 MAX_RETRY_WAIT_SECONDS = 8
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+# 応答の本文の大きさと、読み終えるまでの全体の時間の上限(調査 2026-12-09。超えたら読むのをやめて LLMResponseError)。
+# timeout は1回の読み取りの待ちなので、少しずつ届き続ける応答はこちらで止める
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+MAX_RESPONSE_SECONDS = 30 * 60
+READ_CHUNK_BYTES = 64 * 1024
+
+_monotonic = time.monotonic  # テストで差し替える
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -43,12 +54,47 @@ def ssl_context() -> ssl.SSLContext:
     return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 
+class LoopbackDirect(urllib.request.ProxyHandler):
+    """プロキシは urllib の既定のまま(環境変数・OS の設定)。ただし loopback(127.0.0.1・::1・localhost)へは通さない。
+
+    手元の LLM への http の文とキーを、環境変数のプロキシ(別の機械)へ平文で流さないため。None を返すと直接つなぐ。
+    """
+
+    def proxy_open(self, req, proxy, type):
+        try:
+            host = urlsplit(req.full_url).hostname
+        except ValueError:
+            host = None
+        if host in LOOPBACK_HOSTS:
+            return None
+        return super().proxy_open(req, proxy, type)
+
+
 def build_opener() -> urllib.request.OpenerDirector:
-    """プロキシは urllib の既定のまま(環境変数・OS の設定)。https と、リダイレクトの扱いだけ差し替える。"""
-    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_context()), NoRedirect)
+    """https・リダイレクト・loopback のプロキシの扱いだけ差し替える(ほかのプロキシは urllib の既定のまま)。"""
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_context()), NoRedirect, LoopbackDirect())
+
+
+def _read_all(response: Any) -> bytes | None:
+    """応答の本文を全部読む。MAX_RESPONSE_BYTES を超える・全体で MAX_RESPONSE_SECONDS を超えるときは None(途中で読むのをやめる)。"""
+    deadline = _monotonic() + MAX_RESPONSE_SECONDS
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        chunk = response.read(READ_CHUNK_BYTES)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        size += len(chunk)
+        if size > MAX_RESPONSE_BYTES or _monotonic() >= deadline:
+            return None
 
 
 def is_allowed_url(url: str) -> bool:
+    """送ってよい形の URL か。scheme が https か http で、host があり、ポートが正しい番号(書かなければ既定)。
+
+    http は loopback 以外でも許す(ADR-0073 の追記 2026-12-09)。暗号化されない http かどうかは is_plain_http_url で見る。
+    """
     try:
         parts = urlsplit(url)
         host = parts.hostname
@@ -57,9 +103,19 @@ def is_allowed_url(url: str) -> bool:
         return False
     if not host:
         return False
-    if parts.scheme == "https":
-        return True
-    return parts.scheme == "http" and host in LOOPBACK_HOSTS
+    return parts.scheme in ("https", "http")
+
+
+def is_plain_http_url(url: str | None) -> bool:
+    """暗号化されない送り先か: 送ってよい形(is_allowed_url)で、scheme が http で、host が loopback(LOOPBACK_HOSTS)でない。
+
+    真のとき、使う側(設定の保存の知らせ・CLI の標準エラー・送る前の確認の接続先)が注意を出す。判定はこの関数だけでする。
+    https・loopback の http・送れない形(file: など)・None は偽。
+    """
+    if not url or not is_allowed_url(url):
+        return False
+    parts = urlsplit(url)
+    return parts.scheme == "http" and parts.hostname not in LOOPBACK_HOSTS
 
 
 def is_valid_key(api_key: str) -> bool:
@@ -97,12 +153,12 @@ def send_once(
     status: int | None = None
     failed = False
     rejected = False
-    raw = b""
+    raw: bytes | None = b""
     error_raw = b""
     error_headers: Any = None
     try:
         with opener.open(request, timeout=timeout) as response:
-            raw = response.read()
+            raw = _read_all(response)  # 大きすぎる・時間がかかりすぎるときは None
     except urllib.error.HTTPError as exc:  # 3xx・4xx・5xx。本文は先頭だけ読み、掃除は except の外で
         status = exc.code
         error_raw, error_headers = _error_body(exc)
@@ -116,6 +172,8 @@ def send_once(
         return LLMResponseError()
     if status is not None:
         return LLMResponseError(status, api_error=api_error.from_body(error_raw, error_headers, api_key=api_key))
+    if raw is None:
+        return LLMResponseError()
     text = parse(raw)
     if text is None:
         return LLMResponseError()
@@ -225,19 +283,28 @@ def stream_once(
     error_event: Any = None
     error_raw = b""
     error_headers: Any = None
+    too_big = False
     try:
         with opener.open(request, timeout=timeout) as response:
             content_type = str(response.headers.get("content-type") or "")
             if EVENT_STREAM not in content_type.lower():
-                plain = response.read()
+                plain = _read_all(response)
+                too_big = plain is None
             else:
+                deadline = _monotonic() + MAX_RESPONSE_SECONDS
+                size = 0
                 while True:
-                    line = response.readline()
+                    line = response.readline(MAX_RESPONSE_BYTES + 1)
                     if not line:
+                        break
+                    size += len(line)
+                    if size > MAX_RESPONSE_BYTES or _monotonic() >= deadline:
+                        too_big = True  # 大きすぎる・時間がかかりすぎる。読むのをやめる
                         break
                     ok, data = _event_data(line)
                     if not ok:
-                        continue  # data の行でない(event: や空行)・読めない行は無視する
+                        on_delta("")  # data の行でない(event: や空行)・読めない行は無視する。続く間も中止を見る
+                        continue
                     if data is None:
                         break  # [DONE] は印として読み終える(done かどうかは read_event の印で決める)
                     if read_thinking is not None and on_thinking is not None:
@@ -266,6 +333,8 @@ def stream_once(
         return LLMResponseError()
     if status is not None:
         return LLMResponseError(status, api_error=api_error.from_body(error_raw, error_headers, api_key=api_key))
+    if too_big:
+        return LLMResponseError()
     if plain is not None:
         answer = parse_plain(plain)
         if not answer:

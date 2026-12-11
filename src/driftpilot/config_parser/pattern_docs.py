@@ -11,7 +11,7 @@ from driftpilot import i18n
 from driftpilot.config_parser.patterns import Pattern
 from driftpilot.config_parser.registry import ALL_PATTERNS, CATEGORIES, patterns_fingerprint
 
-GENERATE_COMMAND = "driftpilot patterns --format markdown --output docs/notes/parser-patterns.md"
+GENERATE_COMMAND = "driftpilot patterns --format markdown --output docs/notes/parser-patterns.md --force"
 
 _HEADER_JA = f"""<!-- 自動生成。手で編集しない。 -->
 # パーサー対応一覧(config)

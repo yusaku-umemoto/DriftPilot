@@ -17,6 +17,9 @@ FOLDER_PREFIX = "driftpilot-split-"
 BEFORE_DIR = "before"
 AFTER_DIR = "after"
 _MAX_SUFFIX = 1000
+# 機器ごとのファイル名の長さの上限(拡張子と連番を含めた UTF-8 のバイト数)。多くのファイルシステムの 255 バイトに余裕を持たせる
+MAX_NAME_BYTES = 200
+_LOG_SUFFIX = ".log"
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,33 @@ def _new_folder(parent: Path, now: datetime) -> Path:
     raise FileExistsError(base)
 
 
+def _cut_utf8(text: str, limit: int) -> str:
+    """text を UTF-8 で limit バイト以内に切る(文字の途中では切らない)。"""
+    return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+
+
+def _limit_names(names: dict[str, str]) -> dict[str, str]:
+    """長すぎるファイル名を MAX_NAME_BYTES 以内に切る。切って重なれば `-2`・`-3` を付ける(大文字・小文字は区別しない)。"""
+    taken = {name.casefold() for name in names.values() if len(name.encode("utf-8")) <= MAX_NAME_BYTES}
+    limited: dict[str, str] = {}
+    for hostname, name in names.items():
+        if len(name.encode("utf-8")) <= MAX_NAME_BYTES:
+            limited[hostname] = name
+            continue
+        stem = name[: -len(_LOG_SUFFIX)] if name.endswith(_LOG_SUFFIX) else name
+        n = 1
+        while True:
+            tail = _LOG_SUFFIX if n == 1 else f"-{n}{_LOG_SUFFIX}"
+            cut = _cut_utf8(stem, MAX_NAME_BYTES - len(tail.encode("utf-8"))).rstrip(". ")
+            candidate = f"{cut or '_'}{tail}"
+            if candidate.casefold() not in taken:
+                break
+            n += 1
+        taken.add(candidate.casefold())
+        limited[hostname] = candidate
+    return limited
+
+
 def _write_side(folder: Path, devices: tuple[DeviceText, ...], names: dict[str, str]) -> None:
     folder.mkdir(exist_ok=False)
     for device in devices:
@@ -69,7 +99,7 @@ def write_device_split(
     parent = Path(parent)
     before = split_by_device(before_text)
     after = split_by_device(after_text)
-    names = device_filenames([d.hostname for d in before], [d.hostname for d in after])
+    names = _limit_names(device_filenames([d.hostname for d in before], [d.hostname for d in after]))
     folder: Path | None = None
     try:
         folder = _new_folder(parent, now or datetime.now())
@@ -102,7 +132,7 @@ def write_device_split_single(
     """
     parent = Path(parent)
     devices = split_by_device(text)
-    names = device_filenames([d.hostname for d in devices])
+    names = _limit_names(device_filenames([d.hostname for d in devices]))
     folder: Path | None = None
     try:
         folder = _new_folder(parent, now or datetime.now())

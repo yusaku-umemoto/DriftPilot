@@ -5,7 +5,9 @@ route-map は `route-map <名前> permit|deny <番号>`(4語ちょうど)の見�
 中の子を持たない行は、`description` を説明に、`match`・`set` の後ろと、ほかの行の原文を集合にする
 (中身をそろえない。ADR-0047 決定2)。番号の無い見出しなど形の合わない見出しは、見出しも中も未解釈(決定3)。
 prefix-list は Arista のブロックの形と Cisco・Arista の1行の形を、同じ名前の同じ項目にまとめる。プレフィックスは
-ip_network の正規の書き方にそろえる(決定2)。`seq` の無い行は鍵が決まらないので未解釈(決定3)。
+ip_network の正規の書き方にそろえる(決定2)。`seq` の無い行は、IOS・NX-OS と同じく、その名前の項目のそれまでの
+いちばん大きい番号に 5 を足した番号のエントリにする(書いた順が意味を持つので、順の入れ替えが差分に出るように。
+決定3 の「未解釈」を改めた。ADR-0047 の追記)。
 `ip community-list`・`ip as-path access-list` などは route_lists.py が読む(REQ-73)。
 """
 
@@ -31,6 +33,8 @@ from driftpilot.config_parser.tracking import InterpretedLines
 _ROUTE_MAP_SCOPE = "route-map"
 # prefix-list の後ろの ge・le・eq
 _LENGTH_WORDS = frozenset({"ge", "le", "eq"})
+# seq の無いエントリに付ける番号の幅(IOS・NX-OS の既定。それまでのいちばん大きい番号 + 5。ADR-0047 の追記)
+_IMPLICIT_SEQ_STEP = 5
 
 
 @dataclass
@@ -118,6 +122,14 @@ def _list(ctx: _Ctx, version: int, name: str) -> PrefixList:
     return ctx.prefix_lists[version].setdefault(name, new_prefix_list())
 
 
+def _seq_key(m: re.Match[str], prefix_list: PrefixList) -> str:
+    """エントリの鍵。seq があればその番号(str(int(...)))、無ければそれまでのいちばん大きい番号 + 5(無ければ 5)。"""
+    if (seq := m.groupdict().get("seq")) is not None:
+        return str(int(seq))
+    numbers = [int(key) for key in prefix_list["entries"] if key.isascii() and key.isdigit()]
+    return str(max(numbers, default=0) + _IMPLICIT_SEQ_STEP)
+
+
 def _prefix_block(version: int) -> Callable[[re.Match[str], _Ctx], bool]:
     """子を持つ `ip|ipv6 prefix-list <名前>` の項目を作る apply を返す。子の無い行は読まない。"""
 
@@ -137,7 +149,8 @@ def _prefix_entry_line(version: int) -> Callable[[re.Match[str], _Ctx], bool]:
         entry = _entry(m, version)
         if ctx.has_children or entry is None:
             return False
-        _list(ctx, version, m["name"])["entries"][str(int(m["seq"]))] = entry
+        prefix_list = _list(ctx, version, m["name"])
+        prefix_list["entries"][_seq_key(m, prefix_list)] = entry
         return True
 
     return apply
@@ -162,7 +175,7 @@ def _prefix_entry(version: int) -> Callable[[re.Match[str], _Ctx], bool]:
         entry = _entry(m, version)
         if ctx.has_children or entry is None:
             return False
-        ctx.prefix_list["entries"][str(int(m["seq"]))] = entry
+        ctx.prefix_list["entries"][_seq_key(m, ctx.prefix_list)] = entry
         return True
 
     return apply
@@ -176,6 +189,12 @@ def _prefix_description(m: re.Match[str], ctx: _Ctx) -> bool:
 
 
 _ENTRY = r"seq (?P<seq>\d+) (?P<action>permit|deny) (?P<prefix>\S+)(?P<rest>(?: \S+)*)"
+# seq の無いエントリ(ADR-0047 の追記)。鍵はそれまでのいちばん大きい番号 + 5
+_ENTRY_NOSEQ = r"(?P<action>permit|deny) (?P<prefix>\S+)(?P<rest>(?: \S+)*)"
+_NOSEQ_NOTE = (
+    "。seq の無い行は、その名前の項目のそれまでのいちばん大きい番号に 5 を足した番号(無ければ 5)のエントリにする"
+    "(IOS・NX-OS の既定の付け方。書いた順が意味を持つので、順の入れ替えを差分に出す。ADR-0047 の追記)"
+)
 _ENTRY_NOTE = (
     "手続き。seq の番号(str(int(...)))を鍵にしたエントリにする。プレフィックスは str(ip_network(..., strict=False))。"
     "読めないプレフィックスと、{family} でないプレフィックスは未解釈。後ろは ge・le・eq の数を任意の順でそれぞれ1回まで。"
@@ -207,8 +226,18 @@ def _prefix_patterns(category: str, head: str, version: int, examples: dict[str,
             note="手続き。行の残りの原文を説明にする(後の行を採る)。名前の項目が無ければ作る。子を持つ行は未解釈",
         ),
         Pattern(
+            f"{category}.entry_line_noseq", "top", rf"{head} (?P<name>\S+) {_ENTRY_NOSEQ}",
+            f"{category}[name].entries[それまでの最大の番号 + 5]", examples["entry_line_noseq"],
+            _prefix_entry_line(version),
+            note=f"{entry_note}{_NOSEQ_NOTE}。名前の項目が無ければ作る",
+        ),
+        Pattern(
             f"{category}.entry", head, _ENTRY, f"{category}[name].entries[seq]", examples["entry"],
             _prefix_entry(version), note=entry_note,
+        ),
+        Pattern(
+            f"{category}.entry_noseq", head, _ENTRY_NOSEQ, f"{category}[name].entries[それまでの最大の番号 + 5]",
+            examples["entry_noseq"], _prefix_entry(version), note=f"{entry_note}{_NOSEQ_NOTE}",
         ),
         Pattern(
             f"{category}.description", head, r"description (?P<text>.+)", f"{category}[name].description",
@@ -260,7 +289,9 @@ PATTERNS: tuple[Pattern, ...] = (
             "block": "ip prefix-list PL-LOOPBACK",
             "entry_line": "ip prefix-list PL-CORE seq 5 deny 203.0.113.0/24 le 32",
             "description_line": "ip prefix-list PL-CORE description core routes",
+            "entry_line_noseq": "ip prefix-list PL-EDGE permit 192.0.2.0/24 le 32",
             "entry": "seq 20 permit 198.51.100.0/24 ge 25 le 32",
+            "entry_noseq": "permit 198.51.100.0/24",
             "description": "description loopbacks",
         },
     ),
@@ -270,7 +301,9 @@ PATTERNS: tuple[Pattern, ...] = (
             "block": "ipv6 prefix-list PL6",
             "entry_line": "ipv6 prefix-list PL6-CORE seq 5 deny 2001:db8:1::/48 le 64",
             "description_line": "ipv6 prefix-list PL6-CORE description core routes",
+            "entry_line_noseq": "ipv6 prefix-list PL6-EDGE permit 2001:db8:2::/48",
             "entry": "seq 10 permit 2001:db8::/32",
+            "entry_noseq": "permit 2001:db8:3::/48",
             "description": "description loopbacks",
         },
     ),

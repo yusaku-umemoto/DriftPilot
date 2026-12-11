@@ -6,11 +6,14 @@
 
 更新（ADR-0188 決定3 / REQ-253 §6・§7）:
 - 引数がちょうど「--apply-update <plan.json>」のときだけ、driftpilot.update.apply の main を呼び、画面（pywebview）を読み込まずに終わる
-  （準備のフォルダーから起動した新しい版が、今の版の中身を入れ替える側として動く）
+  （準備のフォルダーから起動した新しい版が、今の版の中身を入れ替える側として動く）。
+  「--apply-update <plan.json> --manifest-sha256 <指紋>」のときは、準備で覚えた中身の一覧の指紋も渡す（bugfix 2026-12-09。
+  2 つの形は、一覧を作らない前の版が準備したときのために残す）
 - 「--update-started <started-ok>」「--update-failed <last-failed.log>」のときは、画面を開いて起動の知らせを出す
 - ほかの引数のときは今と同じ（引数は読まない）
 - --update-started のとき以外は、画面を開く前に古い準備のフォルダーと控えを消す（driftpilot.update.prepare.cleanup_stale。
   消せなくても止めない）。--update-started のときは入れ替えの最中の控えを消さないように飛ばす（次の起動で消える）
+- 入れ替える側が残した失敗の知らせの印（failed-notice）があれば消し、引数が無いときは --update-failed と同じ知らせを出す
 - driftpilot.update は関数の中で読む（先頭で読むのは gui_web だけ。PyInstaller は関数の中の import もたどる）
 """
 
@@ -22,6 +25,7 @@ from driftpilot import gui_web
 
 TITLE = "DriftPilot"
 FLAG_APPLY = "--apply-update"
+FLAG_MANIFEST = "--manifest-sha256"
 FLAG_STARTED = "--update-started"
 FLAG_FAILED = "--update-failed"
 MB_OK = 0x0
@@ -67,6 +71,16 @@ def _cleanup_stale() -> None:
         pass
 
 
+def _take_failed_notice() -> str | None:
+    """更新できなかった知らせの印があれば消して last-failed.log の場所を返す（無い・読めないときは None）。"""
+    try:
+        from driftpilot.update import prepare
+
+        return prepare.take_failed_notice()
+    except Exception:  # noqa: BLE001 - 知らせを出せなくても画面は開く
+        return None
+
+
 def main(show: Callable[[str], None] = show_error, argv: list[str] | None = None) -> int:
     """pywebview の比較の画面を開き、終了コードを返す。0 以外で終わり、理由の文があれば show で1回だけ出す。
 
@@ -77,7 +91,11 @@ def main(show: Callable[[str], None] = show_error, argv: list[str] | None = None
     if len(args) == 2 and args[0] == FLAG_APPLY:
         from driftpilot.update import apply
 
-        return apply.main(args[1])
+        return apply.main(args[1])  # 中身の一覧を作らない前の版(0.2.14 まで)が準備したとき
+    if len(args) == 4 and args[0] == FLAG_APPLY and args[2] == FLAG_MANIFEST:
+        from driftpilot.update import apply
+
+        return apply.main(args[1], manifest_sha256=args[3])
     launch: dict[str, str] = {}
     if len(args) == 2 and args[0] == FLAG_STARTED:
         launch["update_started"] = args[1]
@@ -85,6 +103,9 @@ def main(show: Callable[[str], None] = show_error, argv: list[str] | None = None
         launch["update_failed"] = args[1]
     if "update_started" not in launch:
         _cleanup_stale()
+    failed = _take_failed_notice()  # 入れ替える側が残した印（起動し直せなかったときも、手で起動したときに知らせる）
+    if failed is not None and not launch:
+        launch["update_failed"] = failed
     lines: list[str] = []
 
     def report(text: str) -> None:
@@ -95,7 +116,13 @@ def main(show: Callable[[str], None] = show_error, argv: list[str] | None = None
             except (OSError, ValueError):
                 pass
 
-    code = gui_web.main(report=report, **launch)
+    try:
+        code = gui_web.main(report=report, **launch)
+    except Exception as exc:  # noqa: BLE001 - 想定外の例外も、型名だけを添えた決まった文で知らせて終わる(文面・値は出さない)
+        from driftpilot.messages import gui_web_start_failed
+
+        report(gui_web_start_failed(type(exc).__name__))
+        code = 2
     if code != 0 and lines:
         show("\n".join(lines))
     return code

@@ -22,7 +22,8 @@ UTF-8・字下げ 2・最後に改行 1 つ(raw-compare.json と同じ)。
   (None, None)。2 つの値は別々に、数(真偽値を除く)で有限で、左右は 0.15〜0.6、上下は 0.15〜0.85 の中のときだけ小数 3 桁に丸めて使う。
   使えない値だけが None(初めの値)になる。例外は出さない。
 - 書く(save_compare_layout・save_log_view_layout): 今のファイルを読み、渡した値だけを置き換えて全体を書く(窓を 2 つ開いていても、片方が
-  書いた値をもう片方が消さない。比較の窓の鍵と「ログを見る」の窓の鍵も互いに消さない)。今のファイルが読めない・形が違うときは新しく作る。
+  書いた値をもう片方が消さない。比較の窓の鍵と「ログを見る」の窓の鍵も互いに消さない)。今のファイルが無い・形が違うときは新しく作る。
+  読みが OSError で失敗したときは書かずに OSError を出す(ほかのキーを初めの値に戻さない)。読んで足して書くまではプロセスの中のロックの中。
   形が合っていれば知らないキーも残す(後の版で足したキーを消さない)。
   範囲に当てはめるのは読むときだけ。書くときは、数・真偽値であることだけを確かめる。同じフォルダーの一時ファイルに書いて fsync し、
   os.replace で置き換える(途中で落ちても壊れたファイルを残さない。失敗したら一時ファイルを消し、元のファイルを残す)。フォルダーが無ければ作る。
@@ -33,6 +34,7 @@ import json
 import math
 import os
 import tempfile
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -59,6 +61,8 @@ LOG_VIEW_AI_SPLIT_KEY = "log_view_ai_split"
 LOG_VIEW_AI_HIDDEN_KEY = "log_view_ai_hidden"
 LOG_VIEW_AI_SPLIT_MIN = 0.4
 LOG_VIEW_AI_SPLIT_MAX = 0.9
+# 書く処理(読んで足して書く)をプロセスの中で 1 つずつにするロック
+_WRITE_LOCK = threading.Lock()
 
 
 def ui_state_path(
@@ -71,8 +75,17 @@ def ui_state_path(
 def _read_object(path: Path) -> dict[str, object] | None:
     """ファイルを読んで、形が合う(表で、schema_version が整数の 1)ときだけ中身を返す。それ以外は None。例外は出さない。"""
     try:
-        data = json.loads(path.read_bytes().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    return _parse_object(raw)
+
+
+def _parse_object(raw: bytes) -> dict[str, object] | None:
+    """読んだ中身が、形が合う(表で、schema_version が整数の 1)ときだけ中身を返す。それ以外は None。例外は出さない。"""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -83,7 +96,12 @@ def _read_object(path: Path) -> dict[str, object] | None:
 
 
 def _is_number(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # float にできない大きさの整数(400 桁など)は使わない
+        return False
 
 
 def _ratio_in(value: object, low: float, high: float) -> float | None:
@@ -146,24 +164,32 @@ def _write_layout(path: Path, values: Mapping[str, object], writable: set[str], 
                 raise ValueError(f"{key} must be true or false")
         elif not _is_number(value):
             raise ValueError(f"{key} must be a finite number")
-    data: dict[str, object] = dict(_read_object(path) or {"schema_version": SCHEMA_VERSION})
-    data.update(values)
-    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    tmp: Path | None = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", newline="\n", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
-        ) as fh:
-            tmp = Path(fh.name)
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-        tmp = None
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+    # 読んで足して書くまでを、プロセスの中で 1 つずつにする(比較の窓と「ログを見る」の窓が同時に書いても、片方の値を消さない)
+    with _WRITE_LOCK:
+        # ファイルが無いときだけ新しく作る。読みが一時的に失敗した(OSError)ときは書かない(ほかのキーを初めの値に戻さない)
+        try:
+            raw: bytes | None = path.read_bytes()
+        except FileNotFoundError:
+            raw = None
+        current = _parse_object(raw) if raw is not None else None
+        data: dict[str, object] = dict(current or {"schema_version": SCHEMA_VERSION})
+        data.update(values)
+        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        tmp: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", newline="\n", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+            ) as fh:
+                tmp = Path(fh.name)
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            tmp = None
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
 
 def save_compare_layout(path: Path, values: Mapping[str, object]) -> None:

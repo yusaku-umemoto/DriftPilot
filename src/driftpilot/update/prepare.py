@@ -8,8 +8,15 @@
   署名が合わなければ配る物は取ってこない。1 つでも違えば、その後に進まない(展開もしない)
 - やめた・失敗したときは準備のフォルダーを消す
 - 新しい版の起動(start_applier)は、確かめの窓で「入れ替える」が押されたときだけ画面から呼ぶ
+- 展開した後に中身の一覧(manifest.json。全部の項目の指紋・大きさ・リンクの先と plan.json の指紋)を書き、その指紋を
+  PreparedUpdate に覚える。起動の直前に照らし直し、指紋は入れ替える側に --manifest-sha256 で渡す(bugfix 2026-12-09。
+  一覧そのものは同じフォルダーにあるので、指紋は書き換えられない引数とメモリーで持つ)
+- 配る物の名前の版・準備のフォルダー・plan.json の to_version は、確かめ(check)で見た最新の版だけ。一覧の版つきの名前が
+  ほかの版を含めば断る(bugfix 2026-12-09)
 - 掃除(cleanup_stale)は、配った物で動いているときだけ、10 分より古い準備のフォルダーと控えを消す。消せなくても誤りにしない。
-  last-failed.log(ファイル)は消さない
+  last-failed.log(ファイル)は消さない。古さは中のいちばん新しい物の時刻で見て、準備している DriftPilot の印
+  (preparing.json。準備の側が 60 秒ごとに触り直す)の pid が動いている間は消さない(bugfix B30)
+- 更新できなかったときの知らせの印(failed-notice)は take_failed_notice が起動のときに消して、last-failed.log の場所を返す
 
 取ってくる・展開する・起動する・待つ関数は差し替えられる(テストは偽物。本物のネットワーク・DriftPilot・hdiutil は動かさない)。
 sys.executable を読むのは _executable だけ(テストはここを差し替えるか、target を渡す)。
@@ -54,17 +61,38 @@ from driftpilot.update.errors import (
     WrongLocationError,
 )
 from driftpilot.update.keys import TRUSTED_KEYS
-from driftpilot.update.verify import SIG_NAME, SUMS_NAME, verify_file, verify_listing
+from driftpilot.update.verify import (
+    SIG_NAME,
+    SUMS_NAME,
+    MANIFEST_MAX_BYTES,
+    ManifestMismatch,
+    compare_manifest,
+    listing_versions_match,
+    manifest_bytes,
+    manifest_entries,
+    parse_manifest,
+    sha256_bytes,
+    verify_file,
+    verify_listing,
+)
 
 # 決まった名前と値(REQ-253 §2・§5・§6)
 UPDATE_DIR = "_update"
 MAC_CACHE_PARTS = ("Library", "Caches", "DriftPilot", "update")
 NEW_DIR = "new"
 PLAN_NAME = "plan.json"
+MANIFEST_NAME = "manifest.json"  # 展開した中身の一覧(準備のフォルダーの直下。指紋は入れ替える側へ引数で渡す。bugfix 2026-12-09)
+FLAG_MANIFEST = "--manifest-sha256"
+PLAN_MAX_BYTES = 64 * 1024
 APPLIER_READY = "applier-ready"
 STARTED_OK = "started-ok"
 UPDATE_LOG = "update.log"
 LAST_FAILED_LOG = "last-failed.log"
+FAILED_NOTICE = "failed-notice"  # 失敗の知らせをまだ出していない印(準備の場所のすぐ下のファイル。掃除は消さない)
+PREPARING_MARK = "preparing.json"  # 準備している DriftPilot の印(pid と始めた時刻)。準備の間は定期的に触り直す
+PREPARING_MARK_MAX_BYTES = 4096
+HEARTBEAT_SECONDS = 60  # 印を触り直す間隔
+PREPARING_KEEP_SECONDS = 60 * 60  # 印の pid が動いていて、印をこの時間の中で触っていれば消さない(pid の使い回しの誤りを避ける)
 APPLIER_WAIT_SECONDS = 30
 APPLIER_POLL_SECONDS = 0.2
 STALE_SECONDS = 10 * 60
@@ -95,6 +123,7 @@ class PreparedUpdate:
     target: Path
     staging: Path
     plan_path: Path
+    manifest_sha256: str = ""  # 展開した中身の一覧(manifest.json)の指紋。覚えておき、起動の前に照らす(bugfix 2026-12-09)
 
 
 def _executable() -> str:
@@ -165,6 +194,7 @@ class _Assets:
     package: Asset
     sums: Asset
     sig: Asset
+    version: str = ""  # 確かめ(check)で見た最新の版を X.Y.Z の形にしたもの
 
 
 def check_can_start(status: UpdateStatus, kind: str, target: Path, *, machine: str) -> _Assets:
@@ -199,7 +229,7 @@ def check_can_start(status: UpdateStatus, kind: str, target: Path, *, machine: s
         if asset.size <= 0 or asset.size > limit:
             raise IntegrityError
     _check_writable(kind, Path(target))
-    return _Assets(package, sums, sig)
+    return _Assets(package, sums, sig, version)
 
 
 def _tell(progress: Progress | None, stage: str, done: int = 0, total: int = 0) -> None:
@@ -210,6 +240,57 @@ def _tell(progress: Progress | None, stage: str, done: int = 0, total: int = 0) 
 def _check_cancel(cancel: threading.Event | None) -> None:
     if cancel is not None and cancel.is_set():
         raise UpdateCancelled
+
+
+# --- 準備している印(B30。別に起動した DriftPilot の掃除が、準備の途中・確かめの窓の待ちの間に消さないように) ---
+
+_heartbeats: dict[str, threading.Event] = {}
+_heartbeats_lock = threading.Lock()
+
+
+def write_preparing_mark(staging: Path, pid: int, now: float | None = None) -> Path:
+    """準備のフォルダーに印(pid と始めた時刻)を書く。"""
+    mark = Path(staging) / PREPARING_MARK
+    body = {"pid": pid, "started": time.time() if now is None else now}
+    mark.write_text(json.dumps(body) + "\n", encoding="utf-8")
+    return mark
+
+
+def start_heartbeat(staging: Path, interval: float = HEARTBEAT_SECONDS) -> threading.Event:
+    """印を interval 秒ごとに触り直す裏の糸を始め、止める印(Event)を返す。
+
+    取り込み・確かめ・展開と、確かめの窓の答えを待つ間ずっと触る。印が無くなった(準備のフォルダーを消した)・
+    止める印が立った・DriftPilot が終わったときに止まる。印を作り直すことはしない(os.utime だけ)。
+    """
+    mark = Path(staging) / PREPARING_MARK
+    stop = threading.Event()
+    key = str(Path(staging))
+    with _heartbeats_lock:
+        old = _heartbeats.pop(key, None)
+        if old is not None:
+            old.set()
+        _heartbeats[key] = stop
+
+    def beat() -> None:
+        while not stop.wait(interval):
+            try:
+                os.utime(mark)
+            except OSError:
+                break
+        with _heartbeats_lock:
+            if _heartbeats.get(key) is stop:
+                del _heartbeats[key]
+
+    threading.Thread(target=beat, name="driftpilot-update-heartbeat", daemon=True).start()
+    return stop
+
+
+def stop_heartbeat(staging: Path) -> None:
+    """その準備のフォルダーの印を触り直す糸を止める(無ければ何もしない)。"""
+    with _heartbeats_lock:
+        stop = _heartbeats.pop(str(Path(staging)), None)
+    if stop is not None:
+        stop.set()
 
 
 def prepare_update(
@@ -238,19 +319,25 @@ def prepare_update(
     target = install_target(kind) if target is None else Path(target)
     machine = _platform.machine() if machine is None else machine
     found = check_can_start(status, kind, target, machine=machine)
-    version = status.latest or ""
+    version = found.version  # 確かめで見た最新の版(X.Y.Z)。配る物の名前・準備のフォルダー・plan.json はこの版だけを使う
     staging = staging_root(kind, target, home) / version
     try:
         if staging.exists():
+            stop_heartbeat(staging)
             shutil.rmtree(staging)
         staging.mkdir(parents=True)
+        write_preparing_mark(staging, os.getpid() if pid is None else pid)
+        start_heartbeat(staging)
         package = found.package
         _tell(progress, STAGE_DOWNLOADING, 0, package.size)
         sums_path = download(found.sums.browser_download_url, staging / SUMS_NAME, found.sums.size, cancel=cancel)
         sig_path = download(found.sig.browser_download_url, staging / SIG_NAME, found.sig.size, cancel=cancel)
         _check_cancel(cancel)
         _tell(progress, STAGE_VERIFYING, 0, package.size)
-        key, digest = verify_listing(Path(sums_path).read_bytes(), Path(sig_path).read_bytes(), package.name, keys)
+        sums_data = Path(sums_path).read_bytes()
+        key, digest = verify_listing(sums_data, Path(sig_path).read_bytes(), package.name, keys)
+        if not listing_versions_match(sums_data, version):
+            raise IntegrityError  # ほかの版の一覧の使い回し(bugfix 2026-12-09)
         _tell(progress, STAGE_DOWNLOADING, 0, package.size)
         package_path = download(
             package.browser_download_url,
@@ -281,18 +368,60 @@ def prepare_update(
             "key": key,
         }
         plan_path = staging / PLAN_NAME
-        plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        plan_data = (json.dumps(plan, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        plan_path.write_bytes(plan_data)
+        # 展開した中身の一覧を作って覚える(入れ替える直前までに書き換えられていないかを照らすため)
+        manifest = manifest_bytes(manifest_entries(staged_root(kind, staging)), sha256_bytes(plan_data))
+        (staging / MANIFEST_NAME).write_bytes(manifest)
+        manifest_sha256 = sha256_bytes(manifest)
     except BaseException as exc:
+        stop_heartbeat(staging)
         shutil.rmtree(staging, ignore_errors=True)
         if isinstance(exc, (UpdateError, UpdateCancelled)) or not isinstance(exc, Exception):
             raise
         raise ContentError from None
-    return PreparedUpdate(version, kind, target, staging, plan_path)
+    return PreparedUpdate(version, kind, target, staging, plan_path, manifest_sha256)
+
+
+def staged_root(kind: str, staging: Path) -> Path:
+    """一覧(manifest)を作る・照らす根。Windows は new/DriftPilot、Mac は new/DriftPilot.app。"""
+    if kind == INSTALL_WINDOWS_ZIP:
+        return Path(staging) / NEW_DIR / _download.ZIP_ROOT
+    return Path(staging) / NEW_DIR / _download.APP_NAME
+
+
+def _read_limited(path: Path, limit: int) -> bytes:
+    with open(path, "rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ManifestMismatch(path.name)
+    return data
+
+
+def read_verified_manifest(staging: Path, manifest_sha256: str) -> tuple[bytes, list[list]]:
+    """manifest.json の指紋が manifest_sha256 と同じで、plan.json の指紋が manifest に書いたものと同じときだけ、
+    (plan.json のバイト列, 一覧) を返す。違えば・読めなければ ManifestMismatch。
+    """
+    try:
+        manifest = _read_limited(Path(staging) / MANIFEST_NAME, MANIFEST_MAX_BYTES)
+        plan_data = _read_limited(Path(staging) / PLAN_NAME, PLAN_MAX_BYTES)
+    except OSError:
+        raise ManifestMismatch(MANIFEST_NAME) from None
+    plan_sha256, entries = parse_manifest(manifest, manifest_sha256)
+    if sha256_bytes(plan_data) != plan_sha256:
+        raise ManifestMismatch(PLAN_NAME)
+    return plan_data, entries
+
+
+def verify_staged(kind: str, staging: Path, entries: list[list]) -> None:
+    """準備のフォルダーの新しい中身を一覧にし直し、entries と同じか照らす。違えば ManifestMismatch。"""
+    compare_manifest(entries, manifest_entries(staged_root(kind, staging)))
 
 
 def discard(prepared: PreparedUpdate | None) -> None:
     """準備のフォルダーを消す(確かめの窓の「やめる」と、新しい版が始まらなかったとき)。消せなくても誤りにしない。"""
     if prepared is not None:
+        stop_heartbeat(prepared.staging)
         shutil.rmtree(prepared.staging, ignore_errors=True)
 
 
@@ -308,8 +437,18 @@ def start_applier(
 
     書かれたら真。起動できない・先に終わった・時間切れは偽(時間切れのときは起動したものを止める)。
     今の版と切り離して起動する(Windows は DETACHED_PROCESS、Mac は start_new_session)。shell は使わない。
+
+    起動の直前に、準備で覚えた一覧の指紋(manifest_sha256)で manifest.json・plan.json・新しい中身を照らし直し、
+    違えば起動せずに偽(bugfix 2026-12-09)。指紋は --manifest-sha256 で入れ替える側にも渡す(入れ替える直前にも照らす)。
     """
     argv = [str(applier_executable(prepared.kind, prepared.staging)), "--apply-update", str(prepared.plan_path)]
+    if prepared.manifest_sha256:
+        try:
+            _plan_data, entries = read_verified_manifest(prepared.staging, prepared.manifest_sha256)
+            verify_staged(prepared.kind, prepared.staging, entries)
+        except ManifestMismatch:
+            return False
+        argv += [FLAG_MANIFEST, prepared.manifest_sha256]
     options: dict[str, Any] = {
         "cwd": str(prepared.staging),
         "stdin": subprocess.DEVNULL,
@@ -359,22 +498,57 @@ def _stale_candidates(kind: str, target: Path, home: Path | None) -> list[Path]:
     return found
 
 
+def _newest_time(path: Path) -> float:
+    """フォルダーと、そのすぐ下の物の、いちばん新しい更新の時刻(中のファイルへの追記はフォルダーの時刻を変えないため)。"""
+    newest = path.lstat().st_mtime
+    for child in path.iterdir():
+        try:
+            newest = max(newest, child.lstat().st_mtime)
+        except OSError:
+            continue
+    return newest
+
+
+def _held_by_live_preparer(path: Path, now: float, is_alive: Callable[[int], bool]) -> bool:
+    """印(preparing.json)の pid が動いていて、印を PREPARING_KEEP_SECONDS の中で触っているか(準備している最中)。"""
+    mark = path / PREPARING_MARK
+    try:
+        if mark.is_symlink() or not mark.is_file():
+            return False
+        if now - mark.lstat().st_mtime > PREPARING_KEEP_SECONDS:
+            return False
+        with open(mark, "rb") as stream:
+            data = json.loads(stream.read(PREPARING_MARK_MAX_BYTES + 1).decode("utf-8"))
+        pid = data.get("pid") if isinstance(data, dict) else None
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
+            return False
+        return bool(is_alive(pid))
+    except Exception:  # noqa: BLE001 - 印が読めなければ、時刻だけで決める
+        return False
+
+
 def cleanup_stale(
     *,
     kind: str | None = None,
     target: Path | None = None,
     home: Path | None = None,
     now: float | None = None,
+    is_alive: Callable[[int], bool] | None = None,
 ) -> list[Path]:
-    """配った物で動いているときだけ、10 分より古い(更新の時刻で見る)準備のフォルダーと控えを消す。消したものを返す。
+    """配った物で動いているときだけ、10 分より古い準備のフォルダーと控えを消す。消したものを返す。
 
+    古さは、フォルダーとそのすぐ下の物のいちばん新しい更新の時刻で見る。準備している DriftPilot の印(preparing.json)の
+    pid が動いていて、印を 60 分の中で触っていれば、古くても消さない(準備の側は印を 60 秒ごとに触り直す)。
     消すのは、準備の場所の X.Y.Z のフォルダー、Windows の _update の backup-X.Y.Z、Mac の .app の隣の
-    .DriftPilot-X.Y.Z-backup.app だけ。ファイル(last-failed.log など)は消さない。消せなくても誤りにしない。
+    .DriftPilot-X.Y.Z-backup.app だけ。ファイル(last-failed.log など)と、戻せなかった控え(backup-keep-…)は消さない。
+    消せなくても誤りにしない。is_alive は pid が動いているかを確かめる関数(省くと apply._is_alive)。
     """
     kind = install_kind() if kind is None else kind
     if kind not in SUPPORTED_KINDS:
         return []
     now = time.time() if now is None else now
+    if is_alive is None:
+        from driftpilot.update.apply import _is_alive as is_alive  # apply は prepare を読むので、ここで読む
     removed: list[Path] = []
     try:
         target = install_target(kind) if target is None else Path(target)
@@ -383,11 +557,36 @@ def cleanup_stale(
         return []
     for path in candidates:
         try:
-            if now - path.lstat().st_mtime <= STALE_SECONDS:
+            if now - _newest_time(path) <= STALE_SECONDS:
                 continue
         except OSError:
+            continue
+        if _held_by_live_preparer(path, now, is_alive):
             continue
         shutil.rmtree(path, ignore_errors=True)
         if not path.exists():
             removed.append(path)
     return removed
+
+
+def take_failed_notice(
+    *, kind: str | None = None, target: Path | None = None, home: Path | None = None
+) -> str | None:
+    """失敗の知らせの印(failed-notice)があれば消し、last-failed.log の場所を返す(無ければ None)。
+
+    入れ替える側が、更新できなかったときに書く。--update-failed で起動し直せなかったときも、次に手で起動したときに
+    知らせを出すため(packaging/gui_main.py が起動のときに呼ぶ)。配った物で動いているときだけ。例外は上げない。
+    """
+    try:
+        kind = install_kind() if kind is None else kind
+        if kind not in SUPPORTED_KINDS:
+            return None
+        target = install_target(kind) if target is None else Path(target)
+        root = staging_root(kind, target, home)
+        flag = root / FAILED_NOTICE
+        if flag.is_symlink() or not flag.is_file():
+            return None
+        flag.unlink()
+        return str(root / LAST_FAILED_LOG)
+    except Exception:  # noqa: BLE001 - 知らせを出せなくても起動は止めない
+        return None

@@ -25,6 +25,9 @@ def machine_stdout() -> Iterator[TextIO]:
     buffer を持たない標準出力(StringIO など)は、文字コードの無い文字列の口なのでそのまま使う。
     """
     stdout = sys.stdout
+    if stdout is None:  # `>&-` などで標準出力が無いときは、どこにも書かない口を貸す
+        yield io.StringIO()
+        return
     buffer = getattr(stdout, "buffer", None)
     if buffer is None:
         yield stdout
@@ -47,5 +50,12 @@ def write_machine(text: str) -> None:
 
 
 def open_machine_file(path: str, mode: str) -> TextIO:
-    """機械が読むファイルを UTF-8・`\\n` で開く。CLI が開く出力ファイルはすべてこれを通す。"""
+    """機械が読むファイルを UTF-8・`\\n` で開く。CLI が開く出力ファイルはすべてこれを通す。
+
+    "x" は排他作成(上書きしない)で、権限は 0600(POSIX。伏せない出力が入るため)。
+    """
+    if mode == "x":
+        from driftpilot.storage.files import open_new_private  # selfcheck が読み込む層なので、使うときに読む
+
+        return open_new_private(path, "w", encoding=ENCODING, newline=NEWLINE)  # type: ignore[return-value]
     return open(path, mode, encoding=ENCODING, newline=NEWLINE)

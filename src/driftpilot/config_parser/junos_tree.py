@@ -31,14 +31,14 @@ TREE_VERSION は、brace_tree の版・junos_set_tree の版・この見分け�
 """
 
 from driftpilot import i18n
+from driftpilot.config_parser.brace_tree import PROTECT, _words, build_brace_tree
 from driftpilot.config_parser.brace_tree import TREE_VERSION as BRACE_TREE_VERSION
-from driftpilot.config_parser.brace_tree import _words, build_brace_tree
 from driftpilot.config_parser.flat_tree import _ATTACH_ORDER, DuplicateLine, FlatNode, FlatTree
 from driftpilot.config_parser.junos_set_tree import KIND_DEACTIVATE, KIND_SET, read_set_lines
 from driftpilot.config_parser.junos_set_tree import TREE_VERSION as SET_TREE_VERSION
 
-# 見分けの規則・木の作り方と、上の 2 つの版をまとめた版(`brace-tree-v2` + `junos-set-tree-v2` + 規則 → この版)
-TREE_VERSION = "junos-tree-v3"
+# 見分けの規則・木の作り方と、上の 2 つの版をまとめた版(`brace-tree-v3` + `junos-set-tree-v2` + 規則 → この版)
+TREE_VERSION = "junos-tree-v4"
 # まとめた元の版(テストが固定して、変えたときに気づけるようにする)
 COMPOSED_OF = (BRACE_TREE_VERSION, SET_TREE_VERSION)
 
@@ -196,7 +196,8 @@ def _build_set(text: str) -> FlatTree:
 
 def _split_path(elements: list[str]) -> tuple[list[str], str, list[str], bool]:
     """見出しと葉のテキストの並び(根から)を、(`inactive: ` を外した並び, 最上位の語, 残りの語, 読まずに残すか)にする。"""
-    stripped = [element.removeprefix(INACTIVE) for element in elements]
+    # `inactive: protect: X` の順でも `protect: ` を外す(brace_tree は頭の印だけを外す。ADR-0224 決定 2。B18)
+    stripped = [element.removeprefix(INACTIVE).removeprefix(PROTECT) for element in elements]
     words = _words(stripped[0])
     unread = any(item.startswith(_UNREAD_HEADS) for item in stripped)
     return stripped, (words[0] if words else ""), [*words[1:], *stripped[1:]], unread

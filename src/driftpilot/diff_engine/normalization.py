@@ -20,6 +20,7 @@ import yaml
 
 from driftpilot import i18n
 from driftpilot.config_parser.platforms import FLAT_PLATFORMS
+from driftpilot.raw_keys import MAX_MATCH_CHARS, heavy_shape
 
 # 利用者に見える誤りの文。言語に合わせて読み込むときに 1 回だけ選ぶ(messages は読まない決まりのため、ここに持つ)
 _TEXTS_JA = {
@@ -34,6 +35,7 @@ _TEXTS_JA = {
     "description_pattern_string": "{rule_id}: description と pattern は文字列にしてください",
     "replacement_string": "{rule_id}: replacement は文字列にしてください",
     "pattern_invalid": "{rule_id}: pattern または replacement が不正です: {error}",
+    "pattern_heavy": "{rule_id}: pattern は重い形の式なので使えません(重なる文字の繰り返しが続く形)",
     "platform_string": "{rule_id}: platform は空でない文字列にしてください",
     "platform_scope": "{rule_id}: platform を付けるルールの scope は config にしてください",
     "platform_newline": "{rule_id}: platform を付けるルールの replacement に改行は書けません(行数が変わるため)",
@@ -56,6 +58,7 @@ _TEXTS_EN = {
     "description_pattern_string": "{rule_id}: description and pattern must be strings",
     "replacement_string": "{rule_id}: replacement must be a string",
     "pattern_invalid": "{rule_id}: invalid pattern or replacement: {error}",
+    "pattern_heavy": "{rule_id}: the pattern cannot be used because its shape is too heavy (repeats of overlapping characters in a row)",
     "platform_string": "{rule_id}: platform must be a non-empty string",
     "platform_scope": "{rule_id}: the scope of a rule with platform must be config",
     "platform_newline": "{rule_id}: the replacement of a rule with platform cannot contain a line break (it would change the line count)",
@@ -145,6 +148,9 @@ def parse_rules(data: Any) -> list[NormalizationRule]:
             pattern.sub(replacement, "")
         except (re.error, IndexError) as e:
             raise ValueError(_T["pattern_invalid"].format(rule_id=rule_id, error=e)) from e
+        if heavy_shape(raw["pattern"]):
+            # Python の re には時間切れが無いので、重い形の式は読み込みで断る(調査 2026-12-09 の A9)
+            raise ValueError(_T["pattern_heavy"].format(rule_id=rule_id))
         platform = raw.get("platform")
         if platform is not None:
             if not isinstance(platform, str) or not platform.strip():
@@ -217,13 +223,20 @@ def apply_rules_traced(
     """
     changed: dict[str, list[int]] = {r.id: [] for r in rules}
     protected = {p: _protected_lines(text, p) for p in {r.platform for r in rules if r.platform is not None}}
+    # 同梱でないルール(利用者のファイル)は、単純比較の設定と同じく行の先頭 MAX_MATCH_CHARS 文字だけに当てる
+    # (長い行で重い式が止まらないように。調査 2026-12-09 の A9)。同梱のルールは今までどおり行全体に当てる
+    builtin = frozenset(_builtin())
+    bounded = {rule.id for rule in rules if rule not in builtin}
     lines: list[str] = []
     for line_no, original in enumerate(text.splitlines(), start=1):
         line = original
         for rule in rules:
             if rule.platform is not None and line_no in protected[rule.platform]:
                 continue
-            new = rule.pattern.sub(rule.replacement, line)
+            if rule.id in bounded and len(line) > MAX_MATCH_CHARS:
+                new = rule.pattern.sub(rule.replacement, line[:MAX_MATCH_CHARS]) + line[MAX_MATCH_CHARS:]
+            else:
+                new = rule.pattern.sub(rule.replacement, line)
             if new != line:
                 changed[rule.id].append(line_no)
                 line = new

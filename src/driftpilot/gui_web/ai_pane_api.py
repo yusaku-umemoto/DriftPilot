@@ -62,12 +62,13 @@ class AiPaneApi(Api):
         """「プロンプト」を選んだとき(比較の窓と同じく使用中を変える)。"""
         return self._with_form(self._compare._use_profile, index, label, "prompt")
 
-    def answer_preview(self, yes: Any, instructions: Any = None) -> dict[str, Any]:
+    def answer_preview(self, yes: Any, instructions: Any = None, number: Any = None) -> dict[str, Any]:
         """送信前の確認の答え。「送信する」(yes が真)のときだけ送る。
 
         instructions は指示の欄を直したときだけ渡す、指示の部分の文の並び(REQ-266。直さなければ None)。
+        number は答えた確認の番号(view.preview.id。比較の窓と同じく、待っている確認と違えば送らない)。
         """
-        return self._with_form(self._compare._answer_preview, yes, instructions)
+        return self._with_form(self._compare._answer_preview, yes, instructions, number)
 
     def cancel(self) -> dict[str, Any]:
         """「中止」(比較の窓と同じ。送った要求は止められないので、届いた答えを捨てる)。"""
@@ -76,6 +77,10 @@ class AiPaneApi(Api):
     def set_full_text(self, checked: Any) -> dict[str, Any]:
         """「差分＋全文を送る」を変えたとき(比較の窓と同じ)。"""
         return self._with_form(self._compare._set_full_text, checked)
+
+    def set_send_masked(self, checked: Any) -> dict[str, Any]:
+        """「秘密語を伏せて送る」を変えたとき(比較の窓と同じ。ADR-0270 決定2)。"""
+        return self._with_form(self._compare._set_send_masked, checked)
 
     def close(self) -> dict[str, Any]:
         """この窓を閉じる。比較の窓の右の面に戻す処理は、窓の closed の知らせから行う。"""

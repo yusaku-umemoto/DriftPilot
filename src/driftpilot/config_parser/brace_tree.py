@@ -7,15 +7,19 @@
 - 最初の空白でない字が `#` の行(`##` も `#` 1 つも)は木に入れない。引用符の外で、行頭か空白の後ろにある
   `#` から行末までは落とす(`ge-0/0/0#1` のような語の中の `#` は落とさない)
 - 注釈 `/* … */`(引用符の外。複数行も可)は木に入れない。閉じなければ止める
-- 掃除して空になった行は飛ばす。`replace:` だけの行は木に入れない(次の行の頭に付く印として外す)
-- 行頭の `replace: ` は外す。`inactive: `・`delete: `・`insert ` は外さない(読むかどうかは写しの側が決める)
+- 掃除して空になった行は飛ばす。`replace:`・`protect:` だけの行は木に入れない(次の行の頭に付く印として外す)
+- 行頭の `replace: `・`protect: ` は外す。`inactive: `・`delete: `・`insert ` は外さない(読むかどうかは写しの側が決める)
+- 画面の印の行(`{master:0}`・`{backup:1}` などと、設定モードの `[edit]`・`[edit …]`)は木に入れない。行頭のページャーの印
+  (`---(more)---`・`---(more 50%)---`)は外し、残りが空なら行を飛ばす
+- 見出しの入れ子が MAX_DEPTH 段を超えれば BraceStructureError("deep")
 
 文の区切り(1 行 1 文。掃除した後の行で見る):
 - `{` で終わる行は見出し(`{` の前の語全体がテキスト)、`;` で終わる行は葉、`}` だけの行は見出しを閉じる
 - `;`・`{`・`}` のどれでも終わらない行は、次の空でない行が `{` だけならその見出し(`{` を別の行に書く形)、
   そうでなければ `;` を書き忘れた葉として読む。`{` だけの行が見出しに使われずに残れば止める
 - 行の途中に引用符の外の `{`・`}`・`;` がある行(1 行に 2 つ以上の文)は止める
-- `[ a b ]` を含む葉は、前の語と各要素の組にした葉に展開する(要素の昇順。行番号は元の行)
+- `[ a b ]` を含む葉は、前の語と各要素の組にした葉に展開する(要素の昇順。行番号は元の行)。`[` は語の頭のときだけ開き、`]` は開いたリストの語の終わりの
+  ときだけ閉じ。語の中の `a[1]` はリストではなく語のまま(PAN-OS の set・XML と同じ文にする。2026-12-09)
 
 組んだ木は B型・D型と同じ FlatTree / FlatNode。見出しも葉も scope_id は使わない。
 形が崩れていれば BraceStructureError で止める。推測で閉じない(切り詰められたログを黙って読まない)。
@@ -27,18 +31,32 @@
 - 渡さない(既定)ときは、行の終わりまでに閉じない引用符は、その行の BraceStructureError("quote")
 """
 
+import re
 from collections.abc import Callable
 
 from driftpilot import i18n
 from driftpilot.config_parser.flat_tree import DuplicateLine, FlatNode, FlatTree
 
 # 組み立ての規則の版。規則を変えたら上げる
-TREE_VERSION = "brace-tree-v2"
+TREE_VERSION = "brace-tree-v3"
 
 _QUOTE = '"'
 _REPLACE = "replace: "
 _REPLACE_MARK = "replace:"
+# 頭から外す印(`replace: ` と `protect: `。B18)。印だけの行も木に入れない
+PROTECT = "protect: "
+_STRIP_HEADS = (_REPLACE, PROTECT)
+_MARK_ONLY = frozenset((_REPLACE_MARK, PROTECT.strip()))
 _DELIMITERS = frozenset("{};")
+# 木に入れない画面の印の行(EX・QFX のバーチャルシャーシ・冗長構成の `{master:0}`・`{backup:1}`、設定モードの `[edit]`・`[edit …]`)
+_SCREEN_MARK = re.compile(
+    r"\{(?:master|backup|linecard|primary|secondary)(?::[A-Za-z0-9_-]+)?\}"
+    r"|\[edit(?: [^\[\]{};\"]*)?\]"
+)
+# 行頭のページャーの印(`---(more)---`・`---(more 50%)---`)。後ろの消しの字(\b)と空白も外す。残りが空なら行を落とす
+_PAGER = re.compile(r"^\s*-{2,}\(more(?: [0-9]{1,3}%)?\)-{2,}[\s\x08]*")
+# 見出しの入れ子の深さの上限。超えたら BraceStructureError("deep")(下流の再帰で RecursionError を出さないため)
+MAX_DEPTH = 200
 
 
 class BraceStructureError(ValueError):
@@ -63,6 +81,7 @@ _STRUCTURE_JA = {
     "list": "[ と ] が同じ行の中で対になっていません",
     "multi": "1 行が 1 つの文({{ で終わる見出し・; で終わる文・}} だけの行)になっていません",
     "unbalanced": "{{ と }} の対応が取れません(}} が多いか、閉じていない見出しがあります。ファイルが途中で切れている可能性があります)",
+    "deep": "見出しの入れ子が深すぎます(" + str(MAX_DEPTH) + " 段まで)",
 }
 _STRUCTURE_EN = {
     "head": "config, line {line}: ",
@@ -71,6 +90,7 @@ _STRUCTURE_EN = {
     "list": "[ and ] are not paired within the same line",
     "multi": "a line is not a single statement (a heading ending with {{, a statement ending with ;, or a line holding only }})",
     "unbalanced": "{{ and }} do not match (there is an extra }}, or a heading is not closed; the file may have been cut off)",
+    "deep": "headings are nested too deeply (up to " + str(MAX_DEPTH) + " levels)",
 }
 _STRUCTURE = i18n.choose(_STRUCTURE_JA, _STRUCTURE_EN)
 
@@ -95,6 +115,11 @@ def _clean_lines(text: str, multiline: Callable[[str], str] | None = None) -> li
         else:
             if not in_comment and raw.lstrip().startswith("#"):
                 continue
+            if not in_comment:
+                # 画面の印(`{master:0}`・`[edit …]`・`---(more 50%)---`)は config ではないので落とす。行番号は変えない
+                if _SCREEN_MARK.fullmatch(raw.strip()):
+                    continue
+                raw = _PAGER.sub("", raw, count=1)
             out = []
             quoted = False
             start_line = line_no
@@ -140,7 +165,7 @@ def _clean_lines(text: str, multiline: Callable[[str], str] | None = None) -> li
             carried_line = start_line
             continue
         line = "".join(out).strip()
-        if line and line != _REPLACE_MARK:
+        if line and line not in _MARK_ONLY:
             out_lines.append((start_line, line))
     if carried is not None:
         raise BraceStructureError("quote", carried_line)
@@ -149,10 +174,34 @@ def _clean_lines(text: str, multiline: Callable[[str], str] | None = None) -> li
     return out_lines
 
 
+def _word_end(line: str, start: int) -> int:
+    """line[start] から始まる語の終わり(次の、引用符の外の空白か `{ } ;` の位置。無ければ行の長さ)。"""
+    quoted = False
+    index = start
+    while index < len(line):
+        ch = line[index]
+        if quoted:
+            if ch == "\\":
+                index += 1
+            elif ch == _QUOTE:
+                quoted = False
+        elif ch == _QUOTE:
+            quoted = True
+        elif ch.isspace() or ch in "{};":
+            return index
+        index += 1
+    return index
+
+
 def _outside(line: str) -> list[tuple[int, str]]:
-    """引用符の外にある区切りの字 `{ } ; [ ]` の (位置, 字)。引用符は掃除の段階で閉じているのが前提。"""
+    """引用符の外にある区切りの字 `{ } ; [ ]` の (位置, 字)。引用符は掃除の段階で閉じているのが前提。
+
+    `[` は語の頭にあるときだけリストの開き、`]` はリストが開いていて語の終わりにあるときだけ閉じ(PAN-OS の set の読み方と同じ)。
+    語の中の `[`・`]`(`a[1]`)は区切りではなく語の字(XML の値・set の形と同じ文になる。2026-12-09)。
+    """
     found: list[tuple[int, str]] = []
     quoted = False
+    list_open = False
     index = 0
     while index < len(line):
         ch = line[index]
@@ -163,8 +212,14 @@ def _outside(line: str) -> list[tuple[int, str]]:
                 quoted = False
         elif ch == _QUOTE:
             quoted = True
-        elif ch in "{};[]":
+        elif ch in "{};":
             found.append((index, ch))
+        elif ch == "[" and (index == 0 or line[index - 1].isspace()):
+            found.append((index, ch))
+            list_open = True
+        elif ch == "]" and list_open and _word_end(line, index) == index + 1:
+            found.append((index, ch))
+            list_open = False
         index += 1
     return found
 
@@ -206,10 +261,14 @@ def _one_line(words: list[str], multiline: Callable[[str], str] | None) -> list[
 
 
 def _text(raw: str, multiline: Callable[[str], str] | None = None) -> str:
-    """語の間の空白を 1 つにし、頭の `replace: ` を外す。改行を含む語は multiline で 1 語に直す。"""
+    """語の間の空白を 1 つにし、頭の `replace: `・`protect: ` を外す。改行を含む語は multiline で 1 語に直す。
+
+    `protect` は木に入れない(ADR-0224 決定 2。set の形の `protect <経路>` と同じく、印を外して同じノードとして読む。B18)。
+    """
     text = " ".join(_one_line(_words(raw), multiline))
-    if text.startswith(_REPLACE):
-        text = text[len(_REPLACE) :].strip()
+    while text.startswith(_STRIP_HEADS):
+        head = next(head for head in _STRIP_HEADS if text.startswith(head))
+        text = text[len(head) :].strip()
     return text
 
 
@@ -284,6 +343,8 @@ def build_brace_tree(text: str, platform: str, *, multiline: Callable[[str], str
                 raise BraceStructureError("multi", line_no)
             if heading_only:
                 index += 1
+            if len(stack) >= MAX_DEPTH:
+                raise BraceStructureError("deep", line_no)
             node = headings.get((key_base, heading))
             if node is None:
                 node = container._add(FlatNode(heading, parent, line_no))

@@ -25,6 +25,7 @@ import difflib
 import hashlib
 import os
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -74,6 +75,13 @@ from driftpilot.llm_settings import (
 from driftpilot.messages import CONFIG_CHANGED_ELSEWHERE, gui_language_invalid
 from driftpilot.messages import UCW_TEXTS as _T
 
+# BOM 付きの UTF-8 の頭(読むときに外す。書くときは付けない)
+UTF8_BOM = b"\xef\xbb\xbf"
+# Windows で os.replace がほかのプログラムに開かれていて PermissionError になったときのやり直し(回数と、1 回目の待ちの秒。
+# 待ちは回ごとに伸ばす。update/apply.py の _retry と同じ考え)。Windows のときだけやり直す(テストで差し替える)
+REPLACE_TRIES = 5
+REPLACE_PAUSE_SECONDS = 0.1
+_RETRY_REPLACE = os.name == "nt"
 # 画面から書ける項目(ADR-0071 決定1)。これ以外の名前は update_llm_items が断る(prompt_template は ADR-0079 決定5 で外した)
 WRITABLE = ("max_diffs", "max_total_diffs", PROMPT_CHARS_KEY, "extra_secret_words")
 # 消す関数だけを残す項目(ADR-0075 決定3。REQ-116 §2 で関数は残す)。api_key は remove_api_key だけで消す
@@ -206,9 +214,11 @@ def _load(path: Path, expected_digest: str | None) -> tuple[bytes | None, tomlki
         raise ConfigChanged(CONFIG_CHANGED_ELSEWHERE)
     if data is None:
         return None, tomlkit.document()
-    parse_section(data, path)  # 読み込みと同じ決まりで、TOML として読めるか・[llm] が表かを先に見る
+    # BOM 付きの UTF-8 は BOM を外して読む(書くときは BOM なしの UTF-8。ハッシュは読んだままのバイト列で比べる)
+    body = data.removeprefix(UTF8_BOM)
+    parse_section(body, path)  # 読み込みと同じ決まりで、TOML として読めるか・[llm] が表かを先に見る
     try:
-        text = data.decode("utf-8").replace("\r\n", "\n")
+        text = body.decode("utf-8").replace("\r\n", "\n")
         return data, tomlkit.parse(text)
     except Exception:  # noqa: BLE001 - tomlkit の例外の本文は使わない(値が入りうるため)
         raise SettingsError(_T["toml_unreadable"].format(path=path)) from None
@@ -305,23 +315,41 @@ def _edit_words(array: Array, words: Sequence[str]) -> None:
             _insert_word(array, i1 + common + offset, word)
 
 
+def _replace(source: Path, target: Path) -> None:
+    """os.replace。Windows で PermissionError のときだけ、待ちを伸ばしながら REPLACE_TRIES 回まで試す。"""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if not _RETRY_REPLACE or attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(REPLACE_PAUSE_SECONDS * (attempt + 1))
+
+
 def _write(path: Path, text: str) -> str:
     """同じフォルダの一時ファイルに書いてから os.replace で置き換える。返すのは書いた内容のハッシュ。
 
     失敗したら一時ファイルを消し、元のファイルはそのまま残す(SettingsError。文は場所と理由だけ)。
     一時ファイルは mkstemp で作るので、置き換えた後のファイルは持ち主だけが読める権限になる。
+    置き換える前に fsync する。設定ファイルがシンボリックリンクなら、リンクは残してリンクの先を置き換える。
+    Windows でほかのプログラムが開いていて PermissionError になったときは、短く待って数回やり直す(_replace)。
     """
     data = text.encode("utf-8")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    except OSError as exc:
-        raise SettingsError(_T["cannot_write"].format(path=path, reason=exc.strerror or type(exc).__name__)) from None
+        target = path.resolve() if path.is_symlink() else path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    except (OSError, RuntimeError) as exc:  # RuntimeError: 古い Python の resolve のリンクの輪
+        reason = getattr(exc, "strerror", None) or type(exc).__name__
+        raise SettingsError(_T["cannot_write"].format(path=path, reason=reason)) from None
     temp = Path(name)
     try:
         with os.fdopen(handle, "wb") as fh:
             fh.write(data)
-        os.replace(temp, path)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace(temp, target)
     except OSError as exc:
         temp.unlink(missing_ok=True)
         raise SettingsError(_T["cannot_write"].format(path=path, reason=exc.strerror or type(exc).__name__)) from None

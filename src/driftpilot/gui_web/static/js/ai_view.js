@@ -18,6 +18,7 @@
 import { make, text } from "./dom.js";
 import { confirm, notice, panel } from "./dialog.js";
 import { renderAnswer } from "./answer_view.js";
+import { updateAnswer } from "./answer_view.js"; // 届くたびの描き直しは、変わった所だけ
 import { bubble, copyButton, copyIcon, copyText } from "./answer_copy.js";
 import { revealCharacters } from "./character.js"; // キャラクターの絵（ADR-0174 / REQ-236）
 import { createVoice } from "./voice.js"; // 入力欄の横のマイクのボタン（ADR-0233 / REQ-341）
@@ -134,6 +135,7 @@ function render(next) {
   paintBusy();
   renderAi(next.ai);
   renderFullText(next.full_text);
+  renderSendMasked(next.send_masked);
   // まとめて比べたときも、全部の組をまとめた送る文の全文を見せる1件の確認（ADR-0152 決定3。組のチェックは無い）
   if (next.preview !== null && next.preview.id !== shown.preview) {
     shown.preview = next.preview.id;
@@ -264,13 +266,24 @@ function paintPartial(blocks, stoppedNote, thinking) {
         partialBubble.before(partialAvatar);
       }
     }
-    const answer = make("div", "pilot-answer", null);
-    renderAnswer(answer, blocks);
-    const parts = [answer];
-    if (stoppedNote) {
-      parts.push(make("p", "pilot-note pilot-lines", stoppedNote));
+    // 変わっていないブロック（と答えの欄・止めた知らせ）の要素は残す
+    let answer = partialBubble.firstElementChild;
+    if (answer === null || !answer.classList.contains("pilot-answer")) {
+      answer = make("div", "pilot-answer", null);
+      partialBubble.replaceChildren(answer);
     }
-    partialBubble.replaceChildren(...parts);
+    updateAnswer(answer, blocks);
+    const oldNote = answer.nextElementSibling;
+    if (!stoppedNote) {
+      if (oldNote !== null) {
+        oldNote.remove();
+      }
+    } else if (oldNote === null || oldNote.textContent !== stoppedNote) {
+      if (oldNote !== null) {
+        oldNote.remove();
+      }
+      partialBubble.append(make("p", "pilot-note pilot-lines", stoppedNote));
+    }
   } else if (partialBubble !== null) {
     // 考えだけの知らせで、前の流れの吹き出しが残っていれば外す
     partialBubble.remove();
@@ -522,6 +535,14 @@ function renderFullText(fullText) {
   note("send-full-text-note", fullText.note);
 }
 
+// 「秘密語を伏せて送る」（ADR-0270 決定2）。チェック・押せるか・外している間の注意の文は Python の値で描くだけ
+function renderSendMasked(sendMasked) {
+  const check = $("send-masked");
+  check.checked = sendMasked.checked;
+  check.disabled = !sendMasked.enabled;
+  note("send-masked-note", sendMasked.note);
+}
+
 // 1つのボタンの名前と押せるか（ADR-0148 決定5・REQ-312 §4.1 / ADR-0218 決定3）。
 // 欄が空なら「定型の質問で解析」（send。can_send_llm が真のときだけ押せる）、
 // 文字があり can_follow_up が真なら「続けて質問」（ask。今の追加の質問）、そうでなければ「表示中の差分に質問」（shown。
@@ -665,6 +686,26 @@ function partsBody(preview, state) {
   return { body, boxes };
 }
 
+// 「送る文をすべてコピー」（ADR-0270 決定3）。今の欄の文（直した指示を含む）を元の並びでつなぎ、後ろに Python が渡した
+// copy_tail（送る直前に足す答えの書き方の決まり）を足してコピーする。欄が長くて見えていない所も含む。コピーした後は少しの間、文を替えて知らせる
+function previewCopyButton(preview, boxes) {
+  const button = make("button", "pilot-button pilot-button--secondary", preview.copy);
+  button.type = "button";
+  let timer = null;
+  button.addEventListener("click", async () => {
+    let body = preview.payload;
+    if (preview.parts !== null) {
+      const edited = boxes.map((box) => box.el.value);
+      body = preview.parts.map((piece) => (piece.editable ? edited.shift() : piece.text)).join("");
+    }
+    await copyText(body + preview.copy_tail, button);
+    text(button, preview.copy_done);
+    clearTimeout(timer);
+    timer = setTimeout(() => text(button, preview.copy), 2000);
+  });
+  return button;
+}
+
 // 送信前のプレビュー（ADR-0018 決定6）。既定のフォーカスと Esc は「送信しない」。答えを Python に渡すだけで、送るかは Python が決める。
 // 指示の欄を直したときだけ、指示の欄の文の並びを渡す（直さなければ null。Python が確かめて送るかを決める）。
 async function showPreview(preview) {
@@ -672,6 +713,10 @@ async function showPreview(preview) {
   if (preview.full_text !== null) {
     // 変更後の全文も送るときは、先頭に目立つ帯で出す（ADR-0158 決定6）
     parts.push(make("p", "pilot-band pilot-band--warning", preview.full_text));
+  }
+  if (preview.unmasked !== null) {
+    // 秘密語を伏せずに送るときも、先頭に目立つ帯で出す（ADR-0270 決定2）
+    parts.push(make("p", "pilot-band pilot-band--warning", preview.unmasked));
   }
   parts.push(make("p", "", preview.summary));
   if (preview.notes.length > 0) {
@@ -689,9 +734,11 @@ async function showPreview(preview) {
   if (preview.unsent_shapes.length > 0) {
     parts.push(area(preview.unsent_shapes.join("\n"), "pilot-input pilot-mono pilot-nowrap"));
   }
+  parts.push(previewCopyButton(preview, boxes));
   const yes = await panel(preview.title, parts, preview.send, preview.dont_send);
   const instructions = yes && state.edited ? boxes.map((box) => box.el.value) : null;
-  await afterPreview(await call("answer_preview", yes, instructions));
+  // 答えた確認の番号も渡す（待っている確認と違えば Python は送らない。送り先の確認・伏せる語の確認と同じ照合）
+  await afterPreview(await call("answer_preview", yes, instructions, preview.id));
 }
 
 // --- 作る ---
@@ -712,6 +759,7 @@ export function createAiView(options) {
   $("ai-ask").addEventListener("click", () => aiAction());
   // 「差分＋全文を送る」を変えたら Python に渡す（入れられるかは Python が決め、返した値で描き直す）
   $("send-full-text").addEventListener("change", () => act("set_full_text", $("send-full-text").checked));
+  $("send-masked").addEventListener("change", () => act("set_send_masked", $("send-masked").checked));
   question.addEventListener("input", () => renderAsk());
   // Shift+Enter（Ctrl・Alt・⌘ なし）は、ボタンが押せるときだけボタンと同じ動き。押せないときは何もしない（改行も入れない）。
   // Enter だけは改行（ブラウザーの既定）。日本語の変換を確定する Enter（isComposing・229）では、Shift を押していても送らない（ADR-0216 決定5）

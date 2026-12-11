@@ -97,7 +97,7 @@ GAIA_SCOPES: tuple[FlatScope, ...] = (
         note="利用者の名前が添字。`password-hash` の行などの送らない行は、写しの段で入れない",
     ),
     FlatScope(
-        "FLAT-14", "checkpoint_gaia", r"(?:set|add) bonding group (?P<n>\d+)", "bonding group {n}",
+        "FLAT-14", "checkpoint_gaia", r"(?:set|add) bonding group (?P<n>[0-9]{1,10})", "bonding group {n}",
         "add bonding group 1 interface eth2",
         note="スコープの語が 2 語(`bonding group`)。添字はグループの番号",
     ),

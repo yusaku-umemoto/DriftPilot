@@ -1892,6 +1892,12 @@ def with_full_text(plan: LlmPlan) -> LlmPlan:
     return LlmPlan(first=replace(plan.first, include_after_text=True), send=send)
 
 
+def with_unmasked(plan: LlmPlan) -> LlmPlan:
+    """秘密語を伏せずに送る計画(ADR-0270 決定2)。送らない1回目と送る2回目の両方に付ける(承認の照合が一致する)。"""
+    send = None if plan.send is None else replace(plan.send, mask_secrets=False)
+    return LlmPlan(first=replace(plan.first, mask_secrets=False), send=send)
+
+
 def wants_preview(plan: LlmPlan | None, outcome: CompareOutcome) -> bool:
     """1回目の結果からプレビューに進むか。送る内容があるときだけ(差分なし・送れる行なしでは送らない)。"""
     return plan is not None and plan.send is not None and outcome.llm is not None and outcome.llm.reason == "dry_run"
@@ -2643,7 +2649,7 @@ def _source_probe(outcome: CompareOutcome, index: int) -> tuple[str, str] | None
             return None
         d = diffs[index]
         if d["op"] == "changed":
-            for column, (before, after) in d["fields"].items():
+            for _column, (before, after) in d["fields"].items():
                 for side, value in (("after", after), ("before", before)):
                     text = _value_search_text(value)
                     if text:

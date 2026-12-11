@@ -12,6 +12,7 @@ JSON では exclusions の後ろに platform_used(使った系統の名前。指
 """
 
 import json
+import re
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -60,6 +61,17 @@ from driftpilot.segmentation import Segment
 from driftpilot.value_text import value_text
 
 SIDES = (("before", CLI_RENDER_SIDE_BEFORE), ("after", CLI_RENDER_SIDE_AFTER))
+
+
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def visible(text: str) -> str:
+    """人向けの text に出す文字のうち、制御文字(改行とタブは除く C0・DEL・C1)を `\\x1b` のような見える表記にする。
+
+    ファイル名・id・label・差分の行に ESC などが入っていても、端末を操作させない。JSON の出力には使わない。
+    """
+    return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
 
 
 def _plain(value: Any) -> Any:
@@ -312,7 +324,7 @@ def to_text_all(outcome: MultiCompareOutcome) -> str:
         for u in outcome.error_outputs:
             command = u.segment.command if u.segment.command is not None else CLI_RENDER_UNKNOWN_COMMAND
             out.append(cli_render_unpaired_line(u.side == "before", u.segment.number, command, u.segment.line_count))
-    return "\n".join(out)
+    return visible("\n".join(out))
 
 
 def to_text(outcome: CompareOutcome) -> str:
@@ -328,7 +340,7 @@ def to_text(outcome: CompareOutcome) -> str:
                 n = sum(1 for c in outcome.candidates if c.side == side)
                 out.append(cli_render_select(label, n))
             out += _split_text(label, seg[side])
-        return "\n".join(out)
+        return visible("\n".join(out))
     if outcome.kind is None or seg is None:
         return ""
     out: list[str] = []
@@ -354,7 +366,7 @@ def to_text(outcome: CompareOutcome) -> str:
     out += [exclusion_line(e) for e in outcome.exclusions]
     if outcome.llm is not None and outcome.llm.reason != "disabled":
         out += llm_section_lines(_plain_llm(outcome.llm))
-    return "\n".join(out)
+    return visible("\n".join(out))
 
 
 def _plain_llm(llm: LlmAnalysis) -> LlmAnalysis:

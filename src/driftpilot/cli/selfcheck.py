@@ -98,6 +98,7 @@ GUI_WEB_FILES = (
     "static/js/status_progress.js",  # 比較の窓の状態の行の進み具合の棒と経過の描き直し(REQ-398)
     "static/js/column_filter.js",  # 結果の表の列の絞り込みの値の一覧の窓(REQ-391)
     "static/js/find_bar.js",  # 比較の窓の「探す」の行と、ログビューアーの探すのキー(REQ-396)
+    "static/js/raw_view.js",  # 単純比較の表の、見えている行だけを作る部品(ADR-0272)
     "static/js/marks.js",
     "static/js/raw_options.js",
     "static/js/raw_rule_text.js",

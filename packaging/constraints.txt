@@ -3,6 +3,10 @@
 # Windows だけの部品（pythonnet・clr_loader。pywebview の依存）は、Windows の .venv の pip freeze から足す（REQ-103）。
 # その版は、2026-11-08 に決定者の Windows の build\pkg-venv の pip freeze から足した（cffi・clr_loader・pycparser・pythonnet）。
 # cffi・pycparser は、更新の署名の確かめに使う cryptography（REQ-253 §9。本体の依存）の依存として Mac でも要る（版は今のまま）。
+# PyInstaller・ライセンスの文の道具の依存（Mac のビルド用 venv の版。macholib は Mac だけ）。
+# Windows だけの部品（pywin32-ctypes・pefile。PyInstaller の依存）は、Windows 機の pip freeze で版を確かめて足す（未固定）。
+# --require-hashes は使わない（保留。ADR が要る）。
+altgraph==0.17.5
 annotated-types==0.8.0
 anyio==4.15.1
 bottle==0.13.4
@@ -19,11 +23,15 @@ jaraco.context==6.1.2
 jaraco.functools==4.6.0
 jiter==0.17.0
 keyring==25.7.0
+macholib==1.16.4 ; sys_platform == "darwin"
 more-itertools==11.2.1
 ntc_templates==9.3.0
 openai==3.32.0
+packaging==26.4
+pip-licenses==6.0.1
 proxy_tools==0.1.0
 pycparser==3.12
+prettytable==3.19.0
 pydantic==2.14.1
 pydantic_core==2.50.1
 pyobjc-core==13.0
@@ -41,3 +49,4 @@ tomlkit==0.15.2
 truststore==0.10.5
 typing-inspection==0.4.4
 typing_extensions==4.16.0
+wcwidth==0.9.6

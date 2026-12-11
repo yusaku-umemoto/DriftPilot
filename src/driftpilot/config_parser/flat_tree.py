@@ -24,6 +24,9 @@ _ATTACH_ORDER = itertools.count()
 # 1行を展開してできるスコープの数の上限。超える行は展開せずに未解釈にする
 MAX_EXPANSION = 4096
 
+# 範囲・列挙の 1 つの部分(`4` か `1-4`)。数字は ASCII の 0-9 だけ(全角などを数と見ない。長すぎる数で int() が落ちない)
+_INDEX_PART = re.compile(r"([0-9]{1,10})(?:-([0-9]{1,10}))?")
+
 # 値に見える語(IPv4 / IPv6 / MAC / 範囲・列挙 / 長い16進数)。数字だけの語は添字のことが多いので含めない
 _VALUE_WORD = re.compile(
     r"\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?"
@@ -108,8 +111,21 @@ class FlatTree(_Container):
     def __init__(self, platform: str) -> None:
         super().__init__()
         self.platform = platform
-        self.warnings: list[DuplicateLine] = []
-        self._dup_lines: list[DuplicateLine] = []
+        # 重複の記録はスコープごとに持ち、まとめ直し(_merge)は warnings を読むときに 1 回だけ行う
+        # (exclude_duplicates をスコープの数だけ呼ぶと、毎回全件をまとめ直して 2 乗になっていた。B19)
+        self._dup_lines: dict[tuple[str, ...], list[DuplicateLine]] = {}
+        self._warnings: list[DuplicateLine] | None = []
+
+    @property
+    def warnings(self) -> list[DuplicateLine]:
+        """重複の記録(行を共有する記録は 1 件にまとめたもの)。値を含めない。"""
+        if self._warnings is None:
+            self._warnings = _merge([record for records in self._dup_lines.values() for record in records])
+        return self._warnings
+
+    @warnings.setter
+    def warnings(self, value: list[DuplicateLine]) -> None:
+        self._warnings = value
 
     def all_children(self) -> Iterator[FlatNode]:
         """実在する行のノードを、元の config の行の順で返す(暗黙のノードは返さず、その子は返す)。
@@ -140,8 +156,9 @@ class FlatTree(_Container):
 
     def add_duplicates(self, found: Iterable[DuplicateLine]) -> None:
         """extractor が見つけた値の食い違いを足し、行を共有する記録を1件にまとめ直す。"""
-        self._dup_lines.extend(found)
-        self.warnings = _merge(self._dup_lines)
+        for record in found:
+            self._dup_lines.setdefault(record.scope, []).append(record)
+        self._warnings = None
 
     def exclude_duplicates(self, scope: tuple[str, ...], lines: Iterable[int]) -> None:
         """extractor が自分の規則で重複を決める行を、それまでの記録から外す。1行だけになった記録は捨てる。
@@ -149,21 +166,30 @@ class FlatTree(_Container):
         木の判定(line_key)は値の位置を知らないため、何本も書ける行(利用者ごとの行など)を重複とみなすことがある。
         """
         drop = set(lines)
+        records = self._dup_lines.get(scope)
+        if not records:
+            return
         kept: list[DuplicateLine] = []
-        for record in self._dup_lines:
-            rest = record.lines if record.scope != scope else tuple(line for line in record.lines if line not in drop)
+        for record in records:
+            rest = tuple(line for line in record.lines if line not in drop)
             if len(rest) > 1:
                 kept.append(DuplicateLine(record.scope, rest))
-        self._dup_lines = kept
-        self.warnings = _merge(kept)
+        self._dup_lines[scope] = kept
+        self._warnings = None
 
 
 def expand_indexes(token: str) -> list[int] | None:
-    """`1-4` や `1,3` を数の並びにする。逆順の範囲、MAX_EXPANSION を超えるものは None。同じ数は1つにする。"""
+    """`1-4` や `1,3` を数の並びにする。逆順の範囲、MAX_EXPANSION を超えるものは None。同じ数は1つにする。
+
+    数の形でない部分(空・`20-`・`21-1`・全角の数字・11 桁以上)があるものも None(行を未解釈に残す。B20)。
+    """
     values: list[int] = []
     for part in token.split(","):
-        low, dash, high = part.partition("-")
-        if not dash:
+        m = _INDEX_PART.fullmatch(part)
+        if m is None:
+            return None
+        low, high = m.group(1), m.group(2)
+        if high is None:
             values.append(int(low))
             continue
         start, stop = int(low), int(high)
@@ -197,13 +223,37 @@ def _combinations(scope: FlatScope, m: re.Match[str]) -> list[dict[str, str]] | 
     return [{**groups, **dict(combo)} for combo in itertools.product(*choices)]
 
 
+def _untab(line: str) -> str:
+    """引用符 `"` の外の、タブを含む空白の並びを空白 1 つにする(語の間のタブを空白と同じに読む)。引用符の中は変えない。"""
+    if "\t" not in line:
+        return line
+    out: list[str] = []
+    quoted = False
+    index = 0
+    while index < len(line):
+        ch = line[index]
+        if not quoted and ch.isspace():
+            end = index
+            while end < len(line) and line[end].isspace():
+                end += 1
+            run = line[index:end]
+            out.append(" " if "\t" in run else run)
+            index = end
+            continue
+        if ch == '"':
+            quoted = not quoted
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
 def build_flat_tree(text: str, scopes: tuple[FlatScope, ...] = SIR_SCOPES, platform: str = "fujitsu_sir") -> FlatTree:
     """平坦な config のテキストを木にする。空行は飛ばす。行の前後の空白は落とす。"""
     tree = FlatTree(platform)
     by_id = {scope.id: scope for scope in scopes}
     bare: list[DuplicateLine] = []
     for line_no, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
+        line = _untab(raw.strip())
         if not line:
             continue
         hit = _match(scopes, line)

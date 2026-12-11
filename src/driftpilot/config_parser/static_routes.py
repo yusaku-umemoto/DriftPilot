@@ -1,7 +1,7 @@
 """A型のトップレベルと NXOS の VRF スコープにあるスタティックルート。"""
 
 from dataclasses import dataclass, field
-from ipaddress import IPv4Address, IPv4Network, IPv6Address, ip_address, ip_network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from typing import Any
 import re
 
@@ -38,6 +38,15 @@ def _number(token: str) -> bool:
     return token.isascii() and token.isdigit()
 
 
+def _masked_network(destination: str, mask: str) -> IPv4Network | IPv6Network:
+    """`<宛先>/<マスク>` の網。マスクは左から 1 が続くネットマスクだけ(ワイルドカード `0.0.0.255`・飛び飛びのマスクは
+    ライブラリが別の長さに読み替えるので ValueError にし、行を未解釈に残す。調査の低の項目)。"""
+    network = ip_network(f"{destination}/{mask}", strict=False)
+    if str(network.netmask) != mask:
+        raise ValueError("not a netmask")
+    return network
+
+
 def _route(m: re.Match[str], ctx: _Ctx, version: int) -> bool:
     body = m["body"]
     parts = body.split()
@@ -63,7 +72,7 @@ def _route(m: re.Match[str], ctx: _Ctx, version: int) -> bool:
             mask = parts.pop(0)
             if _address(mask, 4) is None:
                 return False
-            destination = ip_network(f"{destination_text}/{mask}", strict=False)
+            destination = _masked_network(destination_text, mask)
         else:
             return False
     except ValueError:
@@ -152,7 +161,7 @@ def _asa_route(m: re.Match[str], ctx: _Ctx, version: int) -> bool:
             # マスクは IPv4 のアドレスの形だけ読む(`24` のような長さは未解釈。今の `ip route` の `_route` と同じ確かめ方)
             if _address(groups["mask"], 4) is None:
                 return False
-            destination = ip_network(f"{groups['dest']}/{groups['mask']}", strict=False)
+            destination = _masked_network(groups["dest"], groups["mask"])
         else:
             destination = ip_network(groups["dest"], strict=False)
     except ValueError:

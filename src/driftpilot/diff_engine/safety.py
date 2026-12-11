@@ -4,7 +4,8 @@
 ここでは、それを警告として報告する。
 
 - 安全網2: ツリーに対象があるのに、IR のカテゴリが0件の状態(`check_empty_categories`)
-- 安全網3: ツリー差分があるのに structured 差分が0件の食い違い(`check_tree_mismatch`)
+- 安全網3: ツリー差分があるのに structured 差分が0件の食い違い(`check_tree_mismatch`)。
+  structured 差分が1件以上でも、どの差分でも説明できないツリー差分の行があれば知らせる(2026-12-09 の直し)
 
 hier_config の unified_diff は食い違いの検算にだけ使い、本文は結果に含めない(ADR-0009 決定2)。
 """
@@ -107,20 +108,165 @@ def check_empty_categories(tree: HConfig, ir: IR, side: Side) -> list[SafetyWarn
 
 
 def check_tree_mismatch(before_tree: HConfig, after_tree: HConfig, diffs: list[Diff]) -> list[SafetyWarning]:
-    """ツリー差分があるのに structured 差分が0件なら、食い違いとして1件返す。
+    """ツリー差分と structured 差分の食い違いを1件返す。
 
-    unified_diff は変更前から変更後への向きで呼び、行数だけを detail に入れる。
+    unified_diff は変更前から変更後への向きで呼び、行数だけを detail に入れる(本文・値は入れない)。
+    structured 差分が0件なら、ツリー差分の行数だけを持つ1件。1件以上あるときも、ツリー差分の変わった行のうち
+    structured 差分の値・項目名で説明できない行があれば、その行数(unexplained_lines)を足して1件返す
+    (IR に入らない行の変更が、ほかの差分に紛れて消えないように)。突き合わせは語の一致で行う粗い形で、
+    説明できるかに迷う行は説明できる側に倒す(偽の警告を増やさない)。
     """
-    if diffs:
-        return []
-    tree_lines = len(list(before_tree.unified_diff(after_tree)))
+    tree_diff = list(before_tree.unified_diff(after_tree))
+    tree_lines = len(tree_diff)
     if tree_lines == 0:
         return []
-    return [
-        SafetyWarning(
-            kind="tree_diff_mismatch",
-            side=None,
-            category=None,
-            detail={"tree_diff_lines": tree_lines},
-        )
-    ]
+    if not diffs:
+        detail: dict[str, int] = {"tree_diff_lines": tree_lines}
+    else:
+        unexplained = _unexplained_lines(tree_diff, diffs, isinstance(before_tree, HConfig))
+        if unexplained == 0:
+            return []
+        detail = {"tree_diff_lines": tree_lines, "unexplained_lines": unexplained}
+    return [SafetyWarning(kind="tree_diff_mismatch", side=None, category=None, detail=detail)]
+
+
+_TOKEN_SPLIT = re.compile(r"[\s,\"']+")
+_MAX_NGRAM = 16
+# 1語の値がこの長さ以上なら、行の語の中に含まれるだけでも説明できるとみなす(`#config-version=…:user=…` など)
+_MIN_SUBSTRING = 6
+_RANGE = re.compile(r"(\d{1,9})-(\d{1,9})")
+
+
+def _tokens(text: str) -> list[str]:
+    return [token for token in _TOKEN_SPLIT.split(text.lower()) if token]
+
+
+class _DiffWords:
+    """structured 差分から集めた語。single は1語の値、multi は複数語の値、names は対象の名前、block はブロックごとの追加・削除の有無。"""
+
+    def __init__(self, diffs: list[Diff]) -> None:
+        self.single: set[str] = set()
+        self.multi: set[str] = set()
+        self.names: set[str] = set()
+        self.block = False
+        for diff in diffs:
+            self._add(diff.get("before"))
+            self._add(diff.get("after"))
+            name = diff.get("name")
+            if name is not None:
+                self._add(name)
+                self.names.update(_tokens(str(name).split(" > ")[0]))
+            path = diff.get("path") or ()
+            if path:
+                last = str(path[-1])
+                self._add(last)
+                self._add(last.replace("_", " "))
+                self._add(last.replace("_", "-"))
+            else:
+                self.block = True
+        self.long = [word for word in self.single if len(word) >= _MIN_SUBSTRING]
+        self.numbers = {int(word) for word in self.single if word.isdigit() and len(word) <= 9}
+
+    def _in_range(self, word: str) -> bool:
+        """`13-20` のような番号の範囲の語に、差分の番号(ポート・VLAN など)が入るか。"""
+        found = _RANGE.fullmatch(word)
+        if not found:
+            return False
+        low, high = int(found.group(1)), int(found.group(2))
+        return any(low <= number <= high for number in self.numbers)
+
+    def _add(self, value: object) -> None:
+        if value is None or isinstance(value, bool):
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                self._add(item)
+            return
+        if isinstance(value, (list, tuple, set, frozenset)):
+            for item in value:
+                self._add(item)
+            return
+        for line in str(value).splitlines():
+            for segment in line.split(" > "):
+                words = _tokens(segment)
+                if len(words) == 1:
+                    self.single.add(words[0])
+                    self.single.update(part for part in words[0].split("/") if part)
+                elif words:
+                    self.multi.add(" ".join(words))
+
+    def explains(self, text: str, ancestors: tuple[str, ...]) -> bool:
+        """行が structured 差分のどれかで説明できるか。親の行に差分の対象の名前があれば、その中の行は説明できるとみなす。"""
+        words = _tokens(text)
+        if not words or any(word in self.single for word in words):
+            return True
+        if any(long in word for word in words for long in self.long):
+            return True
+        if self.numbers and any(self._in_range(word) for word in words):
+            return True
+        if self.names and any(word in self.names for ancestor in ancestors for word in _tokens(ancestor)):
+            return True
+        for start in range(len(words)):
+            for end in range(start + 2, min(len(words), start + _MAX_NGRAM) + 1):
+                if " ".join(words[start:end]) in self.multi:
+                    return True
+        return False
+
+
+def _parse_tree_diff(tree_diff: list[str], indented: bool) -> list[tuple[str, str, tuple[str, ...], tuple[str, ...], str]]:
+    """変わった行だけを (符号, 行の鍵, 祖先の行の鍵の並び, 祖先の行の本文の並び, 行の本文) にする。
+
+    A型(hier_config)は字下げの後ろに `- `/`+ ` が付き、符号の無い行は親の文脈。B型(FlatTree)は `符号 親 > 子` の形。
+    """
+    changed: list[tuple[str, str, tuple[str, ...], tuple[str, ...], str]] = []
+    stack: list[tuple[int, str, str]] = []
+    for number, raw in enumerate(tree_diff):
+        if not indented:
+            sign, _, body = raw.partition(" ")
+            segments = body.split(" > ")
+            keys = tuple(f"{sign} {' > '.join(segments[:i])}" for i in range(1, len(segments)))
+            changed.append((sign, f"{sign} {body}", keys, tuple(segments[:-1]), segments[-1]))
+            continue
+        stripped = raw.lstrip(" ")
+        indent = len(raw) - len(stripped)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        sign = stripped[0] if stripped[:2] in ("- ", "+ ") else ""
+        text = stripped[2:] if sign else stripped
+        key = f"{sign or '='}#{number}"
+        if sign:
+            changed.append((sign, key, tuple(k for _, k, _ in stack), tuple(t for _, _, t in stack), text))
+        stack.append((indent, key, text))
+    return changed
+
+
+def changed_tree_lines(before_tree: HConfig, after_tree: HConfig) -> list[tuple[str, str, tuple[str, ...], tuple[str, ...], str]]:
+    """木の差分の変わった行(_parse_tree_diff の形)。伏せる値だけが変わった行を探すのに使う(ADR-0269)。"""
+    return _parse_tree_diff(list(before_tree.unified_diff(after_tree)), isinstance(before_tree, HConfig))
+
+
+def _unexplained_lines(tree_diff: list[str], diffs: list[Diff], indented: bool) -> int:
+    """ツリー差分の変わった行のうち、structured 差分の値・項目名・対象の名前のどれとも語が合わない行の数。
+
+    丸ごと足した・消したブロック(見出しと中の行)は、structured 差分にブロックごとの追加・削除があれば説明できるとみなす。
+    """
+    words = _DiffWords(diffs)
+    changed = _parse_tree_diff(tree_diff, indented)
+    keys = {key for _, key, _, _, _ in changed}
+    parents = {ancestor for _, _, ancestors, _, _ in changed for ancestor in ancestors}
+    explained = []
+    for sign, key, ancestors, texts, text in changed:
+        in_block = key in parents or any(a in keys and a.startswith(sign) for a in ancestors)
+        explained.append((words.block and in_block) or words.explains(text, texts))
+    # 同じ親の下で同じ語で始まる行の消えたものと足したもの(値の変更)は、どちらかが説明できれば両方説明できるとみなす
+    groups: dict[tuple[tuple[str, ...], str], list[int]] = {}
+    for index, (_, _, _, texts, text) in enumerate(changed):
+        head = _tokens(text)[:1]
+        if head:
+            groups.setdefault((texts, head[0]), []).append(index)
+    for members in groups.values():
+        signs = {changed[i][0] for i in members}
+        if len(signs) == 2 and any(explained[i] for i in members):
+            for i in members:
+                explained[i] = True
+    return explained.count(False)

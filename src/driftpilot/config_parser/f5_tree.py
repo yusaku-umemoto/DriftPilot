@@ -31,7 +31,7 @@ Junos・PAN-OS の波かっこの木(brace_tree。1 行 1 文)では読めない
 - 閉じの `}` が足りない・多いときは F5StructureError("unbalanced")(推測で閉じない)
 
 行のまま持つ塊(Tcl の文):
-- 最上位の見出しが `ltm rule `・`gtm rule `・`pem irule `・`sys icall script ` で始まるもの、と、どの段でも見出しのテキストが
+- 最上位の見出しが `ltm rule `・`gtm rule `・`pem irule `・`sys icall script `・`cli script ` で始まるもの、と、どの段でも見出しのテキストが
   `implementation`・`presentation`・`html-help`・`definition`・`macro` のものは、中を文として読まない
 - 塊が始まるのは、その見出しを開く `{` が行の最後の字のときだけ。同じ行の中で閉じる形は普通の文として読む。行の途中で開いて、閉じないまま
   行が終わるときは F5StructureError("tcl_inline")
@@ -74,7 +74,7 @@ __all__ = [
 ]
 
 PLATFORM = "f5_bigip"
-TREE_VERSION = "f5-tree-v1"
+TREE_VERSION = "f5-tree-v2"
 
 # FlatNode の scope_id に入れる印
 SCOPE_HEADING = "F5-heading"
@@ -86,13 +86,16 @@ SCOPE_IMISH = "F5-imish"
 ANON_TEXT = "{}"
 
 # 最上位の見出しがこれで始まるとき、中を Tcl の塊として行のまま持つ
-TCL_TOP_PREFIXES = ("ltm rule ", "gtm rule ", "pem irule ", "sys icall script ")
+# `cli script` は tmsh のスクリプト(Tcl。proc の本文に `{` `}` が入る)
+TCL_TOP_PREFIXES = ("ltm rule ", "gtm rule ", "pem irule ", "sys icall script ", "cli script ")
 # どの段でも、見出しのテキストがこれのとき、中を Tcl の塊として行のまま持つ
 TCL_HEADINGS = frozenset({"implementation", "presentation", "html-help", "definition", "macro"})
 
 _QUOTE = '"'
 _IMISH_START = "!!! imish configuration starts here"
 _IMISH_END = "!!! imish configuration ends here"
+# 見出しの入れ子の深さの上限。超えたら F5StructureError("deep")(下流の再帰で RecursionError を出さないため)
+MAX_DEPTH = 200
 
 
 class F5StructureError(ValueError):
@@ -116,6 +119,7 @@ _STRUCTURE_JA = {
     "tcl_open": "iRule などの Tcl の本文が閉じていません(ファイルが途中で切れている可能性があります)",
     "tcl_close": "iRule などの Tcl の本文の閉じが、開いた行と同じ字下げの }} だけの行になっていません",
     "tcl_inline": "iRule などの Tcl の本文が、行の途中の {{ で開いたまま、その行が終わっています",
+    "deep": "見出しの入れ子が深すぎます(" + str(MAX_DEPTH) + " 段まで)",
 }
 _STRUCTURE_EN = {
     "head": "config, line {line}: ",
@@ -124,6 +128,7 @@ _STRUCTURE_EN = {
     "tcl_open": "the Tcl body of an iRule or the like is not closed (the file may have been cut off)",
     "tcl_close": "the Tcl body of an iRule or the like is not closed by a line holding only }} at the same indentation as the opening line",
     "tcl_inline": "the Tcl body of an iRule or the like is opened by a {{ in the middle of a line, and the line ends with it still open",
+    "deep": "headings are nested too deeply (up to " + str(MAX_DEPTH) + " levels)",
 }
 _STRUCTURE = i18n.choose(_STRUCTURE_JA, _STRUCTURE_EN)
 
@@ -254,7 +259,9 @@ class _Builder:
         return node
 
     def open(self, text: str, line_no: int) -> FlatNode:
-        """見出しを開く(同じ親の下の同じテキストの見出しは、前のノードを使う)。"""
+        """見出しを開く(同じ親の下の同じテキストの見出しは、前のノードを使う)。深さが MAX_DEPTH を超えれば F5StructureError("deep")。"""
+        if len(self.stack) >= MAX_DEPTH:
+            raise F5StructureError("deep", line_no)
         if text:
             node = self.heading(text, line_no, SCOPE_HEADING)
         else:

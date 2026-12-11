@@ -23,6 +23,14 @@ WRITE_TERMINAL_KEY = "show running-config"
 # (計算すると、表に ipv6 を足したときに ip が ipv6 にまとまり、show ip route と show ipv6 route が同じ組になる)
 ALIASES = {"interface": "interfaces"}
 
+# 直後の 1 語が名前になる語(補った後の形)。名前は補わず、打ったままの大文字小文字で持つ
+NAME_KEYWORDS = frozenset({
+    "vrf", "access-list", "access-lists", "route-map", "route-maps", "prefix-list", "prefix-lists",
+    "community", "community-list", "group", "name", "instance", "context", "tag",
+})
+# 直後の語が数字を含むときだけ名前(インターフェース・アドレス・番号)とみなす語。名前は補わず小文字で持つ
+DIGIT_NAME_KEYWORDS = frozenset({"interface", "interfaces", "vlan", "neighbor", "neighbors"})
+
 # 既知の語の表。初めて使うときに作る(coverage_show の読み込みの途中で segmentation が読まれるため、import を輪にしない)
 _VOCABULARY: frozenset[str] | None = None
 
@@ -131,31 +139,132 @@ def _index_key(head: str) -> str | None:
             sentences.add(" ".join(p for p in parts if p is not None))
             if len(sentences) > 1:
                 return None
-    return next(iter(sentences)) if sentences else None
+    return next(iter(sentences)) if sentences else _loose_index_key(words)
+
+
+def _loose_word(matcher: _Matcher, typed: str) -> str | None:
+    """1 文字の短い打ち方(`sh ip o n` の `o`)も認める照らし方。決定1 の照らし方で当たればその形、
+    当たらなくても打った語が 1 文字で全部の形の頭の字なら全部の形。
+
+    2 文字以上の短い打ち方は認めない(コーパスで `show system ha` が索引の `show system hardware` になった。`ha` は FortiGate の本物の語)。
+    """
+    word = _word_sentence(matcher, typed)
+    if word is not None:
+        return word
+    kind, _first, second = matcher
+    return second if kind != "regex" and len(typed) == 1 and second.startswith(typed) else None
+
+
+def _is_short(matcher: _Matcher, typed: str) -> bool:
+    """決定1 の照らし方では当たらない 1 文字の打ち方か。"""
+    return _word_sentence(matcher, typed) is None and _loose_word(matcher, typed) is not None
+
+
+def _same_word(a: str, b: str) -> bool:
+    """同じ語とみなすか。索引の書き方の揺れ(`neighbor` と `neighbors`)だけを同じにする。`ip` と `ipv6` は別。"""
+    return a == b or a + "s" == b or b + "s" == a
+
+
+def _unique_at(words: list[str], i: int) -> bool:
+    """i 番目の打った語が、その位置で 1 つの語に決まるか。
+
+    前の語が(短い打ち方も認めて)当たる索引の行を、語の数を問わずに全部見て、i 番目の語のうち打った語で始まるものを集める。
+    集まった語が 1 つ(`_same_word` の揺れは 1 つ)のときだけ決まる。i 番目が正規表現の語で打った語に当たる行があれば(引数かもしれない)決まらない。
+    """
+    found: set[str] = set()
+    for count, rows in _load_index().items():
+        if count <= i:
+            continue
+        for matchers in rows:
+            if any(_loose_word(m, w) is None for m, w in zip(matchers[:i], words[:i], strict=True)):
+                continue
+            kind, first, second = matchers[i]
+            if kind == "regex":
+                assert isinstance(first, re.Pattern)
+                if first.fullmatch(words[i]):
+                    return False
+                continue
+            if second.startswith(words[i]):
+                found.add(second)
+    if not found:
+        return False
+    base = min(found, key=len)
+    return all(_same_word(base, w) for w in found)
+
+
+def _loose_index_key(words: list[str]) -> str | None:
+    """決定1 の照らし方で当たりが無いとき、要る部分より短い 1 文字の打ち方(`o` など)も認めて照らし直す(ADR-0202 の追記)。
+
+    語の数が同じ索引の行で、短い打ち方も認めて当たる文がすべて同じで、短い打ち方をした位置のどれもが
+    その位置で 1 つの語に決まる(`_unique_at`)ときだけ、その文を返す。決まらなければ None(補わない。補い違えると別のコマンドと組になるため)。
+    """
+    sentences: set[str] = set()
+    short: set[int] = set()
+    for matchers in _load_index().get(len(words), ()):
+        parts = [_loose_word(m, w) for m, w in zip(matchers, words, strict=True)]
+        if any(part is None for part in parts):
+            continue
+        sentences.add(" ".join(p for p in parts if p is not None))
+        if len(sentences) > 1:
+            return None
+        short.update(i for i, (m, w) in enumerate(zip(matchers, words, strict=True)) if _is_short(m, w))
+    if not sentences or not short:
+        return None
+    if not all(_unique_at(words, i) for i in sorted(short)):
+        return None
+    return next(iter(sentences))
 
 
 def command_key(text: str, platform: str | None = None) -> str:
-    """組にするためのコマンドの名前。空白を詰めて小文字にする。
+    """組にするためのコマンドの名前。空白を詰めて小文字にする(名前を取る語の直後の名前は除く)。
 
     `write terminal` は固定の対応。次に ntc-templates の索引で照らし、略し方でそろえる(ADR-0202 決定1。
     `get sys stat` → `get system status`)。索引で決まらなければ、語ごとに既知の語の表で一意に前方一致すれば完全な語にする。
     一意でなければ元の語のまま。`|` の後ろは置き換えず、「前の部分 | 後ろの部分」の形にそろえる。
+    索引で当たりが無いときは、1 文字の打ち方(`sh ip o n` の `o`)も、その位置で 1 つの語に決まるときだけ認めて照らし直す(`_loose_index_key`)。
+    名前を取る語(`vrf`・`access-list` など。NAME_KEYWORDS)の直後の 1 語は、補わず打ったままの大文字小文字に戻す
+    (`vrf B` と `vrf brief`、`vrf A` と `vrf a` を同じキーにしない)。
     platform は REQ-121 の形どおり受け取るが、今は使わない(機種ごとの語の表は無い)。
     """
-    head, bar, tail = " ".join(text.split()).lower().partition("|")
-    words = head.split()
+    original_head, bar, tail = " ".join(text.split()).partition("|")
+    tail = tail.lower()
+    original = original_head.split()
+    words = [w.lower() for w in original]
     if _is_write_terminal(words):
         key = WRITE_TERMINAL_KEY
     else:
         indexed = _index_key(" ".join(words))
         if indexed is not None:
-            key = indexed
+            completed = indexed.split()
         else:
             vocabulary = _vocabulary()
-            key = " ".join(_complete(w, vocabulary) for w in words)
+            completed = [_complete(w, vocabulary) for w in words]
+        if len(completed) == len(words):
+            completed = _keep_names(completed, original)
+        key = " ".join(completed)
     if bar:
         key = f"{key} | {tail.strip()}".strip()
     return key
+
+
+def _keep_names(completed: list[str], original: list[str]) -> list[str]:
+    """名前を取る語の直後の 1 語(名前)を、補わず打ったままの大文字小文字に戻す。
+
+    `show ip route vrf B`・`vrf BR`・`vrf brief` が同じキーにならないように、また `vrf A` と `vrf a` を分けるため。
+    直後の語が既知の語の表にそのままある語なら、その語(小文字)のまま。インターフェースの名前は機器が大文字小文字を
+    区別しないので、数字を含む語だけ補わずに小文字のままにする(`show int stat` の補完は残す)。
+    """
+    vocabulary = _vocabulary()
+    result = list(completed)
+    for i in range(1, len(completed)):
+        keyword = completed[i - 1]
+        typed = original[i]
+        lowered = typed.lower()
+        if keyword in NAME_KEYWORDS:
+            result[i] = lowered if ALIASES.get(lowered, lowered) in vocabulary else typed
+        elif keyword in DIGIT_NAME_KEYWORDS and any(ch.isdigit() for ch in typed):
+            result[i] = lowered
+    return result
 
 
 def _is_write_terminal(words: list[str]) -> bool:

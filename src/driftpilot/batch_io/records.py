@@ -17,6 +17,7 @@ from driftpilot.core.types import SIDES
 from driftpilot.messages import BATCHIO_TEXTS as _T
 from driftpilot.messages import multi_pair_name
 from driftpilot.storage import JOB_KEY, PAIRED_BY_HAND_KEY, build_record, default_filename
+from driftpilot.storage.files import write_new_atomic
 
 # まとめての比較の保存の拡張子(JSON Lines)
 JSONL_SUFFIX = ".jsonl"
@@ -131,25 +132,28 @@ def _write_error(target: Path, exc: OSError) -> ResultsWriteError:
 
 
 def _write_new(path: str | os.PathLike[str], write: Any) -> Path:
-    """新しいファイルを UTF-8・`\\n` で書く。既にあれば上書きしない。親フォルダは自動では作らない。"""
+    """新しいファイルを UTF-8・`\\n` で書く。既にあれば上書きしない。親フォルダは自動では作らない。
+
+    一時ファイル(0600)に全部書いてから置くので、失敗しても書きかけは残らない。
+    """
     target = Path(path)
     try:
-        with open(target, "x", encoding="utf-8", newline="\n") as fh:
-            write(fh)
+        write_new_atomic(target, write, text=True)
+    except UnicodeEncodeError as exc:  # 孤立サロゲートなど UTF-8 にできない文字
+        raise ResultsWriteError(_T["results_cannot_write"].format(target=target, reason=type(exc).__name__)) from exc
     except OSError as exc:
         raise _write_error(target, exc) from exc
     return target
 
 
 def write_new_bytes(data: bytes, path: str | os.PathLike[str]) -> Path:
-    """バイト列を新しいファイルに書く(HTML・CSV の出力。ADR-0156 決定1)。既にあれば上書きしない(モード "xb")。
+    """バイト列を新しいファイルに書く(HTML・CSV の出力。ADR-0156 決定1)。既にあれば上書きしない。
 
     親フォルダは自動では作らない。失敗の文は _write_new と同じ ResultsWriteError。
     """
     target = Path(path)
     try:
-        with open(target, "xb") as fh:
-            fh.write(data)
+        write_new_atomic(target, lambda fh: fh.write(data))
     except OSError as exc:
         raise _write_error(target, exc) from exc
     return target

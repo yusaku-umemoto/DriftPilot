@@ -220,6 +220,34 @@ SECRET_WORDS: tuple[str, ...] = (
     # ADR-0230 決定1 (REQ-335)。Huawei VRP の `… plain <鍵>`（入力の形の鍵の前に付く語）。`plain-text-password` などの
     # `-` でつながった語は別の語のまま。表の `plain` を含む形（MSK-126・164・166 など）は今のとおり当たる
     "plain",
+    # 不具合の調べ(2026-12-09)の A2。一覧に無く、行が plain で送られていた語(IOS・NX-OS・ヤマハ・FortiGate・F5・PAN-OS・Gaia)。
+    # 書式は資料と照合していないので表の行は足さず、送らない側に落とす。見つかった語を 1 つずつ足す。
+    # `-password` などで終わる語は、同じ調べの第 2 回で、後ろに値があるときだけ masking.py が秘密語として扱う(`_suffix_secret`。ADR-0143 の追記)。
+    # `token` だけの語は足さない(`token.txt`・認証の方式の `Token`・列の名前に多く、ADR-0137 の UNS-03 は場所を parameter-map type に限る)。
+    # `token <値>` は、値が長い英数字の並びのときだけ masking.py が値を伏せる(第 2 回。ADR-0137 の追記)
+    "area-password",
+    "domain-password",
+    "account-password",
+    "proxy-ca-passphrase",
+    "sasl-password",
+    "hello-authentication",
+    "key-octet-string",
+    "md5key",
+    "enckey",
+    "enc-key",
+    "auth-key",
+    "secret-token",
+    "sae-private-key",
+    "password-encrypted",
+    "secure-key",
+    "user-pw",
+    "access-token",
+    "api-token",
+    "keytab",
+    "newpass",
+    # 同じ調べの「低」。Junos の set の形の公開鍵(MSK-155 の語。ssh-rsa・ssh-ed25519 と同じく送らない側に落とす)
+    "ssh-ecdsa",
+    "ssh-dsa",
 )
 
 # ADR-0199 決定3・4。値の接頭辞の例外はこの3つだけ。value は XML タグだけで見る。
@@ -284,8 +312,7 @@ _ALGO = (
 # 表の行は、今ゲートに当たる行には当たらない(今のまま表を引くか送らない)。`<>` の中の秘密語など、ゲートに当たらず今は送っている
 # 行にも当たらない(頭の形 GH-15〜19 には当たるので、送らない側に倒れる)。語の一覧は読み込み時の SECRET_WORDS で、
 # 設定で足した利用者の語は含まない(`_ALGO` と同じ限界)
-_ALL_SECRET_PIECES = "|".join(re.escape(w) for w in sorted(set(SECRET_WORDS), key=lambda w: (-len(w), w)))
-# パス・ファイル名の語(ADR-0247 決定3。REQ-375)。秘密語のゲートは、秘密語の出現がこの語の中だけなら数えない。ゲートと同じ数え方に
+_ALL_SECRET_PIECES = "|".join(re.escape(w) for w in sorted(set(SECRET_WORDS), key=lambda w: (-len(w), w)))# パス・ファイル名の語(ADR-0247 決定3。REQ-375)。秘密語のゲートは、秘密語の出現がこの語の中だけなら数えない。ゲートと同じ数え方に
 # そろえるため、_NO_SECRET・_NO_GATE も語ごとに見て、この語を外す。2 つの式は masking.py の `_PATH_WORD_REGEX`・`_FILE_WORD_REGEX` と
 # 同じ文字列(2 ファイルを互いに読まないため、写して持つ。テストで同じことを確かめる)。パスの語は、パスに使う文字と `/` だけでできて
 # `/` を含む語。`=`・`?`・`&`・`:`・引用符・かっこ・`<>` を含む語は外れる
@@ -318,7 +345,8 @@ _SHADOW_HASH_HEAD = r"!?\$(?:1|2a|2b|2y|5|6|7|y|gy)\$"
 # ADR-0247 決定2(REQ-375)の sshd の決まった形(MSK-173〜175。秘密の値を持たない形の pass)。語を 1 つの空白で区切った形に当てる。
 # IP は IPv4 か、`:` を含む 16 進と `:`・`.` の並び(IPv6)。`ps` の欄は ps aux(利用者名・PID・%CPU・%MEM・VSZ・RSS・TTY・STAT・START・TIME)と
 # ps -ef(利用者名・PID・PPID・C・時刻か日付・端末・hh:mm:ss)の並びだけで、どんな語でも前に付けてよいことにはしない
-_SSH_IP = r"(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)"
+# IPv6 の形は、最初の `:` までを `:` を含まない並びで取る(不具合の調べ 2026-12-09 の A8。`:` の並びで 2 乗にならないよう。当たる語は同じ)
+_SSH_IP = r"(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*)"
 _PS_AUX_COLUMNS = r"\S+ \d+ \d+\.\d+ \d+\.\d+ \d+ \d+ \S+ \S+ \S+ \d+:\d{2} "
 _PS_EF_COLUMNS = r"\S+ \d+ \d+ \d+ (?:\d{1,2}:\d{2}|\w{3}\d{2}|\d{4}) \S+ \d+:\d{2}:\d{2} "
 
@@ -1213,7 +1241,8 @@ UNSENT_FORMS: tuple[tuple[str, str], ...] = (
     ("UNS-06", r"logging ftp-server .+"),
     ("UNS-07", r"license .+"),
     ("UNS-08", r"ssh authentication publickey .+"),
-    ("UNS-09", r".*[a-z]+://[^/\s:@]+:[^/\s@]+@.*"),
+    # 頭の `.*` は英小文字でない文字で終わる形にする(不具合の調べ 2026-12-09 の A8。長い 1 行で 2 乗にならないよう。当たる行は同じ)
+    ("UNS-09", r"(?:.*[^a-z])?[a-z]+://[^/\s:@]+:[^/\s@]+@.*"),
     ("UNS-10", r"standby (?:\d+ )?authentication (?!.*\bkey-string\b).+"),
     ("UNS-11", r"vrrp \d+ (?:peer )?authentication text (?!.*\bkey-string\b).+"),
     ("UNS-12", r"authentication (?!.*\bkey-string\b).+"),
@@ -1247,7 +1276,7 @@ UNSENT_FORM_HEADS: tuple[tuple[str, str], ...] = (
     ("UNS-06", r"logging ftp-server"),
     ("UNS-07", r"license"),
     ("UNS-08", r"ssh authentication publickey"),
-    ("UNS-09", r".*[a-z]+://[^/\s@]*"),
+    ("UNS-09", r"(?:.*[^a-z])?[a-z]+://[^/\s@]*"),
     ("UNS-10", r"standby (?:\d+ )?authentication"),
     ("UNS-11", r"vrrp \d+ (?:peer )?authentication(?: text)?"),
     ("UNS-12", r"authentication"),
@@ -1326,10 +1355,21 @@ GATE_HEADS: tuple[tuple[str, str], ...] = (
     # （大文字・小文字は区別しない。`_` の無い変数もその語そのものなら当たる）、値（変数の後ろの最初の語）が文字そのもの
     # （`"` か `{` で始まる、または `[`・`$` で始まらず数字だけでもない）の行。場所の条件は付けない。
     # 秘密語を含む行（`set password "<値>"`・FortiGate の `set password ENC …`）は _guarded で外し、今の判定と記録の形のままにする
+    # 不具合の調べ(2026-12-09)の B1: 変数の前の名前空間(`static::`・`::` など)を外して見る(`set static::secret_key "<値>"`)
     ("GH-31", _guarded(
-        r"set (?:[^\s_]*_)*(?i:token|secret|password|passwd|pwd|apikey|passphrase)(?:_[^\s_]*)* "
+        r"set (?:[^\s:]*::)*(?:[^\s_:]*_)*(?i:token|secret|password|passwd|pwd|apikey|passphrase)(?:_[^\s_]*)* "
         r"(?:[\"{]|(?![\[$])(?!\d+(?: |$))\S)"
     )),
+    # 不具合の調べ(2026-12-09)。表の行は足さず、送らない側に落とす。場所の条件は付けない。
+    # GH-32 は A2 のヤマハ `sip server <番号> <アドレス> register …`(末尾に利用者名とパスワードが入る)
+    # GH-33 は B1 の F5 の iRule の `CRYPTO::sign|verify|encrypt|decrypt … -key <値>`(鍵が変数でも送らない)
+    # GH-34〜36 は「低」の短縮コマンド(IOS の `username <名> … pass <値>`・`ena sec <値>`・`snmp-server comm <値>`)。
+    # 誤検知が少ないよう、語の頭の決まった短縮だけにする(`password`・`secret`・`community` の全部の綴りは秘密語で当たる)
+    ("GH-32", r"sip server \d+ \S+ register "),
+    ("GH-33", r"(?:\S+ )*?\[?CRYPTO::(?:sign|verify|encrypt|decrypt)(?: \S+)*? -key "),
+    ("GH-34", r"username \S+ (?:\S+ )*?(?:pass|passw|passwo|passwor|sec|secr|secre)(?: \d+)? \S"),
+    ("GH-35", r"ena(?:b|bl|ble)? (?:pass|passw|passwo|passwor|sec|secr|secre)(?: |$)"),
+    ("GH-36", r"snmp-server comm(?:u|un|uni|unit)? \S"),
 )
 # 行の頭の形の場所の条件(書き方は UNSENT_FORM_SCOPES と同じ)。ここに無い形はどこでも当てる
 GATE_HEAD_SCOPES: dict[str, str] = {
@@ -1371,7 +1411,10 @@ LOG_PREFIXES: tuple[tuple[str, str, str], ...] = (
 )
 LOG_PREFIX_KINDS = ("time", "after_time", "any")
 # 頭を外す手順と、行の途中の key=value・ヘッダー・引数の決まり(masking.py)の版の名前。決まりを変えたら上げる。masking.py からは読まない
-LOG_LINE_RULES = "log-line-v5"
+# log-line-v6: 不具合の調べ(2026-12-09)の直し(形の一覧の頭の `no `・プロンプト・大文字、`\r\n` の後ろのヘッダー、
+# iRule の HTTP::header、`名前: 値`・JSON の鍵・URL の引数・Bearer・{SSHA}・トークンの形、とても長い行、折り返しの続き)。
+# 同じ調べの第 2 回(まだ配っていない同じ版の中の直し): `<英字と->-password` などの語、`token <値>`、1 語の名前の `token:`・`pw:`・`pass:`
+LOG_LINE_RULES = "log-line-v6"
 
 # 行のどこにあっても値を伏せる秘密のヘッダーの名前(ADR-0219 決定2。REQ-315)。大文字・小文字を問わない。
 # このほかに、`-` を 1 つ以上含み、`-` で区切った最後の部分が masking.py の `_KV_SECRET_PARTS` の語の名前(`X-API-Key` など)も当てる

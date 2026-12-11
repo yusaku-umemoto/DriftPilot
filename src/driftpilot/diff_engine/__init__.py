@@ -5,12 +5,20 @@ from collections import Counter
 from hier_config import HConfig
 from hier_config.exceptions import DuplicateChildError
 
-from driftpilot.config_parser import IR, FlatTree, field_conflicts, parse_config_with_tree, top_level_merged_lines
+from driftpilot.config_parser import (
+    IR,
+    FlatTree,
+    align_interface_names,
+    field_conflicts,
+    parse_config_with_tree,
+    top_level_merged_lines,
+)
 from driftpilot.config_parser.tree import duplicate_path
 from driftpilot.diff_engine.compare import compare
 from driftpilot.diff_engine.normalization import NormalizationRule, builtin_rules, load_rules
 from driftpilot.diff_engine.raw import RawCompareResult, compare_raw
-from driftpilot.diff_engine.safety import check_empty_categories, check_tree_mismatch
+from driftpilot.diff_engine.safety import changed_tree_lines, check_empty_categories, check_tree_mismatch
+from driftpilot.diff_engine.secret_values import secret_value_diffs
 from driftpilot.diff_engine.show import ShowCompareResult, compare_show
 from driftpilot.diff_engine.types import CompareResult, Diff, DuplicateLineError, SafetyWarning, Side
 
@@ -40,8 +48,18 @@ def compare_configs(before_text: str, after_text: str, platform: str | None = No
     """
     before_ir, before_tree = _parse_side(before_text, platform, "before")
     after_ir, after_tree = _parse_side(after_text, platform, "after")
-    diffs = compare(before_ir, after_ir)
+    # 片方だけが Cisco の決まった短縮の名前(`Gi0/1` と `GigabitEthernet0/1`)は、正式な名前にそろえて比べ、知らせる
+    # (2026-12-09 のバグの調べの直し)。ツリー差分との突き合わせは、名前の行の違いを説明できるそろえる前の差分で行う
+    aligned_before, aligned_after, before_renames, after_renames = align_interface_names(before_ir, after_ir, platform)
+    diffs = compare(aligned_before, aligned_after)
+    tree_diffs = compare(before_ir, after_ir) if before_renames or after_renames else diffs
+    # 伏せる値だけが変わった行(IR は値を持たない)も差分にする(ADR-0269)。木の差分との突き合わせでも説明できる行にする
+    secrets = secret_value_diffs(changed_tree_lines(before_tree, after_tree), diffs)
+    if secrets:
+        diffs, tree_diffs = [*diffs, *secrets], [*tree_diffs, *secrets]
     warnings = [
+        *_alias_warnings(before_renames, "before"),
+        *_alias_warnings(after_renames, "after"),
         *_merged_warnings(before_text, platform, "before"),
         *_merged_warnings(after_text, platform, "after"),
         *_duplicate_warnings(before_tree, "before"),
@@ -50,7 +68,7 @@ def compare_configs(before_text: str, after_text: str, platform: str | None = No
         *_conflict_warnings(after_text, platform, "after"),
         *check_empty_categories(before_tree, before_ir, "before"),
         *check_empty_categories(after_tree, after_ir, "after"),
-        *check_tree_mismatch(before_tree, after_tree, diffs),
+        *check_tree_mismatch(before_tree, after_tree, tree_diffs),
     ]
     return CompareResult(
         diffs=diffs,
@@ -91,6 +109,14 @@ def _duplicate_line_numbers(text: str, scope: tuple[str, ...], line: str) -> tup
             numbers.append(number)
         parents.append((indent, normalized))
     return tuple(numbers) if len(numbers) >= 2 else ()
+
+
+def _alias_warnings(renames: dict[str, str], side: Side) -> list[SafetyWarning]:
+    """短縮の名前を正式な名前にそろえた側ごとに 1 件。detail は組(短縮, 正式な名前)の一覧と数だけ(設定の値は含めない)。"""
+    if not renames:
+        return []
+    pairs = [[short, full] for short, full in renames.items()]
+    return [SafetyWarning(kind="interface_alias", side=side, category=None, detail={"pairs": pairs, "count": len(pairs)})]
 
 
 def _merged_warnings(text: str, platform: str | None, side: Side) -> list[SafetyWarning]:

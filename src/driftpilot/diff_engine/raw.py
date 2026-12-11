@@ -1,6 +1,5 @@
 """行単位の raw 比較(ADR-0007)。structured 比較とは独立で、パーサーを呼ばない。"""
 
-import difflib
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
@@ -175,8 +174,8 @@ def compare_raw(
 def _line_diffs(before_lines: list[str], after_lines: list[str]) -> list[RawDiffLine]:
     """既定の設定の比べ方(行そのものを比べる。REQ-227 より前と同じ)。"""
     diffs: list[RawDiffLine] = []
-    matcher = difflib.SequenceMatcher(None, before_lines, after_lines, autojunk=False)
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    # standard の比べ方(SequenceMatcher(autojunk=False)。同じ行が多い重い入力だけ区間に分けて比べる。raw_algorithms)
+    for tag, i1, i2, j1, j2 in raw_algorithms.opcodes(before_lines, after_lines, "standard")[0]:
         if tag == "equal":
             continue
         for i in range(i1, i2):

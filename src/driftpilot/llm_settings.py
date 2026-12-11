@@ -103,6 +103,7 @@ from driftpilot.llm_analyzer.cli_client import (
     DEFAULT_CLI_TIMEOUT_SECONDS,
 )
 from driftpilot.llm_analyzer.custom_http import CUSTOM_AUTH_NONE, CustomHttpJson
+from driftpilot.llm_analyzer.http_json import is_plain_http_url
 from driftpilot.llm_analyzer.look_rules import LookRulesClient
 from driftpilot.llm_analyzer.openai_client import DEFAULT_BASE_URL  # noqa: F401 - 設定画面の「接続先(既定)」。openai は読まない
 from driftpilot.llm_analyzer.wire import AUTH_API_KEY, AUTH_BEARER, DEFAULT_WIRE, WireOptions
@@ -118,6 +119,7 @@ from driftpilot.messages import (
     LLMP_ERRORS,
     LLMSET_ERRORS,
     LLMSET_UNSET,
+    PLAIN_HTTP_MARK,
     cli_destination,
     llm_profile_not_found,
     llm_profiles_missing,
@@ -215,7 +217,19 @@ KEY_SOURCE_NONE = "none"
 # 接続テストの確認に出す、CLI の形式の読み元(キーを使わず CLI のログインを使う。REQ-102)
 KEY_SOURCE_CLI = "cli"
 # CLI の形式で、CLI に渡さないキーの環境変数(REQ-102 §2)。頭が ENV_API_KEY の変数も渡さない(ADR-0077 決定4。cli_env)
-CLI_KEY_ENV_NAMES = (ENV_API_KEY, "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+# 調査 2026-12-09 で、ほかのキーの変数(ANTHROPIC_AUTH_TOKEN・CODEX_API_KEY・AZURE_OPENAI_API_KEY)と、送り先を変える変数
+# (ANTHROPIC_BASE_URL・OPENAI_BASE_URL。CLI のログインの情報を別の送り先へ送らないため)を足した。
+# CLAUDE_CODE_OAUTH_TOKEN は Claude Code のログインそのものなので除かない(除くと CLI のログインが使えなくなる)
+CLI_KEY_ENV_NAMES = (
+    ENV_API_KEY,
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CODEX_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+)
 # 接続先に残っていたら送らない、書き換えるための目印の文字(Azure OpenAI のひな形の <リソース名>。REQ-100 §5)
 PLACEHOLDER_MARK = "<"
 
@@ -387,7 +401,7 @@ def parse_section(data: bytes | None, path: Path) -> dict[str, Any]:
     if data is None:
         return {}
     try:
-        parsed = tomllib.loads(data.decode("utf-8"))
+        parsed = tomllib.loads(data.decode("utf-8-sig"))  # 頭の BOM(メモ帳などが付ける)は読み飛ばす
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         raise SettingsError(LLMSET_ERRORS["not_toml"].format(path=path)) from None
     section = parsed.get(SECTION, {})
@@ -520,7 +534,7 @@ def _gui_flag(data: bytes | None, key: str, default: bool) -> bool:
     if data is None:
         return default
     try:
-        parsed = tomllib.loads(data.decode("utf-8"))
+        parsed = tomllib.loads(data.decode("utf-8-sig"))  # 頭の BOM(メモ帳などが付ける)は読み飛ばす
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return False
     section = parsed.get(GUI_SECTION, {})
@@ -608,7 +622,7 @@ def voice_settings_of(data: bytes | None) -> VoiceSettings:
     if data is None:
         return VoiceSettings()
     try:
-        parsed = tomllib.loads(data.decode("utf-8"))
+        parsed = tomllib.loads(data.decode("utf-8-sig"))  # 頭の BOM(メモ帳などが付ける)は読み飛ばす
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return VoiceSettings()
     voice = parsed.get(VOICE_SECTION, {})
@@ -647,7 +661,7 @@ def theme_of(data: bytes | None) -> str:
     if data is None:
         return THEME_SYSTEM
     try:
-        parsed = tomllib.loads(data.decode("utf-8"))
+        parsed = tomllib.loads(data.decode("utf-8-sig"))  # 頭の BOM(メモ帳などが付ける)は読み飛ばす
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return THEME_SYSTEM
     section = parsed.get(GUI_SECTION, {})
@@ -929,6 +943,21 @@ def display_model(settings: LlmSettings) -> str | None:
     if settings.model is None and is_cli(settings.api_format):
         return CLI_DEFAULT_MODEL
     return settings.model
+
+
+def plain_http_marked(url: str) -> str:
+    """送る前の確認に出す接続先。暗号化されない http(http_json.is_plain_http_url)なら後ろに印を付ける(ADR-0073 の追記 2026-12-09)。
+
+    https・loopback の http・CLI の表示の文はそのまま。
+    """
+    return f"{url}{PLAIN_HTTP_MARK}" if is_plain_http_url(url) else url
+
+
+def plain_http_destination(settings: LlmSettings) -> str | None:
+    """送る先が暗号化されない http なら、その URL(custom-http-json は定義の url が base_url に入っている)。ほかは None。"""
+    if is_cli(settings.api_format):
+        return None
+    return settings.base_url if is_plain_http_url(settings.base_url) else None
 
 
 def needs_openai(api_format: str, auth_header: str = AUTH_BEARER) -> bool:

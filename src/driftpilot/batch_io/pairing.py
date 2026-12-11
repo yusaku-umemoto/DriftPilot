@@ -30,6 +30,18 @@ class Pairing:
     pairs: tuple[str, ...]
     before_only: tuple[str, ...]
     after_only: tuple[str, ...]
+    # 組にも「片方だけ」にも入れなかった OS のファイルの名前(両側の分を 1 件ずつ数え、名前の順。同じ名前が両側にあれば 2 件。ADR-0020 追記 2026-12-09)
+    skipped_os_files: tuple[str, ...] = ()
+
+
+# OS が自動で作るファイル。この 4 つの形だけ(広げない)。大文字小文字は区別しない(Thumbs.db / thumbs.db など)
+_OS_FILE_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+
+
+def is_os_file(name: str) -> bool:
+    """OS が作るファイル(.DS_Store・Thumbs.db・desktop.ini・._ で始まる Mac のメタデータ)か。"""
+    lowered = name.lower()
+    return lowered in _OS_FILE_NAMES or name.startswith("._")
 
 
 def _names(folder: Path) -> set[str]:
@@ -49,14 +61,18 @@ def pair_by_name(before_dir: str | os.PathLike[str], after_dir: str | os.PathLik
     """
     before = Path(before_dir).absolute()
     after = Path(after_dir).absolute()
-    before_names = _names(before)
-    after_names = _names(after)
+    all_before = _names(before)
+    all_after = _names(after)
+    before_names = {n for n in all_before if not is_os_file(n)}
+    after_names = {n for n in all_after if not is_os_file(n)}
+    skipped = tuple(sorted([n for n in all_before if is_os_file(n)] + [n for n in all_after if is_os_file(n)]))
     return Pairing(
         before_dir=before,
         after_dir=after,
         pairs=tuple(sorted(before_names & after_names)),
         before_only=tuple(sorted(before_names - after_names)),
         after_only=tuple(sorted(after_names - before_names)),
+        skipped_os_files=skipped,
     )
 
 

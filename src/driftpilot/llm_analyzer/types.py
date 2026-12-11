@@ -47,6 +47,9 @@ LlmReason = Literal[
     "platform_not_sir",
     # 「差分＋全文を送る」で、変更後の全文か全体が上限を超えた。全文も差分も送っていない(ADR-0158 決定5)
     "full_text_too_long",
+    # 全文を付けないときも、送る文(ひな形・差分・前提)が設定の上限(max_prompt_chars)を超えた。何も送っていない
+    # (ADR-0259 の追記 2026-12-09。detail の max_prompt_chars に使った上限)
+    "prompt_too_long",
     # 毎回付ける前提の文に、伏せる対象か送れない行がある。送る文を作らず、送っていない(ADR-0172 決定4)。
     # core が送る文を作らずに結果へ直接入れるので、UnavailableReason には無い
     "premise_refused",
@@ -139,6 +142,9 @@ class LlmRequest:
     # 変更後の全文も送る(比較の窓の「差分＋全文を送る」。ADR-0158)。偽なら今と同じ文。CLI・一括比較・wx・自動送信は付けない。
     # show の比較でも足す(ADR-0182 決定2)
     include_after_text: bool = False
+    # 秘密語を伏せて送る(比較の窓の AI の面の「秘密語を伏せて送る」。ADR-0270 決定2)。偽なら伏せずに送る(PlainMasker)。
+    # CLI・一括比較・wx・自動送信は真のまま
+    mask_secrets: bool = True
     # 利用者が毎回付ける前提の文(llm-premise.txt。ADR-0172)。None なら付けない。入口が設定から入れ(build_request)、
     # core が check_question で確かめてから、指示文と打った文の間に入れる。表示しない(中身を repr に出さない)
     premise: str | None = field(default=None, repr=False)

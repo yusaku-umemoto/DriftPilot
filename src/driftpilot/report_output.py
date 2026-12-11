@@ -23,6 +23,7 @@ CSV(決定6):
 import csv
 import html
 import io
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -764,6 +765,14 @@ def _card_html(report: Report) -> list[str]:
     return out
 
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _scrub(text: str) -> str:
+    """孤立サロゲート(UTF-8 にできない文字)を U+FFFD に置き換える。出力を落とさないため。"""
+    return _LONE_SURROGATE.sub("\ufffd", text)
+
+
 def render_html(report: Report, *, saved_at: datetime) -> str:
     """1 つの HTML の文字(ADR-0180)。順は 題の帯(題・出力の日時)・まとめのカード(状態・件数・ファイル名・案内・省いた行数)・
     組の一覧・組ごとの枠(表と AI の答え)。1 組の比較(multiple が偽)は枠を使わず、カードの後に今の順で出す。
@@ -801,7 +810,7 @@ def render_html(report: Report, *, saved_at: datetime) -> str:
         for pair in report.pairs:
             out += ["<section>", *_pair_content(pair), "</section>"]
     out += ["</div>", "</body>", "</html>", ""]
-    return "\n".join(out)
+    return _scrub("\n".join(out))
 
 
 # --- CSV ---
@@ -827,7 +836,7 @@ def _csv(rows: Iterable[Sequence[Any]]) -> bytes:
     writer = csv.writer(buffer, quoting=csv.QUOTE_ALL, lineterminator="\r\n")
     for row in rows:
         writer.writerow([_csv_value(value) for value in row])
-    return buffer.getvalue().encode("utf-8-sig")
+    return _scrub(buffer.getvalue()).encode("utf-8-sig")
 
 
 def _line(value: int | None) -> Any:

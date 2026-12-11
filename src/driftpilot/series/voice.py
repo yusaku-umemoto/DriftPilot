@@ -42,6 +42,7 @@ from driftpilot.series.discovery import hidden_console
 MAX_LINE = 1024 * 1024
 STOP_WAIT = 5.0
 KILL_WAIT = 2.0
+STOP_LOCK_WAIT = 0.5  # 止めるとき、書き込みのロックを待つ長さ(別の書き込みが止まっていたら待たずに子を止める)
 CODE_PATTERN = re.compile(r"[a-z0-9_]{1,64}")
 UNKNOWN_CODE = "unknown"
 CORRELATION_PREFIX = "DP-voice-"
@@ -285,13 +286,18 @@ class VoiceProcess:
 
     # --- DriftPilot → 子 ---
 
-    def send(self, message: Mapping[str, Any]) -> bool:
-        """1 行の JSON を書いて flush する。終わった後・書けないときは何もせず False(例外を出さない)。"""
+    def send(self, message: Mapping[str, Any], lock_timeout: float | None = None) -> bool:
+        """1 行の JSON を書いて flush する。終わった後・書けないときは何もせず False(例外を出さない)。
+
+        lock_timeout を渡すと、書き込みのロックをその秒数までしか待たない(別の書き込みが止まっているとき、止める処理を固めないため)。
+        """
         proc = self._proc
         if proc is None or proc.stdin is None or self.ended.is_set():
             return False
         data = json.dumps(dict(message), ensure_ascii=False).encode("utf-8") + b"\n"
-        with self._write_lock:
+        if not self._write_lock.acquire(timeout=-1 if lock_timeout is None else lock_timeout):
+            return False
+        try:
             if self._stdin_closed:
                 return False
             try:
@@ -299,20 +305,28 @@ class VoiceProcess:
                 proc.stdin.flush()
             except (OSError, ValueError):
                 return False
+        finally:
+            self._write_lock.release()
         return True
 
-    def _close_stdin(self) -> None:
+    def _close_stdin(self, lock_timeout: float | None = None) -> bool:
+        """標準入力を閉じる。ロックを待ちきれなければ False(別の書き込みが止まっている。子を終わらせればパイプは解ける)。"""
         proc = self._proc
         if proc is None or proc.stdin is None:
-            return
-        with self._write_lock:
+            return True
+        if not self._write_lock.acquire(timeout=-1 if lock_timeout is None else lock_timeout):
+            return False
+        try:
             if self._stdin_closed:
-                return
+                return True
             self._stdin_closed = True
             try:
                 proc.stdin.close()
             except (OSError, ValueError):
                 pass
+        finally:
+            self._write_lock.release()
+        return True
 
     # --- 止める ---
 
@@ -327,10 +341,13 @@ class VoiceProcess:
         if proc is None:
             return
         if cancel:
-            self.send({"type": "cancel"})
-        self._close_stdin()
+            self.send({"type": "cancel"}, lock_timeout=STOP_LOCK_WAIT)
+        closed = self._close_stdin(lock_timeout=STOP_LOCK_WAIT)
         try:
-            proc.wait(timeout=self._stop_wait)
+            if closed:
+                proc.wait(timeout=self._stop_wait)
+            else:
+                self._terminate(proc)  # 書き込みが止まっている: 待たずに止める(子が死ねばパイプが解け、書き込みが戻る)
         except subprocess.TimeoutExpired:
             self._terminate(proc)
         except Exception:  # noqa: BLE001

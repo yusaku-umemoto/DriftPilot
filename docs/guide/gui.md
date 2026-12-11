@@ -75,6 +75,7 @@ Filters and hidden rows change only what you see. The result, saved files and ex
 The familiar side-by-side, line-by-line diff (see the first screenshot).
 
 - **Show differences only** folds unchanged lines (`… 14 lines omitted`).
+- The table draws only the rows you can see, so it stays fast even with more than 100,000 lines. When you select across rows and copy, you get every row in the selection (including rows off screen), with columns separated by tabs and rows by line breaks. Click the table and press ⌘A (Ctrl+A on Windows) to select all its rows.
 - **Filter by text** shows only the lines that contain the text (upper and lower case are the same). **▼** in the mark column filters by added, removed, changed and so on.
 - **Previous difference** / **Next difference** jump between changes.
 - Added lines are marked `+`, removed lines `-`, partly changed lines `~`. Select a row to see both lines in full in the boxes below the table, with the changed characters marked.
@@ -172,6 +173,7 @@ The answer appears in the AI area. You can go on asking in the box below it.
 What DriftPilot does before sending:
 
 - Values on lines with secret words (passwords, keys, community strings and so on) are replaced with `<secret:N>`. The same value gets the same number, so the AI can still say "the password changed".
+- A line where only a password or key value changed also appears in the structured comparison (`secret_values`). On screen you see the original values. The AI gets the masked form, and for lines that cannot be masked safely it is only told that the value changed.
 - Lines it cannot mask safely (unknown secret formats, PEM blocks, lines with invisible characters) are not sent at all.
 - IP addresses, host names, interface names and descriptions are not hidden.
 - You can add your own words to mask in **Settings… → Settings file → Extra masked words**.
@@ -181,6 +183,8 @@ Built-in prompts: **Key points and impact** (default), **Incident investigation*
 Other options:
 
 - **Send differences + full text** also sends both files (masked). More kinds of secret may be involved, so it is off by default.
+- **Mask secret words when sending** is on by default. If you clear it, password and key values are sent unmasked (the confirmation shows a warning band). It turns back on when you change the input or compare again.
+- **Copy everything to be sent** in the confirmation copies the whole text the AI receives, including the answer-format rules.
 - **Send to the AI automatically after comparing** (Settings → Compare and automation) skips the confirmation for the preset question. It is off by default. Your own questions are always confirmed, even when this is on.
 - **»** hides the AI area and **↗** opens it in a separate window, so the result can use the whole width.
 - If PartsPilot is installed, you can speak instead of typing with the microphone button in the box (see [Voice input](#voice-input)).
@@ -248,13 +252,18 @@ Open with **Settings…**. The badge at the top right tells you whether AI analy
 Where AI requests are sent. You can keep several profiles (for example one for a cloud service and one for a local AI) and switch between them.
 
 1. **New** (or select **Default**) and choose a **Type**: OpenAI, Azure OpenAI, Claude, Qwen, DeepSeek, local AI, Codex CLI, Claude Code CLI, custom API and others. The **API format**, **Base URL** and **Authentication** are filled in for the type.
-2. Enter the **Model** (for example `gpt-4o-mini`) and change the **Base URL** if needed.
+2. Enter the **Model** (for example `gpt-4o-mini`) and change the **Base URL** if needed. A base URL can be `https://` or `http://`. An `http://` address outside this computer (for example an AI server on your LAN) is not encrypted: the masked config and the API key travel over the network as they are. DriftPilot still saves it and shows a note when you save.
 3. Click **Save**.
 4. Under **API key for this profile**, paste the key and click **Save to key store** (Mac Keychain or Windows Credential Manager). **Sources (higher is preferred)** shows where the key is read from: the environment variable `DRIFTPILOT_LLM_API_KEY` (or `DRIFTPILOT_LLM_API_KEY_` + the name you enter in **Environment variable name**, for this profile only), the key store, or the settings file.
 5. **AI connection test** sends one short fixed text to check the connection (a very small charge may apply).
 6. **Use this profile** makes it the one in use (marked **In use**).
 
 When you choose Codex CLI or Claude Code CLI, DriftPilot starts it with options that turn off features such as opening files, running commands and searching the web. The AI answers from the text DriftPilot gives it and its own knowledge.
+
+If **CLI location** is empty, DriftPilot looks on PATH. On a Mac it also looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. If you see "CLI not found", run this in a terminal (PowerShell on Windows), paste the result into **CLI location** and save (for Codex CLI, replace `claude` with `codex`):
+
+- Mac: `which claude`
+- Windows: `where.exe claude` (if it lists several, use the one ending in `.exe` or `.cmd`)
 
 **Export profiles…** / **Import profiles…** move profiles between computers (API keys are not included). **Open folder** opens the settings folder.
 

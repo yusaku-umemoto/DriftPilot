@@ -9,7 +9,7 @@ from typing import Any
 
 from driftpilot.coverage_show.commands import CATEGORIES, SHOW_COMMANDS, ShowCommand
 
-GENERATE_COMMAND = "driftpilot show-commands --format markdown --output docs/notes/show-commands.md"
+GENERATE_COMMAND = "driftpilot show-commands --format markdown --output docs/notes/show-commands.md --force"
 
 _HEADER = f"""<!-- 自動生成。手で編集しない。 -->
 # 比較対象とする show コマンドの一覧(show 側の被覆率の分母)

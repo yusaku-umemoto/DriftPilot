@@ -186,8 +186,212 @@ def _load_parser() -> Any:
         return None
 
 
+# 文字の集合の重なりを確かめる見本の文字(ASCII と、ASCII の外のよく出る文字)
+_SAMPLE_CHARS = tuple(chr(i) for i in (*range(128), 0xA0, 0xE9, 0xFF21, 0x3042, 0x3000, 0x0661))
+_CATEGORY_TESTS: dict[str, Any] = {
+    "CATEGORY_DIGIT": str.isdecimal,
+    "CATEGORY_NOT_DIGIT": lambda c: not c.isdecimal(),
+    "CATEGORY_SPACE": str.isspace,
+    "CATEGORY_NOT_SPACE": lambda c: not c.isspace(),
+    "CATEGORY_WORD": lambda c: c.isalnum() or c == "_",
+    "CATEGORY_NOT_WORD": lambda c: not (c.isalnum() or c == "_"),
+}
+_ZERO_WIDTH = frozenset({"AT", "ASSERT", "ASSERT_NOT"})
+_BACKTRACKING_REPEATS = frozenset({"MAX_REPEAT", "MIN_REPEAT"})
+_ALL_REPEATS = _BACKTRACKING_REPEATS | {"POSSESSIVE_REPEAT"}
+_CHAIN_LIMIT = 3  # 文字の集合が重なって並ぶ上限の無い繰り返しが、この数以上なら断る
+
+
+def _op_name(op: Any) -> str:
+    return str(getattr(op, "name", op))
+
+
+class _Shape:
+    """式の形の追加の確かめ(調査 2026-12-09 の A9)。どれも「重なる文字の繰り返しが連なる」形だけを断る。
+
+    - 上限のある繰り返し(回数の上限が 2 以上)の中の選択で、選択肢の頭の文字が重なる(`(?:a|a){25}`)
+    - 上限のある繰り返し(回数の上限が 2 以上)の中身が繰り返しだけで、回数が決まらないものがある(`(?:a?){25}`)
+    - 繰り返し(回数の上限が 2 以上)の中に後方参照がある(`(x+)\\1*`)
+    - 上限の無い繰り返しが、文字の集合が重なったまま 3 つ以上連なる(`x*x*x*y`・`.*a.*a.*b`・`(a+){30}b`)。
+      間に、前の繰り返しが食べられない文字(`\\d+/\\d+` の `/`)があれば連なりは切れる。式の最後の繰り返しは数えない
+    """
+
+    def __init__(self, unbounded: Any, ignore_case: bool) -> None:
+        self.unbounded = unbounded
+        self.ignore_case = ignore_case
+
+    def _in_test(self, items: Any) -> Any:
+        negate = False
+        tests: list[Any] = []
+        for op, av in items:
+            name = _op_name(op)
+            if name == "NEGATE":
+                negate = True
+            elif name == "LITERAL":
+                tests.append(lambda c, v=av: ord(c) == v)
+            elif name == "RANGE":
+                tests.append(lambda c, lo=av[0], hi=av[1]: lo <= ord(c) <= hi)
+            elif name == "CATEGORY" and _op_name(av) in _CATEGORY_TESTS:
+                tests.append(_CATEGORY_TESTS[_op_name(av)])
+            else:
+                return None
+        return lambda c: any(t(c) for t in tests) != negate
+
+    def char_set(self, op: Any, av: Any) -> frozenset[str] | None:
+        """1 文字に当たる項目の、当たる見本の文字。1 文字の項目でなければ None(何とでも重なるとみなす)。"""
+        name = _op_name(op)
+        if name == "LITERAL":
+            test: Any = lambda c: ord(c) == av  # noqa: E731
+        elif name == "NOT_LITERAL":
+            test = lambda c: ord(c) != av  # noqa: E731
+        elif name == "ANY":
+            test = lambda c: c != "\n"  # noqa: E731
+        elif name == "IN":
+            test = self._in_test(av)
+            if test is None:
+                return None
+        else:
+            return None
+        if not self.ignore_case:
+            return frozenset(c for c in _SAMPLE_CHARS if test(c))
+        return frozenset(
+            c for c in _SAMPLE_CHARS if any(test(v) for v in {c, c.lower(), c.upper()} if len(v) == 1)
+        )
+
+    def body_set(self, av: Any) -> frozenset[str] | None:
+        body = av[2]
+        return self.char_set(*body[0]) if len(body) == 1 else None
+
+    def item_set(self, op: Any, av: Any) -> frozenset[str] | None:
+        """必ず 1 文字以上を食べる項目の文字の集合(1 文字の項目か、1 回以上の繰り返し)。分からなければ None。"""
+        found = self.char_set(op, av)
+        if found is not None:
+            return found
+        if _op_name(op) in _ALL_REPEATS and av[0] >= 1:
+            return self.body_set(av)
+        return None
+
+    @staticmethod
+    def overlap(a: frozenset[str] | None, b: frozenset[str] | None) -> bool:
+        return a is None or b is None or bool(a & b)
+
+    def flatten(self, items: Any, expand: bool) -> list[Any]:
+        """括弧を開いた並び。expand なら上限のある繰り返し(上限 2 以上)の中身を min(上限, 3) 回並べる。"""
+        out: list[Any] = []
+        for op, av in items:
+            name = _op_name(op)
+            if name == "SUBPATTERN":
+                out += self.flatten(av[-1], expand)
+            elif expand and name in _BACKTRACKING_REPEATS and av[1] != self.unbounded and av[1] >= 2:
+                out += self.flatten(av[2], expand) * min(av[1], _CHAIN_LIMIT)
+            else:
+                out.append((op, av))
+        return out
+
+    def chain_heavy(self, items: Any, top: bool) -> bool:
+        seq = self.flatten(items, expand=True)
+        chain = 0
+        prev: frozenset[str] | None = None
+        for index, (op, av) in enumerate(seq):
+            name = _op_name(op)
+            if name in _BACKTRACKING_REPEATS and av[1] == self.unbounded:
+                if top and index == len(seq) - 1:
+                    break  # 式の最後の繰り返しは必ず当たるので、後戻りを増やさない
+                found = self.body_set(av)
+                chain = chain + 1 if chain and self.overlap(prev, found) else 1
+                prev = found
+                if chain >= _CHAIN_LIMIT:
+                    return True
+            elif name in _ZERO_WIDTH:
+                continue
+            elif chain:
+                found = self.item_set(op, av)
+                if found is not None and not self.overlap(prev, found):
+                    chain = 0
+        return False
+
+    def first_set(self, alternative: Any) -> frozenset[str] | None:
+        seq = [(op, av) for op, av in self.flatten(alternative, expand=False) if _op_name(op) not in _ZERO_WIDTH]
+        return self.item_set(*seq[0]) if seq else None
+
+    def _walk_all(self, items: Any) -> Any:
+        """入れ子の中まで、すべての項目を返す。"""
+        for op, av in items:
+            yield op, av
+            name = _op_name(op)
+            if name == "SUBPATTERN":
+                yield from self._walk_all(av[-1])
+            elif name in _ALL_REPEATS:
+                yield from self._walk_all(av[2])
+            elif name == "BRANCH":
+                for branch in av[1]:
+                    yield from self._walk_all(branch)
+            elif name in ("ASSERT", "ASSERT_NOT"):
+                yield from self._walk_all(av[1])
+            elif name == "ATOMIC_GROUP":
+                yield from self._walk_all(av)
+            elif name == "GROUPREF_EXISTS":
+                yield from self._walk_all(av[1])
+                if av[2] is not None:
+                    yield from self._walk_all(av[2])
+
+    def repeat_heavy(self, av: Any) -> bool:
+        """回数の上限が 2 以上の繰り返し 1 つの中身を見る(上限の無いものの入れ子は呼ぶ側が先に断っている)。"""
+        if av[1] < 2:
+            return False
+        body = av[2]
+        for op, inner in self._walk_all(body):
+            name = _op_name(op)
+            if name in ("GROUPREF", "GROUPREF_EXISTS"):
+                return True
+            if name == "BRANCH":
+                heads = [self.first_set(branch) for branch in inner[1]]
+                if any(self.overlap(a, b) for i, a in enumerate(heads) for b in heads[i + 1 :]):
+                    return True
+        consuming = [(op, inner) for op, inner in self.flatten(body, expand=False) if _op_name(op) not in _ZERO_WIDTH]
+        return bool(consuming) and all(
+            _op_name(op) in _ALL_REPEATS for op, _ in consuming
+        ) and any(inner[0] != inner[1] for _, inner in consuming)
+
+    def heavy(self, tree: Any) -> bool:
+        if self.chain_heavy(tree, top=True):
+            return True
+        for op, av in self._walk_all(tree):
+            name = _op_name(op)
+            if name in _ALL_REPEATS and self.repeat_heavy(av):
+                return True
+            if name == "BRANCH" and any(self.chain_heavy(branch, top=False) for branch in av[1]):
+                return True
+            if name in ("ASSERT", "ASSERT_NOT") and self.chain_heavy(av[1], top=False):
+                return True
+        return False
+
+
+def heavy_shape(pattern: str) -> bool:
+    """_Shape の形だけで重い式か(正規化ルールのファイルの確かめに使う)。re._parser が無ければ False。
+
+    ADR-0166 決定5 の「上限の無い繰り返しの中の繰り返し・選択」は見ない(区切りのある入れ子の式を同梱の例が使うため)。
+    `(a+)+`・`(\\w*)*`・`(a|aa)+` は _Shape の形(中身が繰り返しだけ・選択肢の頭が重なる)でも断る。
+    """
+    parser = _load_parser()
+    if parser is None:
+        return False
+    try:
+        tree = parser.parse(pattern)
+    except Exception:  # 読めない式は呼ぶ側が先に断っている
+        return False
+    try:
+        flags = getattr(getattr(tree, "state", None), "flags", 0)
+        return _Shape(getattr(parser, "MAXREPEAT", None), bool(flags & re.IGNORECASE)).heavy(tree)
+    except Exception:  # 形の読み取りに失敗したら、重いとみなして断る(安全な側)
+        return True
+
+
 def _has_nested_repeat(pattern: str) -> bool:
-    """上限の無い繰り返しの中に、さらに繰り返しか選択(|)がある式か。re._parser が無ければ False。"""
+    """重い形の式か。re._parser が無ければ False。
+
+    上限の無い繰り返しの中に、さらに繰り返しか選択(|)がある式(ADR-0166 決定5)に加え、_Shape の形も断る。
+    """
     parser = _load_parser()
     if parser is None:
         return False
@@ -195,6 +399,8 @@ def _has_nested_repeat(pattern: str) -> bool:
         tree = parser.parse(pattern)
     except Exception:  # 読めない式は bad_pattern で先に断っている
         return False
+    if heavy_shape(pattern):
+        return True
     names = {
         name: getattr(parser, name, None)
         for name in (

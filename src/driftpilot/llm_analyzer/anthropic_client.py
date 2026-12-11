@@ -1,7 +1,7 @@
 """Claude の API(Anthropic Messages)を1回叩く接続の実装(ADR-0035 決定4、案 KC)。
 
 SDK は使わず、標準ライブラリの urllib で呼ぶ(依存を足さない)。送る・断る・再試行の決まりは http_json と共通
-(TLS は truststore があれば OS の証明書・https だけ・http は loopback だけ・リダイレクトを断る・
+(TLS は truststore があれば OS の証明書・https か http〔loopback 以外の http は暗号化されない注意を使う側が出す〕・リダイレクトを断る・
 キーと応答の本文を例外に入れない)。
 改行などを含むキーは urllib がキー入りの ValueError を出すので、送る前に断る(LLMResponseError())。
 

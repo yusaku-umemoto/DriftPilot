@@ -362,10 +362,20 @@ def _has_interface_or_hostname_line(text: str) -> bool:
     return any(line.lstrip().startswith(("interface ", "hostname ")) for line in text.splitlines())
 
 
+def _has_unindented_interface_or_hostname_line(text: str) -> bool:
+    """字下げの無い `interface `・`hostname ` で始まる行があるか。
+
+    ヤマハ RTX はこの 2 つのコマンドを持たないので、あれば Cisco 系の PPPoE・Dialer の断片などとみなし、
+    ヤマハの判定を見送る(字下げつきの ` ppp …`・` pppoe-client …` でヤマハの割合に届く誤判定を避ける。調査の低の項目)。
+    """
+    return any(line.startswith(("interface ", "hostname ")) for line in text.splitlines())
+
+
 def detect_platform(text: str) -> DetectedPlatform | None:
     """片側の機種の判定(ADR-0151 決定1、ADR-0213 決定6、ADR-0225 決定2、ADR-0227 決定2・3)。値は返さず、読み方も呼ばない。
 
-    ① sir_share が SIR_SHARE_MIN 以上 → fujitsu_sir ② yamaha_share が YAMAHA_SHARE_MIN 以上 → yamaha
+    ① sir_share が SIR_SHARE_MIN 以上 → fujitsu_sir ② yamaha_share が YAMAHA_SHARE_MIN 以上で、字下げの無い
+       `interface `・`hostname ` の行が無い → yamaha(あれば③へ進む)
     ③ junos_hint・panos_hint・gaia_hint・f5_hint のうち 2 つ以上が真 → None。1 つだけ真なら family_hint が None → その機種
        (juniper_junos・paloalto_panos・checkpoint_gaia)、d → None、a → `interface `・`hostname ` の行が無いときだけその機種、あれば None。
        f5_hint だけが真のときは、d → None、それ以外(None・a)は imish の部分を除いた本文に字下げの無い `interface `・`hostname ` の
@@ -374,7 +384,7 @@ def detect_platform(text: str) -> DetectedPlatform | None:
     """
     if sir_share(text) >= SIR_SHARE_MIN:
         return "fujitsu_sir"
-    if yamaha_share(text) >= YAMAHA_SHARE_MIN:
+    if yamaha_share(text) >= YAMAHA_SHARE_MIN and not _has_unindented_interface_or_hostname_line(text):
         return "yamaha"
     hint = family_hint(text)
     matched: list[DetectedPlatform] = []

@@ -87,3 +87,29 @@ export function renderAnswer(container, blocks) {
   }
   container.replaceChildren(fragment);
 }
+
+// 途中の答えの描き直し用。前回と中身が同じブロックの要素は残し、変わったブロックだけ差し替える（選んだ文字を消さない）。
+// container の子はブロックと1対1。前回の中身は container ごとに覚える。
+const shownKeys = new WeakMap();
+
+export function updateAnswer(container, blocks) {
+  const list = blocks || [];
+  const keys = list.map((block) => JSON.stringify(block));
+  const old = shownKeys.get(container);
+  if (old === undefined || container.children.length !== old.length) {
+    renderAnswer(container, list);
+    shownKeys.set(container, keys);
+    return;
+  }
+  for (let i = 0; i < list.length; i += 1) {
+    if (i >= old.length) {
+      container.append(blockNode(list[i]));
+    } else if (old[i] !== keys[i]) {
+      container.children[i].replaceWith(blockNode(list[i]));
+    }
+  }
+  while (container.children.length > list.length) {
+    container.lastElementChild.remove();
+  }
+  shownKeys.set(container, keys);
+}

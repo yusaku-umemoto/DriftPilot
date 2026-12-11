@@ -218,6 +218,8 @@ def save_caution() -> str:
 
 # Display names for detail["item"] of duplicate_line (AOS-Switch port conflicts. REQ-334)
 _CONFLICT_ITEM = {"untagged_vlan": "untagged VLAN", "channel_group": "trunk group"}
+# Items written twice in an interface block (bug survey fix, 2026-12-09)
+_CONFLICT_ITEM.update({"ip_address": "IP address (not secondary)", "vrf": "VRF", "channel-group": "bundle (channel-group)"})
 
 
 # The longest remaining command shown in the joined-command notice (a longer one is cut to this many characters plus "…". ADR-0263 decision 3)
@@ -289,12 +291,27 @@ def warning_message(w: SafetyWarning) -> str:
         return f"{_SIDE_LABEL[w.side or 'before']}: {_hint_text(d['kind'], d['count'], d.get('width'), d.get('form'))}"
     if w.kind == "platform_auto":
         return _platform_auto_message(w)
+    if w.kind == "interface_alias":
+        # Bug survey fix, 2026-12-09. Only interface names are shown (the first 3 pairs)
+        pairs = w.detail["pairs"]
+        shown = ", ".join(f"{short} and {full}" for short, full in pairs[:3]) + (" and more" if len(pairs) > 3 else "")
+        return (
+            f"In {_SIDE_LABEL[w.side or 'before']}, interface names were Cisco's standard abbreviations, so they were compared "
+            f"as the same interfaces as the full names on the other side ({shown}; {w.detail['count']} "
+            f"{_plural(w.detail['count'], 'pair', 'pairs')})."
+        )
     if w.kind == "raw_ignored_many":
         d = w.detail
         return (
             f"In {_SIDE_LABEL[w.side or 'before']}, {d['ignored']} {_plural(d['ignored'], 'line', 'lines')}, more than half of the lines, "
             f"are ignored by the Simple comparison settings (out of {d['lines']}). "
             "Check the patterns for the lines to ignore."
+        )
+    if "unexplained_lines" in w.detail:
+        n = w.detail["unexplained_lines"]
+        return (
+            f"{n} different {_plural(n, 'line', 'lines')} in the tree {_plural(n, 'does', 'do')} not appear in the Structured comparison differences. "
+            "There may be setting changes that the Structured comparison could not read. Check with the Simple comparison."
         )
     return (
         f"The tree has {w.detail['tree_diff_lines']} different {_plural(w.detail['tree_diff_lines'], 'line', 'lines')}, but the Structured comparison found 0 differences. "
@@ -415,6 +432,9 @@ _INPUT_FORM_TEXT = {
 def _input_form_message(w: SafetyWarning) -> str:
     side = _SIDE_LABEL[w.side or "before"]
     kind = w.detail["kind"]
+    if kind == "encoding:utf-16-no-bom":
+        # Unlike the hint alone ("This looks like UTF-16 without a BOM."), the file was read again (ADR-0138 addendum)
+        return f"The {side} file was UTF-16 without a BOM. It was read again as UTF-16."
     if kind in _INPUT_FORM_TEXT:
         return f"The {side} file was {_INPUT_FORM_TEXT[kind]}."
     return f"The input form of {side} was corrected ({kind})."
@@ -547,6 +567,10 @@ def unpaired_side_line(side: str, count: int) -> str:
     return f"{UNPAIRED_SIDE_LABEL[side]}: {count}"
 
 
+def skipped_os_files_line(count: int) -> str:
+    return f"OS files skipped: {count} (.DS_Store, Thumbs.db, desktop.ini and names starting with ._ ; not compared)"
+
+
 def pairing_text(pairing: "Pairing") -> str:
     """List for --pair-by-name. The heading and count lines are built by the same functions as the batch compare window (REQ-27 section A-2)."""
     lines = [*pairing_heading(pairing), ""]
@@ -556,6 +580,8 @@ def pairing_text(pairing: "Pairing") -> str:
     for side, names in (("before", pairing.before_only), ("after", pairing.after_only)):
         lines.append(f"  {unpaired_side_line(side, len(names))}")
         lines += [f"    {name}" for name in names]
+    if pairing.skipped_os_files:
+        lines.append(skipped_os_files_line(len(pairing.skipped_os_files)))
     return "\n".join(lines) + "\n"
 
 
@@ -566,6 +592,7 @@ def pairing_summary_lines(pairing: "Pairing") -> list[str]:
         *pairing_heading(pairing),
         paired_count_line(len(pairing.pairs)),
         f"{unpaired_count_line(len(pairing.before_only) + len(pairing.after_only))} ({sides})",
+        *([skipped_os_files_line(len(pairing.skipped_os_files))] if pairing.skipped_os_files else []),
     ]
 
 
@@ -743,6 +770,8 @@ _LLM_REASON = {
     "platform_not_sir": "Nothing was sent to the AI, because the device type is set to Si-R but the content looks like a different device type",
     # The character limit is filled in by llm_reason (llm_analyzer is not read at import time; ADR-0158 decision 5)
     "full_text_too_long": "Nothing was sent, because the full text exceeds the limit ({max_full_text_chars} characters). Clear the checkbox to send only the differences",
+    # The text to send exceeds the limit even without the full text (ADR-0259 addendum 2026-12-09). The limit is filled in by llm_reason
+    "prompt_too_long": "Nothing was sent, because the text to send exceeds the limit ({max_prompt_chars} characters). Lower the maximum number of differences, or compare a smaller range",
     # The always-attached premise text cannot be sent (ADR-0172 decision 4). The line is not shown
     "premise_refused": (
         "Nothing was sent to the AI, because the always-attached premise text has something to mask or a line that cannot be sent. "
@@ -789,6 +818,9 @@ def llm_reason(llm: LlmAnalysis) -> str:
         # The full-text limit used is in the detail field. An older save without it was refused by the fixed limit of that time (150,000) (ADR-0259)
         used = llm.detail.get("max_full_text_chars")
         text = full_text_too_long(used if type(used) is int else LEGACY_MAX_FULL_TEXT_CHARS)
+    if llm.reason == "prompt_too_long":
+        limit = llm.detail.get("max_prompt_chars")
+        text = text.format(max_prompt_chars=f"{limit:,}" if type(limit) is int else "?")
     if _rate_limited(llm):
         # Saved result, Batch compare column, CLI text field (seconds are not saved, so not shown; ADR-0168 decision 4)
         text = f"{LLM_RATE_LIMITED}. Wait a while, then try again"
@@ -920,7 +952,7 @@ def llm_screen_lines(llm: LlmAnalysis, *, retry_after: int | None = None) -> lis
         lines.append(f"AI analysis: not run ({llm_rate_limited(retry_after)} (HTTP {RATE_LIMIT_STATUS}))")
     elif llm.status != "done":
         lines.append(f"AI analysis: not run ({llm_reason(llm)})")
-        if llm.reason == "full_text_too_long":
+        if llm.reason in ("full_text_too_long", "prompt_too_long"):
             # Also when nothing was sent because of the text length, add one line pointing to where the limit can be changed (ADR-0259 decision 5; not added to CLI, wx, or saved output)
             lines.append(PROMPT_LIMIT_SCREEN_HINT)
     if llm.truncated:
@@ -937,6 +969,22 @@ def llm_screen_lines(llm: LlmAnalysis, *, retry_after: int | None = None) -> lis
         lines.append("Content to send: none (there are no differences that can be sent. Nothing was sent)")
         lines += llm_unsent_shape_lines(llm)
     return lines
+
+
+def workdir_destination(base_url: str, path: Path) -> str:
+    """One line shown in the confirmation before sending and in the CLI when the destination URL comes from the working-folder settings file (driftpilot.toml; ADR-0035 addendum)."""
+    return f"Destination URL: {base_url} (this is a value from the working-folder settings: {path}). If you do not recognize it, do not send"
+
+
+# Note for a destination that is not encrypted (http that is neither https nor loopback; http_json.is_plain_http_url; ADR-0073 addendum 2026-12-09).
+# NOTE follows the save notice in the settings window; MARK goes after the destination in the confirmation before sending
+PLAIN_HTTP_NOTE = "This destination is not encrypted. The masked config and the API key travel over the network as they are"
+PLAIN_HTTP_MARK = " (not encrypted)"
+
+
+def plain_http_warning(base_url: str) -> str:
+    """One line on standard error when the CLI sends to the AI (--llm, --llm-dry-run, batch, llm-check)."""
+    return f"Note: the destination {base_url} is not encrypted (http). The masked config and the API key travel over the network as they are"
 
 
 def workdir_api_key_ignored(path: Path) -> str:
@@ -1654,8 +1702,9 @@ _CUSTOM_PROBLEM_MESSAGE = {
     ("url", "empty"): f"Enter a {SETTINGS_FIELD_CUSTOM_URL}",
     ("url", "fragment"): f"{SETTINGS_FIELD_CUSTOM_URL} can't contain #",
     ("url", "invalid"): f"{SETTINGS_FIELD_CUSTOM_URL} can't contain spaces or non-ASCII characters",
-    ("url", "scheme"): f"{SETTINGS_FIELD_CUSTOM_URL} must use https (http is allowed only for localhost)",
+    ("url", "scheme"): f"{SETTINGS_FIELD_CUSTOM_URL} must use https or http",
     ("url", "keylike"): f"The query of {SETTINGS_FIELD_CUSTOM_URL} can't contain key-like names. Save keys in the key store",
+    ("url", "credentials"): f"{SETTINGS_FIELD_CUSTOM_URL} can't contain a user name or password. Save keys in the key store",
     ("auth", "choice"): f"The {SETTINGS_FIELD_AUTH} choice is not valid",
     ("headers", "line"): "is not in the name: value form",
     ("headers", "name_empty"): "has an empty name",
@@ -1779,7 +1828,7 @@ def profile_bundle_unreadable(reason: str) -> str:
 # Formats that call a local CLI (codex-cli, claude-code-cli; REQ-102 section 4; pywebview settings window only). Field names, notes, messages.
 SETTINGS_FIELD_CLI_PATH = "CLI location"
 SETTINGS_BUTTON_CHOOSE_CLI = "Choose…"
-SETTINGS_NOTE_CLI_PATH = "If empty, looks for codex on PATH (claude for Claude Code CLI)"
+SETTINGS_NOTE_CLI_PATH = "If empty, looks for codex on PATH (claude for Claude Code CLI). On a Mac, also looks in ~/.local/bin, /opt/homebrew/bin and /usr/local/bin"
 SETTINGS_FIELD_TIMEOUT = "Time limit (seconds)"
 SETTINGS_NOTE_CLI_LOGIN = "This format uses the CLI's login. No key is used"
 # Codex CLI does not read the user's ~/.codex/config.toml (--ignore-user-config; decision record 5). Shown in the pre-send confirmation and the settings window.
@@ -1804,7 +1853,7 @@ def env_suffix_taken(name: str) -> str:
 
 
 def cli_timeout_invalid() -> str:
-    return f"{SETTINGS_FIELD_TIMEOUT} must be an integer of 1 or more (if empty, 60). Not saved"
+    return f"{SETTINGS_FIELD_TIMEOUT} must be an integer from 1 to 86,400 (86,400 seconds is one day; if empty, 60). Not saved"
 
 
 # Thinking depth field for the two CLI formats (cli_effort; ADR-0157 decisions 10 to 12; pywebview settings window only)
@@ -2240,12 +2289,19 @@ LLM_PREVIEW_TITLE = "Confirm what will be sent to AI"
 LLM_PREVIEW_PAYLOAD = "Content to send (after masking; only the fixed answer-format rules are added after this):"
 LLM_PREVIEW_SEND = "Send"
 LLM_PREVIEW_DONT_SEND = "Don't send"
+# The answer was for a confirmation that is no longer the one waiting (an old confirmation). Nothing is sent
+LLM_PREVIEW_CHANGED = "The confirmation changed. Nothing was sent. Check the new confirmation and choose again."
 # The confirmation before sending lets the user edit the instructions (REQ-266 / ADR-0193 decision 4). pywebview compare window and AI window only
 LLM_PREVIEW_INSTRUCTIONS = "Instructions (editable)"
 LLM_PREVIEW_DIFF = "Differences (masked, read only)"
 LLM_PREVIEW_FULL = "Full text after the change (masked, read only)"
 LLM_PREVIEW_RESET = "Reset"
 LLM_PREVIEW_EDIT_NOTE = "You can edit the instructions for this send only. The differences cannot be edited."
+# "Copy everything to be sent" in the confirmation before sending (ADR-0270 decision 3). Includes the answer-format rules not shown in the boxes
+LLM_PREVIEW_COPY = "Copy everything to be sent"
+LLM_PREVIEW_COPY_DONE = "Copied (including the answer-format rules)"
+# Band in the confirmation when secret words are sent unmasked (ADR-0270 decision 2)
+LLM_PREVIEW_UNMASKED = "Secret words will be sent unmasked. Password and key values reach the AI as they are."
 DIALOG_CANCEL = "Cancel"  # cancel button of the pywebview dialogs (wx uses the OS standard button)
 
 
@@ -2761,6 +2817,8 @@ def instruction_too_long(max_chars: int) -> str:
 COMPARE_FULL_TEXT = "Send differences + full text"
 # Short note under the checkbox, shown only while it is on
 COMPARE_FULL_TEXT_NOTE = "Sending the full text adds more lines that match secrets that cannot be masked. IP addresses, hostnames and descriptions are sent as they are."
+# Note when "Mask secret words when sending" is cleared (ADR-0270 decision 2)
+COMPARE_SEND_UNMASKED_NOTE = "Secret words will be sent unmasked. Password and key values reach the AI as they are. Lines with invisible characters and certificate blocks are still not sent."
 # Rebuilding the full text for a follow-up question failed or the numbering was off
 COMPARE_FULL_TEXT_MISMATCH = "Could not build the full text. Compare again, then send."
 # Reasons the option cannot be selected (note right under the checkbox, and title)
@@ -2906,6 +2964,7 @@ GUI_WEB_TEXTS.update(
         "compare.filter.title": COMPARE_FILTER_TITLE,
         # "Send differences + full text" (ADR-0158 / REQ-218)
         "compare.llm.full_text": COMPARE_FULL_TEXT,
+        "compare.llm.send_masked": "Mask secret words when sending",
     }
 )
 
@@ -4220,6 +4279,7 @@ GUI_WEB_TEXTS.update(
         "compare.raw.menu.ask": "Ask AI about this difference",
         # Accessible name of the heading row at the top of the Simple comparison table (the command line that starts with the prompt; REQ-380 / ADR-0251 decision 1)
         "compare.raw.prompt_row": "Command line starting with the prompt",
+        # Row standing in for lines not built yet in a large Simple comparison table (ADR-0270 decision 1). {count} and {page} are filled in by the screen
         "compare.raw.line_rules.title": "Rules that apply to this line",
         # Items added to the right-click menus of the Structured tab, the show table and the command pair list (REQ-367 / ADR-0244 decisions 1 and 3). {column} and {n} are filled in by the screen
         "compare.structured.menu.source": "Show the original line in the Simple compare tab",
@@ -4708,7 +4768,8 @@ CLI_HELP = {
     "main.version": "Show the version and exit",
     "format_text": "Output format (default: text)",
     "format_markdown": "Output format (default: markdown)",
-    "output": "Write to this file in UTF-8 instead of standard output",
+    "output": "Write to this file in UTF-8 instead of standard output. An existing file is not overwritten (use --force to overwrite)",
+    "force": "Overwrite the --output file if it already exists",
     "compare.help": "Compare two files",
     "compare.before": "File before the change",
     "compare.after": "File after the change",
@@ -4742,8 +4803,10 @@ CLI_HELP = {
     "compare.prompt": "Prompt text used to split a terminal log. It is used before the automatic detection and applied to both Before and After",
     "compare.rules": (
         "Normalization rule file. If omitted, the bundled rules for the device type are used (for a config with --platform fortinet, "
-        "two rules, such as the one that excludes values marked ENC from the comparison, are on by default, and the number of excluded items is shown in the result). "
-        "To turn these defaults off, pass your own rule file with --rules that does not include those rules or sets default_enabled: false"
+        "the rule that empties the #conf_file_ver= line is on by default. Values marked ENC are compared by default). "
+        "To leave values marked ENC out of the comparison, add --enable-rule fortigate-enc-value --enable-rule fortigate-conf-file-ver "
+        "(the number of excluded items is shown in the result). "
+        "To turn the defaults off, pass your own rule file with --rules that does not include those rules or sets default_enabled: false"
     ),
     "compare.enable_rule": "Rule ID to enable (can be repeated). If given, the rules enabled by default are not used and only the IDs given here are used",
     "compare.save": "Save the comparison result as JSON. If the path is an existing directory, a name is given automatically. Never overwrites (default: not saved)",
@@ -4894,6 +4957,11 @@ CLI_ERR_LLM_MAX_TOTAL_DIFFS_ALONE = "--llm-max-total-diffs must be given togethe
 CLI_ERR_LLM_MAX_TOTAL_DIFFS_RANGE = "--llm-max-total-diffs must be 1 or more (there is no way to make it unlimited)"
 
 
+def cli_err_output_exists(path: str) -> str:
+    """Error when the --output file already exists and --force is not given."""
+    return f"--output {path}: already exists. It is not overwritten (add --force to overwrite)"
+
+
 def cli_err_cannot_write(path: str, reason: str) -> str:
     """When an output file could not be written."""
     return f"{path}: could not write ({reason})"
@@ -4902,6 +4970,14 @@ def cli_err_cannot_write(path: str, reason: str) -> str:
 def cli_err_platform_rejected(platform: str, reason: str) -> str:
     """When a --platform name that cannot be used is given to coverage-show. reason is why it cannot be used."""
     return f"--platform {platform} cannot be used. {reason}"
+
+
+def cli_err_unknown_config_platform(platform: str, names: list[str]) -> str:
+    """When a --platform name that is not a config platform is given to a config comparison (--kind config)."""
+    return (
+        f"--platform {platform} is not a config platform name. Available names: {', '.join(names)}. "
+        "To compare show output, specify both --kind show and --show-command"
+    )
 
 
 def cli_err_all_segments_conflict(names: list[str]) -> str:
@@ -5165,6 +5241,10 @@ LLMP_ERRORS = {
     "timeout_seconds": "{prefix}timeout_seconds must be an integer of 1 or more",
     "cli_effort_not_cli": "{prefix}cli_effort can be written only for a CLI format (codex-cli, claude-code-cli)",
     "cli_effort_choice": "{prefix}cli_effort must be {choices}",
+    # limits of numbers, the form of the model and the destination (survey 2026-12-09)
+    "too_large": "{prefix}{field} must be {limit} or less",
+    "model_form": "{prefix}model must start with a letter or digit and use only letters, digits and ._:/@-[], up to {limit} characters (CLI formats)",
+    "base_url_scheme": "{prefix}base_url must be https or http",
     # Fields of the file
     "wire_names_shape": '{where}.wire_names must look like {{"{token}": "<name to send>"}}',
     "thinking_param_shape": '{where}.thinking_param must look like {{"name": <name to send>, "on": <value>, "off": <value>}}',
@@ -5199,8 +5279,9 @@ LLMP_CUSTOM_PROBLEMS = {
     ("url", "empty"): "url must be a non-empty string",
     ("url", "fragment"): "url must not contain #",
     ("url", "invalid"): "url must be a URL without spaces or non-ASCII characters",
-    ("url", "scheme"): "url must be https (http only for localhost)",
+    ("url", "scheme"): "url must be https or http",
     ("url", "keylike"): "url must not contain a name that looks like a key in its query (store the key in the key vault)",
+    ("url", "credentials"): "url must not contain a user name or password (store the key in the key vault)",
     ("headers", "shape"): "headers must be an object from strings to strings",
     ("headers", "name_empty"): "a name in headers cannot be empty",
     ("headers", "name"): "a name in headers has characters that cannot be used",
@@ -5254,6 +5335,8 @@ BUNDLE_ERRORS = {
     "dup_name": "{path}: {label}[{index}].name is duplicated (upper and lower case are not told apart)",
     "changed": "{source}: changed after it was checked",
     "names_changed": "{source}: the name of an existing profile changed after it was checked",
+    "too_many": "{path}: {name} can have at most {limit} entries",
+    "name_form": "{where}.name must be at most {limit} characters, without control characters or characters that change the direction",
 }
 
 # Errors of the settings file (config.toml). section is the name of a table such as [llm]
@@ -5328,6 +5411,7 @@ UPDATE_TEXTS = {
     "plan_staging_location": "location of the staging folder",
     "no_new_content": "There is no new content",
     "ditto_failed": "ditto exited with {code}",
+    "manifest_mismatch": "The contents of the staging folder differ from when they were checked",
     "url_not_api": "Not connecting to a URL that is not the GitHub API",
     "redirect_not_https": "Not following a redirect that is not https",
 }

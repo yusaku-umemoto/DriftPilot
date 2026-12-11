@@ -1286,14 +1286,29 @@ body {
 }
 
 /*
- * 単純比較の「差分のみ表示」（REQ-215 / ADR-0155 決定2・3）。行は結果を受け取ったときに 1 回だけ作り、
- * tbody のクラス pilot-diff-only を付け外しするだけで出し分ける。残す行（差分の行と前後 3 行）は data-keep を持つ。
- * 折りたたみの行（.pilot-raw-fold）はオンのときだけ出し、「… N 行を省略」を薄い色で真ん中に出す
+ * 単純比較の表は見えている行だけを作る（ADR-0272）。上下の余白の行は高さだけを持ち、縞・枠・余白を付けない。
+ * 差分のみ表示・「無視した行…」・絞り込みは、表に出す行の並び（js/raw_view.js）で出し分ける（CSS では隠さない）
  */
-.pilot-table tbody.pilot-diff-only tr:not([data-keep]) { display: none; }
-.pilot-table tbody:not(.pilot-diff-only) tr.pilot-raw-fold { display: none; }
-/* 「無視した行 N 行…」のボタン（REQ-227 §11.4）を押している間は、無視した行・同じとみなした行（data-set-aside）だけを出す */
-.pilot-table tbody.pilot-set-aside-only tr:not([data-set-aside]) { display: none; }
+.pilot-table tbody tr.pilot-raw-spacer {
+  background: none;
+}
+.pilot-table tbody tr.pilot-raw-spacer > td {
+  padding: 0;
+  border: none;
+}
+
+/*
+ * 比較の窓の大きくなりうる表の描き直しを、表の中に閉じる（ADR-0271 決定1）。表の外（AI の欄・ボタンの文）が変わるたびに、
+ * 大きな表の全部の行をたどり直さない。表の外にはみ出して描くものは無い（右クリックのメニュー・絞り込みの箱は表の外の要素。
+ * 見出しの sticky は表の中で効くので崩れない）
+ */
+#raw-table,
+#structured-table,
+#unparsed-table,
+#all-table,
+#state-table {
+  contain: paint;
+}
 
 .pilot-raw-fold td {
   color: var(--pilot-color-text-muted);

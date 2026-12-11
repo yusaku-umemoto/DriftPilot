@@ -76,7 +76,7 @@ from driftpilot.core import (
 from driftpilot.report_output import Report, ReportPair
 from driftpilot.llm_analyzer import LlmAnalysis, LlmRequest, same_sent_body
 from driftpilot.llm_analyzer.answer_format import first_sentence
-from driftpilot.llm_settings import LlmSettings, default_base_url, display_model
+from driftpilot.llm_settings import LlmSettings, default_base_url, display_model, plain_http_marked
 from driftpilot.messages import (
     BATCH_APPROVAL_EDITED_LINE,
     BATCH_AUTO_PLATFORM_MIXED,
@@ -956,13 +956,18 @@ def effective_base_url(settings: LlmSettings) -> str:
     return settings.base_url or smb_default_url(default_base_url(settings.api_format))
 
 
+def shown_base_url(settings: LlmSettings) -> str:
+    """送る前の確認に出す接続先。暗号化されない http なら印(PLAIN_HTTP_MARK)を付ける(ADR-0073 の追記 2026-12-09)。"""
+    return plain_http_marked(effective_base_url(settings))
+
+
 def approval_view(preview: BatchLlmPreview, settings: LlmSettings, *, edited: bool = False) -> ApprovalView:
     """差分が無い組・比較まで進まなかった組は出さない(preview.jobs は送る内容がある組だけ)。
 
     edited が真(この送信だけ指示文を直した確認。REQ-313)のときは、要約の先頭に直した印の 1 行を足す。偽なら今と同じ中身。
     """
     # CLI の形式でモデルが無いときは「CLI の既定のモデル」(REQ-102)
-    summary = batch_llm_preview_lines(preview, model=display_model(settings), base_url=effective_base_url(settings))
+    summary = batch_llm_preview_lines(preview, model=display_model(settings), base_url=shown_base_url(settings))
     if edited:
         summary = [BATCH_APPROVAL_EDITED_LINE, *summary]
     rows = [

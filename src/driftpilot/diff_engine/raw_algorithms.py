@@ -1,6 +1,7 @@
 """単純比較の比べ方(ADR-0166 決定7。REQ-228 §4.2)。標準ライブラリだけを使う(新しい依存は足さない)。
 
-- standard: difflib.SequenceMatcher(autojunk=False)。今までの単純比較と同じ
+- standard: difflib.SequenceMatcher(autojunk=False)。今までの単純比較と同じ。ただし同じ行が多く 2 乗の時間に
+  なる入力(重さの見積もりが STANDARD_MAX_COST を超える)だけ、目印で区間に分けてから比べる(_heavy_ops)
 - minimal: 前と後ろの共通の行を除き、残りに Myers の方法(変更の数がいちばん少ない差分)を当てる。
   変更の数(削除と追加の行数の合計)が MINIMAL_MAX_EDITS を超えたらやめて standard で求め直す(使った比べ方は "standard")
 - patience: 前と後ろの共通の行を除き、両側にちょうど 1 回ずつある行を目印にして、目印の組の最長の増える並びを求める。
@@ -17,6 +18,8 @@ from collections.abc import Hashable, Sequence
 from driftpilot.raw_keys import Algorithm
 
 MINIMAL_MAX_EDITS = 1_000
+# standard で SequenceMatcher をそのまま使う重さの上限(_match_cost。変更が多くても 2 秒ほどの量)。超えたら _heavy_ops で求める
+STANDARD_MAX_COST = 4_000_000
 
 Opcode = tuple[str, int, int, int, int]
 # 行ごとの操作: ("=", i, j)・("-", i, -1)・("+", -1, j)
@@ -36,7 +39,78 @@ def opcodes(a: Sequence[Hashable], b: Sequence[Hashable], algorithm: Algorithm) 
 
 
 def _standard(a: Sequence[Hashable], b: Sequence[Hashable]) -> list[Opcode]:
+    """standard の比べ方。重さの見積もり(_match_cost)が STANDARD_MAX_COST 以下なら今までと同じ SequenceMatcher の結果。
+
+    同じ行が何千回も出る入力では SequenceMatcher が 2 乗の時間になるため、見積もりが上限を超えるときだけ
+    _heavy_ops で求める(前と後ろの共通の行を除き、両側に 1 回ずつある行を目印に区間へ分け、軽い区間は
+    SequenceMatcher、目印の無い重い区間は Myers の方法)。差分を当てると変更後になることは変わらない。
+    """
+    if _match_cost(a, b) <= STANDARD_MAX_COST:
+        return _difflib_opcodes(a, b)
+    return _group(_heavy_ops(a, b))
+
+
+def _difflib_opcodes(a: Sequence[Hashable], b: Sequence[Hashable]) -> list[Opcode]:
     return list(difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes())
+
+
+def _match_cost(a: Sequence[Hashable], b: Sequence[Hashable]) -> int:
+    """SequenceMatcher の重さの見積もり。a の各行について、同じ行が b に何回あるかの合計。"""
+    count_b = Counter(b)
+    return sum(count_b[x] for x in a)
+
+
+def _difflib_ops(a: Sequence[Hashable], b: Sequence[Hashable], a0: int, a1: int, b0: int, b1: int) -> list[_LineOp]:
+    """a[a0:a1] と b[b0:b1] を SequenceMatcher で比べ、行ごとの操作(元の番号)にする。"""
+    ops: list[_LineOp] = []
+    for tag, i1, i2, j1, j2 in _difflib_opcodes(a[a0:a1], b[b0:b1]):
+        if tag == "equal":
+            ops += [("=", a0 + i1 + k, b0 + j1 + k) for k in range(i2 - i1)]
+            continue
+        ops += [("-", a0 + i, -1) for i in range(i1, i2)]
+        ops += [("+", -1, b0 + j) for j in range(j1, j2)]
+    return ops
+
+
+def _heavy_ops(a: Sequence[Hashable], b: Sequence[Hashable]) -> list[_LineOp]:
+    """重い入力の standard の行ごとの操作。くり返しは手元の積み上げで行う(深い呼び出しにしない)。"""
+    ops: list[_LineOp] = []
+    stack: list[tuple[str, int, int, int, int]] = [("range", 0, len(a), 0, len(b))]
+    while stack:
+        task, p, q, r, s = stack.pop()
+        if task == "equal":
+            ops.append(("=", p, q))
+            continue
+        head, a0, a1, b0, b1 = _trim(a, b, p, q, r, s)
+        tail = q - a1
+        tasks: list[tuple[str, int, int, int, int]] = [("equal", p + k, r + k, 0, 0) for k in range(head)]
+        middle: list[_LineOp] | None = None
+        chain: list[tuple[int, int]] = []
+        if a0 == a1 or b0 == b1 or _match_cost(a[a0:a1], b[b0:b1]) <= STANDARD_MAX_COST:
+            middle = _difflib_ops(a, b, a0, a1, b0, b1)
+        else:
+            chain = _anchors(a, b, a0, a1, b0, b1)
+            if not chain:
+                found = _myers(a[a0:a1], b[b0:b1], MINIMAL_MAX_EDITS)
+                if found is None:
+                    # 変更が多く目印も無い区間は、時間がかかっても今までどおり SequenceMatcher で求める
+                    middle = _difflib_ops(a, b, a0, a1, b0, b1)
+                else:
+                    middle = [(op, a0 + i if i >= 0 else -1, b0 + j if j >= 0 else -1) for op, i, j in found]
+        if middle is not None:
+            ops += [("=", p + k, r + k) for k in range(head)]
+            ops += middle
+            ops += [("=", a1 + k, b1 + k) for k in range(tail)]
+            continue
+        prev_i, prev_j = a0, b0
+        for i, j in chain:
+            tasks.append(("range", prev_i, i, prev_j, j))
+            tasks.append(("equal", i, j, 0, 0))
+            prev_i, prev_j = i + 1, j + 1
+        tasks.append(("range", prev_i, a1, prev_j, b1))
+        tasks += [("equal", a1 + k, b1 + k, 0, 0) for k in range(tail)]
+        stack.extend(reversed(tasks))
+    return ops
 
 
 def _standard_ops(a: Sequence[Hashable], b: Sequence[Hashable], a0: int, a1: int, b0: int, b1: int) -> list[_LineOp]:

@@ -24,7 +24,8 @@ import { bindColumnWidths, makeGrip } from "./column_width.js"; // 5 つの表�
 import { paintMarks } from "./marks.js"; // 変更の行で違う文字の印（REQ-226 / ADR-0165）
 import { nextSortDirection, sortOrder } from "./table_sort.js"; // 構造化比較の表の見出しの並べ替えの比べ方（REQ-369）
 import { createColumnFilter, opensFilter } from "./column_filter.js"; // 見出しの列の絞り込みの値の一覧の窓（REQ-391）
-import { createFindBar } from "./find_bar.js"; // Ctrl+F（Mac は ⌘F）で出す「探す」の行（REQ-396 / ADR-0260 決定2）
+import { createRawView, buildItems, keepMask, stepPos, foldOf, PROMPT } from "./raw_view.js"; // 単純比較の表は見えている行だけ作る（ADR-0272）
+import { createFindBar, isMacPlatform } from "./find_bar.js"; // Ctrl+F（Mac は ⌘F）で出す「探す」の行（REQ-396 / ADR-0260 決定2）
 import { createStatusLine, createStatusProgress, PROGRESS_TEXT_KEYS } from "./status_progress.js"; // 状態の行の進み具合の棒と、1 秒ごとの経過の描き直し（REQ-398 / ADR-0262）
 import { fillRawOptions, readRawOptions } from "./raw_options.js"; // 単純比較の設定の欄（REQ-227 / ADR-0166。設定の窓と同じ部品）
 import { openRuleAiWith } from "./raw_options.js"; // 右クリックから「AI に式を頼む…」の小さな窓を値を入れて開く（REQ-360）
@@ -84,6 +85,7 @@ const AI_FORM_METHODS = new Set([
   "ask_follow_up",
   "answer_preview",
   "set_full_text",
+  "set_send_masked",
   "use_ai_profile",
   "use_prompt_profile",
 ]);
@@ -146,8 +148,17 @@ let structuredColumns = [];
 let canFindSource = false;
 // 選んだ文字をそのまま置き換えのルールにするときの、置き換える文字（REQ-366 §2）
 const RAW_RULE_VALUE = "<\u5024>"; // 山かっこの中は「値」（U+5024。画面の言語によらず同じ文字。日本語の文字を JavaScript に書かない決まりのため、コードで書く）
-// 単純比較の行の要素を raw_rows の番号で引く配列（ADR-0155 決定4。折りたたみの行が入るので sectionRowIndex に頼らない）
-let rawEls = [];
+// 単純比較の表は見えている行だけを作る（ADR-0272）。表に出す行の並び（rawView.items()。元の行の番号・プロンプトの行・折りたたみの行）と、
+// 元の行の番号から並びの位置を引く表（rawPosOf。出さない行は -1）・折りたたみの範囲の外の行か（rawKeep）・折りたたみ（result.raw_folds）
+let rawView = null;
+let rawPosOf = new Int32Array(0);
+let rawKeep = new Uint8Array(0);
+let rawFolds = [];
+// 表の中の文字の選択の始めと終わりの行（元の行の番号。行の要素が消えても、コピーで使う。ADR-0272 決定3）
+let rawSelAnchor = -1;
+let rawSelFocus = -1;
+// ⌘A・Ctrl+A で表の全部を選んでいるか（tbody の中身を全部選ぶ。コピーは表に出す行の全部）
+let rawSelectedAll = false;
 // 単純比較の表の一番上に出す、前と後の元の行 {before, after}（result.raw_prompt。無ければ null。REQ-380）
 let rawPrompt = null;
 // 単純比較の変更の行の印を raw_rows の番号で引く Map（{before, after}。下の2つの欄にも使う。REQ-226 §4.3）
@@ -542,7 +553,7 @@ function renderSkipColumns(columns) {
       const item = make("li", "", null);
       const button = make("button", "pilot-button pilot-button--secondary", $("skip-columns-remove").textContent);
       button.type = "button";
-      button.setAttribute("aria-label", $("skip-columns-remove-template").textContent.replace("{column}", name));
+      button.setAttribute("aria-label", $("skip-columns-remove-template").textContent.replace("{column}", () => name));
       button.addEventListener("click", () => act("unskip_column", name));
       item.append(make("span", "pilot-mono", name), " ", button);
       return item;
@@ -754,7 +765,7 @@ function renderExcluded(excluded, restorable) {
       const restore = make("button", "pilot-button pilot-button--secondary", $("multi-excluded-restore").textContent);
       restore.type = "button";
       restore.disabled = !restorable;
-      restore.setAttribute("aria-label", $("multi-excluded-restore-template").textContent.replace("{name}", item.name));
+      restore.setAttribute("aria-label", $("multi-excluded-restore-template").textContent.replace("{name}", () => item.name));
       restore.addEventListener("click", () => act("restore_excluded", k));
       li.append(make("span", "", item.name), " ", restore);
       return li;
@@ -1112,31 +1123,24 @@ function scheduleRawText() {
 // 表の一番上のプロンプトの行は data-index を持たないので、隠さない。選んでいた行が隠れたら、選んでいない状態にする
 function applyRawFilter(raw) {
   rawFilterHidden = new Set(raw === null ? [] : raw.hidden);
-  rawEls.forEach((tr, index) => {
-    tr.hidden = rawFilterHidden.has(index);
-  });
-  const on = raw !== null;
-  const reason = on ? raw.blocked_reason : "";
-  if (on) {
-    $("raw-diff-only").checked = false;
-    applyDiffOnly();
-    applySetAside(false);
-  }
-  $("raw-diff-only").title = reason;
-  $("raw-set-aside").setAttribute("aria-disabled", String(on));
-  $("raw-set-aside").title = reason;
   if (rawSelected >= 0 && rawFilterHidden.has(rawSelected)) {
-    if (rawEls[rawSelected]) {
-      rawEls[rawSelected].setAttribute("aria-selected", "false");
-    }
     rawSelected = -1;
     $("raw-before").replaceChildren();
     $("raw-after").replaceChildren();
   }
+  const on = raw !== null;
+  const reason = on ? raw.blocked_reason : "";
+  if (on) {
+    $("raw-diff-only").checked = false;
+    $("raw-set-aside").setAttribute("aria-pressed", "false");
+  }
+  refreshRawItems(rawView === null ? -1 : rawView.topIndex()); // 隠す行が変わったので、表に出す行の並びを作り直す（ADR-0272）
+  $("raw-diff-only").title = reason;
+  $("raw-set-aside").setAttribute("aria-disabled", String(on));
+  $("raw-set-aside").title = reason;
   const active = document.activeElement;
-  const focused = active instanceof Element ? active.closest("#raw-table tbody tr") : null;
-  if (focused !== null && focused.hidden) {
-    $("raw-wrap").focus();
+  if (active instanceof Element && !active.isConnected) {
+    $("raw-wrap").focus(); // 作り直しで消えた行の中にフォーカスがあったときは、表の枠へ
   }
   findBar.refresh(); // 隠す行が変わったので、探し直す（REQ-396）
 }
@@ -1155,7 +1159,7 @@ const filterWindow = createColumnFilter({
     return answer.column || null;
   },
   apply: (table, column, search, values) => act("set_column_filter", table, column, search, values),
-  label: (columnLabel) => texts["compare.column_filter.label"].replace("{column}", columnLabel),
+  label: (columnLabel) => texts["compare.column_filter.label"].replace("{column}", () => columnLabel),
 });
 
 // 「探す」の行（REQ-396 / ADR-0260 決定2。部品は js/find_bar.js）。見せ方だけで、Python には何も渡さない。
@@ -1171,6 +1175,123 @@ const findBar = createFindBar({
     document.querySelector("dialog.pilot-dialog[open]") !== null || filterWindow.isOpen() || rawMenuOpen() || rightMenuOpen(),
   shownTable: findTable,
   getTexts: () => texts,
+  // 単純比較の表は、描いていない行もデータから探す（ADR-0272 決定4）
+  dataSource: (table) => (table.id === "raw-table" ? rawFindSource : null),
+});
+
+// 表に出す行の並びの位置 pos の 5 つのセルの文字。プロンプトの行・折りたたみの行は null（探さない）
+function rawItemTexts(pos) {
+  const item = rawView.items()[pos];
+  return item >= 0 ? rawCellTexts(item) : null;
+}
+
+// 「探す」の行に渡す、単純比較の表のデータ（js/find_bar.js の dataSource）
+const rawFindSource = {
+  count: () => (rawView === null ? 0 : rawView.items().length),
+  cells: rawItemTexts,
+  key: (pos) => `i${rawView.items()[pos]}`,
+  shown: () => {
+    const { first, rows } = rawView.shown();
+    return [first, first + rows.length];
+  },
+  row: (pos) => rawView.rowAt(pos),
+  reveal: (pos) => rawView.scrollToPos(pos, "center"),
+};
+
+// 単純比較の表の文字を選んでいる間か（選択が表の本体の中にあり、空でない）。その間は描いた行を消さない（ADR-0272 決定3）
+function rawSelecting() {
+  const selection = document.getSelection();
+  if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) {
+    return false;
+  }
+  const tbody = $("raw-table").tBodies[0];
+  return tbody.contains(selection.anchorNode) || tbody.contains(selection.focusNode);
+}
+
+rawView = createRawView({
+  wrap: $("raw-wrap"),
+  table: $("raw-table"),
+  makeRow: makeRawRow,
+  onRender: () => findBar.repaint(),
+  selecting: rawSelecting,
+});
+
+// 選択の端（node と offset）が、表に出す行の並びのどの位置か。元の行・プロンプトの行・折りたたみの行の中なら、その位置。
+// 余白の行・tbody そのもの（⌘A のとき）は null
+function rawPosOfPoint(node) {
+  const element = node instanceof Element ? node : node === null ? null : node.parentElement;
+  const tr = element === null ? null : element.closest("#raw-table tbody tr");
+  if (tr === null || tr.classList.contains("pilot-raw-spacer")) {
+    return null;
+  }
+  return Number(tr.getAttribute("aria-rowindex")) - 2;
+}
+
+// 選択の始めと終わりの行の位置を覚える（行の要素が消えても、コピーで使う。ADR-0272 決定3）。
+// 端が余白の行・tbody にあるとき（描いた行が消えた後など）は前の値のまま。選択が表の外・空になったら忘れる。
+// 選択が変わったときと、コピーの直前に呼ぶ（WebKit は addRange で選んだときに selectionchange を出さないことがある）
+function noteRawSelection() {
+  if (!rawSelecting()) {
+    if (!rawSelectedAll) {
+      rawSelAnchor = -1;
+      rawSelFocus = -1;
+    }
+    return;
+  }
+  const selection = document.getSelection();
+  const tbody = $("raw-table").tBodies[0];
+  if (rawSelectedAll && selection.anchorNode === tbody && selection.focusNode === tbody) {
+    return; // ⌘A・Ctrl+A で表の全部を選んだまま
+  }
+  rawSelectedAll = false;
+  const anchor = rawPosOfPoint(selection.anchorNode);
+  const focus = rawPosOfPoint(selection.focusNode);
+  if (anchor !== null) {
+    rawSelAnchor = anchor;
+  }
+  if (focus !== null) {
+    rawSelFocus = focus;
+  }
+}
+
+document.addEventListener("selectionchange", noteRawSelection);
+
+// 表に出す行の並びの位置 pos の行の、コピーする文（列をタブ、行を改行でつなぐ。ADR-0272 決定3）
+function rawCopyLine(pos) {
+  const item = rawView.items()[pos];
+  if (item === PROMPT) {
+    return rawPromptTexts().join("\t");
+  }
+  if (item < 0) {
+    return rawFolds[foldOf(item)].text;
+  }
+  return rawCellTexts(item).join("\t");
+}
+
+// 選択が 2 つ以上の行にまたがるときは、データから文を作ってコピーする（描いていない行も入る）。1 つの行の中はブラウザーのまま
+$("raw-wrap").addEventListener("copy", (event) => {
+  if (rawView === null || event.clipboardData === null) {
+    return;
+  }
+  noteRawSelection();
+  const total = rawView.items().length;
+  let from;
+  let to;
+  if (rawSelectedAll && rawSelecting()) {
+    from = 0;
+    to = total - 1;
+  } else if (rawSelecting() && rawSelAnchor >= 0 && rawSelFocus >= 0 && rawSelAnchor !== rawSelFocus) {
+    from = Math.min(rawSelAnchor, rawSelFocus);
+    to = Math.min(total - 1, Math.max(rawSelAnchor, rawSelFocus));
+  } else {
+    return;
+  }
+  const lines = [];
+  for (let pos = from; pos <= to; pos += 1) {
+    lines.push(rawCopyLine(pos));
+  }
+  event.clipboardData.setData("text/plain", lines.join("\n"));
+  event.preventDefault();
 });
 
 // ボタンの読み上げの名前（列の名前 + 「絞り込み」）を入れ、押す・Alt+↓ で窓を開く。ボタンの事象は見出しへ伝えない（並べ替えない）。
@@ -1187,7 +1308,7 @@ const FILTER_COLUMN_TEXTS = {
 function bindFilterButtons() {
   for (const button of filterButtons()) {
     const name = texts[FILTER_COLUMN_TEXTS[button.dataset.filterColumn]];
-    button.setAttribute("aria-label", texts["compare.column_filter.label"].replace("{column}", name));
+    button.setAttribute("aria-label", texts["compare.column_filter.label"].replace("{column}", () => name));
     button.addEventListener("click", (event) => {
       event.stopPropagation();
       filterWindow.open(button);
@@ -1305,17 +1426,13 @@ function onStructuredHeadActivate(event) {
 
 // --- 単純比較の表と「差分のみ表示」（ADR-0155 決定2〜5） ---
 
-// 単純比較の行を 1 回だけ作る（折りたたみの行も一緒に作る）。行は raw_rows の番号を data-index に持ち、rawEls から番号で引く。
-// 折りたたみの範囲の外の行（差分の行と前後 3 行）は data-keep を持つ。折りたたみの行は範囲の最初の行の直前に入れ、data-index を持たない。
-// DocumentFragment に入れて、最後に 1 回だけ表に入れる。大きさを読むものは使わない
-// 変更の行の印は、呼ぶ前に setRawMarks で rawMarks に入れておく。変更前の文字（3 列目）と変更後の文字（5 列目）を行を作るときに描く（REQ-226）
+// 単純比較の表（ADR-0272。ADR-0155 決定3・4 と ADR-0270 決定1 を改める）。行は見えている分だけ raw_view.js が作る。
+// 行は raw_rows の番号を data-index に持つ（選ぶ・右クリックのメニュー・選んだ文字は data-index で番号を引く）。
 // 表の一番上には、前と後の元の行（プロンプトから始まるコマンドの行。REQ-380 / ADR-0251 決定1。rawPrompt = result.raw_prompt）を見出しの行として入れる。
-// 見出しの行は data-index を持たず rawEls にも入れない（選ぶ・矢印のキー・右クリックのメニュー・違う文字の印・違いへ飛ぶの対象外）。
-// data-keep と data-set-aside を持つので、「差分のみ表示」でも「無視した行…」を押している間でも隠れない。折りたたみは raw_rows で決まるので対象にならない
+// 見出しの行は data-index を持たない（選ぶ・矢印のキー・右クリックのメニュー・違う文字の印・違いへ飛ぶの対象外）。
+// 差分のみ表示・「無視した行…」・絞り込みのどれでも隠さない（表に出す行の並びの先頭にいつも入る）
 function rawPromptRow(prompt) {
   const tr = make("tr", "pilot-raw-prompt", null);
-  tr.dataset.keep = "true";
-  tr.dataset.setAside = "true";
   tr.setAttribute("aria-label", texts["compare.raw.prompt_row"]);
   for (const value of ["", "", prompt.before === null ? "" : prompt.before, "", prompt.after === null ? "" : prompt.after]) {
     tr.append(make("td", "", value)); // 文字は textContent で入れる（make）
@@ -1323,57 +1440,91 @@ function rawPromptRow(prompt) {
   return tr;
 }
 
-function fillRaw(rows, folds) {
-  rawEls = [];
-  const foldAt = new Map(folds.map((fold) => [fold.start, fold]));
-  const fragment = document.createDocumentFragment();
-  if (rawPrompt !== null) {
-    fragment.append(rawPromptRow(rawPrompt));
+// 単純比較の 1 つの元の行の要素を作る（i は raw_rows の番号）。表に出す行の並びの位置は呼び側が aria-rowindex に入れる
+function rawRowEl(row, i) {
+  const tr = document.createElement("tr");
+  for (const value of rawCellTexts(i)) {
+    tr.append(make("td", "", value));
   }
-  let hiddenUntil = -1; // 折りたたみの範囲の終わり（この番号の行から先は残す）
-  rows.forEach((row, i) => {
-    const fold = foldAt.get(i);
-    if (fold !== undefined) {
-      const foldRow = make("tr", "pilot-raw-fold", null);
-      foldRow.dataset.keep = "true";
-      const cell = make("td", "", fold.text);
-      cell.colSpan = 5;
-      foldRow.append(cell);
-      fragment.append(foldRow);
-      hiddenUntil = i + fold.count;
-    }
-    const tr = document.createElement("tr");
-    // 印は記号のまま。無視した行（x）と同じとみなした行（=）だけ Python が渡す文（「無視」「同じ」）にする。
-    // 移動元・移動先の行（REQ-228）は Python が渡す行ごとの文（「移動元 1」「移動先 1」）を先に引く
-    const markText = rawMoveLabels.has(i)
-      ? rawMoveLabels.get(i)
-      : Object.hasOwn(rawMarkLabels, row.mark)
-        ? rawMarkLabels[row.mark]
-        : row.mark;
-    for (const value of [markText, row.before_no === null ? "" : String(row.before_no), row.before_text, row.after_no === null ? "" : String(row.after_no), row.after_text]) {
-      tr.append(make("td", "", value));
-    }
-    const mark = rawMarks.get(i);
-    if (mark !== undefined) {
-      paintMarks(tr.cells[2], row.before_text, mark.before, "removed");
-      paintMarks(tr.cells[4], row.after_text, mark.after, "added");
-    }
-    tr.dataset.index = String(i);
-    tr.setAttribute("aria-selected", "false");
-    if (row.is_diff) {
-      tr.dataset.diff = "true";
-    }
-    if (rawSetAside.has(i)) {
-      tr.dataset.setAside = "true";
-    }
-    if (i >= hiddenUntil) {
-      tr.dataset.keep = "true";
-    }
-    rawEls.push(tr);
-    fragment.append(tr);
+  const mark = rawMarks.get(i);
+  if (mark !== undefined) {
+    paintMarks(tr.cells[2], row.before_text, mark.before, "removed");
+    paintMarks(tr.cells[4], row.after_text, mark.after, "added");
+  }
+  tr.dataset.index = String(i);
+  tr.setAttribute("aria-selected", String(i === rawSelected));
+  if (row.is_diff) {
+    tr.dataset.diff = "true";
+  }
+  if (rawSetAside.has(i)) {
+    tr.dataset.setAside = "true";
+  }
+  return tr;
+}
+
+// 1 つの元の行の 5 つのセルの文字（表に出す文字と同じ。「探す」とコピーにも使う）。
+// 印は記号のまま。無視した行（x）と同じとみなした行（=）だけ Python が渡す文（「無視」「同じ」）にする。
+// 移動元・移動先の行（REQ-228）は Python が渡す行ごとの文（「移動元 1」「移動先 1」）を先に引く
+function rawCellTexts(i) {
+  const row = rawRows[i];
+  const markText = rawMoveLabels.has(i)
+    ? rawMoveLabels.get(i)
+    : Object.hasOwn(rawMarkLabels, row.mark)
+      ? rawMarkLabels[row.mark]
+      : row.mark;
+  return [markText, row.before_no === null ? "" : String(row.before_no), row.before_text, row.after_no === null ? "" : String(row.after_no), row.after_text];
+}
+
+// プロンプトの行の 5 つのセルの文字（コピーに使う）
+function rawPromptTexts() {
+  return ["", "", rawPrompt.before === null ? "" : rawPrompt.before, "", rawPrompt.after === null ? "" : rawPrompt.after];
+}
+
+// 表に出す行の並びの 1 つ（item）の行の要素。pos は並びの位置（読み上げの aria-rowindex は見出しの行の次から数える）
+function makeRawRow(item, pos) {
+  let tr;
+  if (item === PROMPT) {
+    tr = rawPromptRow(rawPrompt);
+  } else if (item < 0) {
+    // 折りたたみの行（差分のみ表示のときだけ並びに入る）。「… N 行を省略」は Python の文
+    tr = make("tr", "pilot-raw-fold", null);
+    const cell = make("td", "", rawFolds[foldOf(item)].text);
+    cell.colSpan = 5;
+    tr.append(cell);
+  } else {
+    tr = rawRowEl(rawRows[item], item);
+  }
+  tr.setAttribute("aria-rowindex", String(pos + 2));
+  return tr;
+}
+
+// 表に出す行の並びを作り直す（差分のみ表示・「無視した行…」・絞り込みが変わったとき）。anchor（元の行の番号）が上端に来るようにする
+function refreshRawItems(anchor) {
+  if (rawView === null) {
+    return;
+  }
+  const built = buildItems({
+    count: rawRows.length,
+    folds: rawFolds,
+    keep: rawKeep,
+    diffOnly: $("raw-diff-only").checked,
+    setAsideOnly: setAsideOnly(),
+    hidden: rawFilterHidden,
+    setAside: rawSetAside,
+    prompt: rawPrompt !== null,
   });
-  $("raw-table").tBodies[0].replaceChildren(fragment);
-  applyDiffOnly();
+  rawPosOf = built.posOf;
+  rawView.setItems(built.items, rawPosOf, anchor);
+}
+
+// 新しい結果の行を入れる。変更の行の印は、呼ぶ前に setRawMarks で rawMarks に入れておく（REQ-226）
+function fillRaw(rows, folds) {
+  rawFolds = folds;
+  rawKeep = keepMask(rows.length, folds);
+  rawSelAnchor = -1;
+  rawSelFocus = -1;
+  $("raw-wrap").scrollTop = 0;
+  refreshRawItems(-1);
 }
 
 // 単純比較の変更の行の印（Python が返した [{index, before, after}, …]）を raw_rows の番号で引ける Map にする（REQ-226）
@@ -1381,39 +1532,42 @@ function setRawMarks(marks) {
   rawMarks = new Map((marks || []).map((mark) => [mark.index, mark]));
 }
 
-// 「差分のみ表示」の切り替え。tbody のクラスを付け外しするだけ（隠す・出すのは pilot.css の 2 つの指定。ADR-0155 決定3）
+// 「差分のみ表示」の切り替え。表に出す行の並びを作り直す（上端に見えていた行をそのまま上端に残す。ADR-0272 決定1）
 function applyDiffOnly() {
-  $("raw-table").tBodies[0].classList.toggle("pilot-diff-only", $("raw-diff-only").checked);
+  refreshRawItems(rawView === null ? -1 : rawView.topIndex());
 }
 
-// 「無視した行 N 行…」のボタン（REQ-227 §11.4）。押している間は表を脇に置いた行（data-set-aside）だけにする。
-// tbody のクラス pilot-set-aside-only を付け外しするだけ（隠すのは pilot.css）
+// 「無視した行 N 行…」のボタン（REQ-227 §11.4）。押している間は表を脇に置いた行だけにする（表に出す行の並びを作り直す）
 function setAsideOnly() {
   return $("raw-set-aside").getAttribute("aria-pressed") === "true";
 }
 
 function applySetAside(pressed) {
   $("raw-set-aside").setAttribute("aria-pressed", String(pressed));
-  $("raw-table").tBodies[0].classList.toggle("pilot-set-aside-only", pressed);
+  refreshRawItems(rawView === null ? -1 : rawView.topIndex());
   findBar.refresh(); // 見える行が変わったので、探し直す（REQ-396）
 }
 
-// 矢印のキーで次に選ぶ行。差分のみがオンなら、隠れた行（data-keep の無い行）を飛ばす
+// 矢印のキーで次に選ぶ行（元の行の番号。無ければ範囲の外の番号）。表に出す行の並びの次の元の行へ進む
+// （差分のみ表示・「無視した行…」・絞り込みで隠れた行と、折りたたみの行・プロンプトの行は飛ばす。ADR-0272 決定2）
 function nextRaw(step) {
+  const items = rawView === null ? new Int32Array(0) : rawView.items();
+  if (rawSelected < 0) {
+    if (step < 0) {
+      return -1;
+    }
+    const pos = stepPos(items, -1, 1);
+    return pos < 0 ? -1 : items[pos];
+  }
+  const at = rawPosOf[rawSelected];
+  if (at >= 0) {
+    const pos = stepPos(items, at, step);
+    return pos < 0 ? -1 : items[pos];
+  }
+  // 選んでいる行が隠れている（選んだ後に差分のみ表示にした）ときは、番号の向きに次の出ている行を探す
   let index = rawSelected + step;
-  // 印の列の絞り込みで隠れた行（rawFilterHidden。REQ-391）も飛ばす
-  while (index >= 0 && index < rawEls.length && rawFilterHidden.has(index)) {
+  while (index >= 0 && index < rawRows.length && rawPosOf[index] < 0) {
     index += step;
-  }
-  if ($("raw-diff-only").checked) {
-    while (index >= 0 && index < rawEls.length && !rawEls[index].dataset.keep) {
-      index += step;
-    }
-  }
-  if (setAsideOnly()) {
-    while (index >= 0 && index < rawEls.length && !rawEls[index].dataset.setAside) {
-      index += step;
-    }
   }
   return index;
 }
@@ -1581,30 +1735,33 @@ async function loadResult() {
   }
 }
 
-// 単純比較の行を選ぶ。下の2つの欄に、その行の変更前と変更後の全文を出す。index は raw_rows の番号で、行の要素は rawEls から引く
+// 単純比較の行を選ぶ。下の2つの欄に、その行の変更前と変更後の全文を出す。index は raw_rows の番号で、行の要素は描いていれば rawView から引く（ADR-0272）
 // （折りたたみの行が入っても番号がずれない。ADR-0155 決定4）。差分のみ表示で選んだ行が隠れても、選択は消さない。
 // 変更の行なら、表と同じ印を欄にも付ける（欄は読むだけの文字の箱。REQ-226 §4.3）。
 // scroll は行の動かし方: "center" は表の縦の真ん中に出す（横は最小。飛んだとき: 前の差分・次の差分・元の行を見る）、
 // "nearest" は見える所まで最小に動かす（矢印のキーで1行ずつ動くとき）、false は動かさない（行を押したとき）。ADR-0256 決定1。
 // 固定の見出し（position: sticky）には、真ん中なら重ならない。
 function selectRaw(index, scroll) {
-  if (index < 0 || index >= rawRows.length || index >= rawEls.length) {
+  if (index < 0 || index >= rawRows.length || rawView === null) {
     return;
   }
-  if (rawSelected >= 0 && rawEls[rawSelected]) {
-    rawEls[rawSelected].setAttribute("aria-selected", "false");
+  const old = rawSelected >= 0 ? rawView.rowAt(rawPosOf[rawSelected]) : null;
+  if (old !== null) {
+    old.setAttribute("aria-selected", "false");
   }
   rawSelected = index;
-  const tr = rawEls[index];
-  tr.setAttribute("aria-selected", "true");
+  // 行へは位置 × 行の高さで動かす（scrollIntoView は使わない。動かした後すぐ描くので、行の要素を続けて引ける。ADR-0272 決定2）
+  const pos = rawPosOf[index];
+  if (pos >= 0 && (scroll === "center" || scroll === "nearest")) {
+    rawView.scrollToPos(pos, scroll);
+  }
+  const tr = pos >= 0 ? rawView.rowAt(pos) : null;
+  if (tr !== null) {
+    tr.setAttribute("aria-selected", "true");
+  }
   const mark = rawMarks.get(index);
   paintMarks($("raw-before"), rawRows[index].before_text, mark === undefined ? [] : mark.before, "removed");
   paintMarks($("raw-after"), rawRows[index].after_text, mark === undefined ? [] : mark.after, "added");
-  if (scroll === "center") {
-    tr.scrollIntoView({ block: "center", inline: "nearest" });
-  } else if (scroll === "nearest") {
-    tr.scrollIntoView({ block: "nearest" });
-  }
 }
 
 // 「前の差分」「次の差分」。どの行へ行くかは Python（find_diff）が決める。
@@ -1876,7 +2033,8 @@ function onRawContextMenu(event) {
   let y = event.clientY;
   if (x === 0 && y === 0) {
     // キーボードから（座標が無い）。選んだ範囲の左下（選んでいなければ選んでいる行の左下）に出す
-    const rect = pick !== null ? pick.range.getBoundingClientRect() : rawEls[row.index].getBoundingClientRect();
+    const tr = pick === null && rawView !== null ? rawView.rowAt(rawPosOf[row.index]) : null;
+    const rect = pick !== null ? pick.range.getBoundingClientRect() : (tr !== null ? tr : $("raw-wrap")).getBoundingClientRect();
     x = rect.left;
     y = rect.bottom;
   }
@@ -2042,7 +2200,7 @@ function onStructuredContextMenu(event) {
   const template = $("structured-menu-skip-template").textContent;
   $("structured-menu-columns").replaceChildren(
     ...columns.map((name) => {
-      const button = make("button", "pilot-menu-item", template.replace("{column}", name));
+      const button = make("button", "pilot-menu-item", template.replace("{column}", () => name));
       button.type = "button";
       button.setAttribute("role", "menuitem");
       button.addEventListener("click", () => chooseSkipColumn(name));
@@ -2068,7 +2226,7 @@ async function chooseStructuredSource() {
   }
   render(answer.view);
   const row = answer.source.row;
-  if (row === null || rawEls[row] === undefined) {
+  if (row === null || rawRows[row] === undefined) {
     showStructuredNote($("structured-menu-not-found").textContent);
     return;
   }
@@ -2078,12 +2236,12 @@ async function chooseStructuredSource() {
     // 印の列の絞り込みで隠れている行は、絞り込みを外して見えるようにする（REQ-391）
     await act("clear_column_filters", "raw");
   }
-  if ($("raw-diff-only").checked && !rawEls[row].dataset.keep) {
+  if ($("raw-diff-only").checked && !rawKeep[row]) {
     $("raw-diff-only").checked = false;
     applyDiffOnly();
     findBar.refresh(); // 見える行が増えたので、「探す」の行が開いていれば探し直す（REQ-396）
   }
-  if (setAsideOnly() && !rawEls[row].dataset.setAside) {
+  if (setAsideOnly() && !rawSetAside.has(row)) {
     applySetAside(false);
   }
   selectRaw(row, "center");
@@ -2614,6 +2772,9 @@ function resetLook() {
   closeRawMenu(false);
   closeRightMenu(false);
   rawSelected = -1;
+  if (rawView !== null) {
+    rawView.render(true); // 選んだ行の色を外す
+  }
   $("raw-before").replaceChildren();
   $("raw-after").replaceChildren();
   // タブとカテゴリの知らせ（shown_changed）は、この間は送らない（quietShown）。送ると、まだクリア前の欄の値（form()）が Python に届く
@@ -2800,7 +2961,7 @@ for (const id of ["platform", "command"]) {
   $(id).addEventListener("change", () => act("form_changed"));
   // Enter は「比較実行」と同じ（wx の既定のボタン）。押せないときは何もしない
   $(id).addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.isComposing && view !== null && view.can_run) {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && view !== null && view.can_run) {
       event.preventDefault();
       act("run");
     }
@@ -2817,6 +2978,14 @@ $("raw-wrap").addEventListener("keydown", (event) => {
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault();
     selectRaw(nextRaw(event.key === "ArrowDown" ? 1 : -1), "nearest");
+    return;
+  }
+  // ⌘A・Ctrl+A は表の全部を選ぶ（窓の全部ではなく。コピーは描いていない行も入る。ADR-0272 決定3）
+  const mod = isMacPlatform(navigator) ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (mod && !event.altKey && !event.shiftKey && (event.key === "a" || event.key === "A" || event.code === "KeyA")) {
+    event.preventDefault();
+    rawSelectedAll = true;
+    document.getSelection().selectAllChildren($("raw-table").tBodies[0]);
   }
 });
 // 文字を選んだ右クリック（キーボードのメニューのキーも contextmenu）で、窓の中のメニューを出す（REQ-360 / ADR-0240 決定3）。

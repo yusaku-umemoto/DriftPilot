@@ -199,7 +199,7 @@ export function createColumnFilter({ load, apply, label }) {
   });
   cancel.addEventListener("click", () => close(true));
   box.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       event.stopPropagation();
       close(true);

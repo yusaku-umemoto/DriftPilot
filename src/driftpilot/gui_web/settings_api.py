@@ -151,6 +151,7 @@ from driftpilot.messages import (
     UPDATE_CONTENT_FAILED,
     UPDATE_NOT_STARTED,
     UPDATE_PREPARING,
+    UPDATE_REASON_UNREADABLE,
     UPDATE_SOURCE_NOTE,
     UPDATE_TITLE,
     UPDATE_VERIFYING,
@@ -182,6 +183,7 @@ from driftpilot.update import (
     RELEASES_PAGE_URL,
     STATE_LATEST,
     STATE_NEWER,
+    STATE_UNAVAILABLE,
     UpdateStatus,
     check_latest,
     install_kind,
@@ -1934,6 +1936,8 @@ class SettingsApi(Api):
             if self._window is not None:
                 notify(self._window, {"type": VIEW_EVENT, "view": checking_view})
             status = check_latest(__version__, self._update_fetch)
+        except Exception:  # noqa: BLE001 - 思いがけない誤りも「確かめられない」にして、画面の「確かめています」を必ず戻す
+            status = UpdateStatus(STATE_UNAVAILABLE, __version__, reason=UPDATE_REASON_UNREADABLE)
         finally:
             with self._lock:
                 self._update_checking = False
@@ -1969,10 +1973,14 @@ class SettingsApi(Api):
             self._progress_stage = None
             cancel = threading.Event()
             self._update_cancel = cancel
+            # 前の準備(確かめの窓に答えないまま残ったもの)は捨てる。置き換えて消えると準備のフォルダーが残るため
+            stale, self._prepared = self._prepared, None
             preparing_view = self._render()
         prepared: PreparedUpdate | None = None
         failure: str | None = None
         try:
+            if stale is not None:
+                self._discard_update(stale)
             if self._window is not None:
                 notify(self._window, {"type": VIEW_EVENT, "view": preparing_view})
             prepared = self._prepare_update(status, cancel=cancel, progress=self._update_progressed)
@@ -2105,6 +2113,7 @@ class SettingsApi(Api):
             or press not in PRESS_MODES
             or not isinstance(cli, str)
             or len(cli) > VOICE_CLI_MAX_CHARS
+            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in cli)  # 制御文字(C0・改行・DEL)は保存しない
             or (llm_correct is not None and not isinstance(llm_correct, bool))
         ):
             raise _BadRequest
@@ -2337,7 +2346,8 @@ class SettingsApi(Api):
             folder = self._current().folder_to_open
         # ファイルではなくフォルダを開く(ファイルが無いときでも押せる)
         self._opener(folder)
-        return self._ok()
+        with self._lock:  # 描く(_ok)のはロックの中だけ
+            return self._ok()
 
     def _close_asked(self, form: Any) -> dict[str, Any]:
         """「閉じる」。form があり、前提の欄の文が保存してある文と違うときだけ確かめを返す(既定のボタンはキャンセル)。

@@ -15,7 +15,7 @@ from driftpilot.llm_analyzer.api_error import ApiErrorText, for_display
 from driftpilot.llm_analyzer.approval import PromptNotApproved
 from driftpilot.llm_analyzer.client import LLMConnectionError, LLMResponseError, StreamStopped, ask_with_deltas
 from driftpilot.llm_analyzer.mask_patterns import masking_fingerprint
-from driftpilot.llm_analyzer.masking import Masker, normalize_words
+from driftpilot.llm_analyzer.masking import Masker, make_masker, normalize_words
 from driftpilot.llm_analyzer.follow_up import check_question, prompt_too_long
 from driftpilot.llm_analyzer.payload import (
     WHOLE_NAME_OMITTED,
@@ -86,7 +86,7 @@ def _analyze(
     request, structured, raw, show, before_lines, after_lines, sources, clock, show_command, platform=None
 ) -> LlmAnalysis:
     words = normalize_words(request.extra_secret_words)
-    masker = Masker(secret_words=words)
+    masker = make_masker(words, request.mask_secrets)  # 伏せずに送る選択(ADR-0270 決定2)
     # 使用中が既定で show の比較なら「状態の確認」の本文で送る(ADR-0146 決定6)。送らないときの版も同じ決まりで決める。
     # 送る差分の種類は payload.source_of と同じ条件(構造化比較が無く、show の構造化の比較がある)で先に見る
     show_compare = structured is None and show is not None and show.method in ("structured", "both")
@@ -199,6 +199,10 @@ def _analyze(
             detail={"max_full_text_chars": full_text_limit(request.max_prompt_chars)},
             **built,
         )
+    if after_text is None and (refused := _too_long(request, prompt, built)) is not None:
+        # 全文を付けないときも、ひな形・差分・前提だけで上限を超えたら送らない(ADR-0259 の追記 2026-12-09。確認にも進まない)。
+        # 打った文・質問を足した後の長さは、今までどおり呼ぶ側(画面)が確かめる
+        return refused
     # 利用者が解析の前に打った文(REQ-206)。前提の後ろに置く。送らない1回目にも入るので、送信前の確認の全文と送る直前の照合に同じ文が出る
     prompt = with_extra_instruction(prompt, request.extra_instruction)
     # 表示中の差分への質問の節(REQ-312)。前提の後ろ。extra_instruction とは同時に持たない。後ろに足すだけなので直せる指示の部分に入る
@@ -229,6 +233,18 @@ def _question_target_name(request: LlmRequest, masker: Masker) -> str:
         name = judged.text if judged.text is not None else WHOLE_NAME_OMITTED
         return QUESTION_TARGET_NAMES["structured_category"].format(name=name)
     return QUESTION_TARGET_NAMES[kind]
+
+
+def _too_long(request: LlmRequest, prompt: str, built: dict) -> LlmAnalysis | None:
+    """送る文(打った文・質問を足す前)が設定の上限(max_prompt_chars)を超えたら送らない結果。超えなければ None(ADR-0259 の追記)。
+
+    dry_run でも同じに止める(全文の上限と同じ。確認に進まない)。detail は使った上限だけ。
+    """
+    if not prompt_too_long(prompt, request.max_prompt_chars):
+        return None
+    return LlmAnalysis(
+        status="skipped", reason="prompt_too_long", detail={"max_prompt_chars": request.max_prompt_chars}, **built
+    )
 
 
 def _premise_refusal(request: LlmRequest, words: Sequence[str], built: dict) -> LlmAnalysis | None:
@@ -373,7 +389,7 @@ def analyze_whole_sent(
 
 def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tuple[LlmAnalysis, tuple[int, ...]]:
     words = normalize_words(request.extra_secret_words)
-    masker = Masker(secret_words=words)
+    masker = make_masker(words, request.mask_secrets)  # 伏せずに送る選択(ADR-0270 決定2)
     whole = whole_body(sections, masker, request.max_diffs, unchanged=unchanged)
     # 使用中が既定で、本文に入れた組の種類が全部 show なら「状態の確認」の本文(ADR-0152 決定5・ADR-0146 決定6)。
     # 種類は組の種類で見る(テンプレートが無く単純比較に戻った show の組も show。差分の形式 sources では見ない)
@@ -426,7 +442,11 @@ def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tupl
     # 答える内容の決まりは送る文に入れる(確認の全文に出る)。見え方の決まり(LOOK_RULES)は本物の client が後ろに足す。
     # 前提の文(ADR-0172 決定2)は WHOLE_RULES の後ろ、打った文の前
     spans = [(*diff_region(prompt, diff_start, diff_end), DIFF)]  # 直せない範囲。以降は後ろに足すだけ(REQ-266)
-    prompt = with_extra_instruction(with_premise(with_whole_rules(prompt), request.premise), request.extra_instruction)
+    prompt = with_premise(with_whole_rules(prompt), request.premise)
+    if (refused := _too_long(request, prompt, built)) is not None:
+        # まとめての比較も、打った文・質問を足す前の文が上限を超えたら送らない(ADR-0259 の追記 2026-12-09)
+        return refused, ()
+    prompt = with_extra_instruction(prompt, request.extra_instruction)
     if request.question is not None:
         prompt = with_question(prompt, request.question, _question_target_name(request, masker))
     return _send(request, prompt, built, clock, spans), whole.sent

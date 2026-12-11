@@ -61,6 +61,11 @@ PANE_AI = "ai"
 CODE_START_FAILED = "start_failed"
 CODE_EXITED = "exited"
 CODE_STOPPED = "stopped"
+CODE_TIMEOUT = "timeout"
+
+# 子が答えないときの時間切れ(秒)。過ぎたら子を止めて failed にする
+PREPARE_TIMEOUT = 60.0
+TRANSCRIBE_TIMEOUT = 120.0
 
 Deliver = Callable[[str, dict[str, Any]], None]  # (窓の宛先: "compare"・"ai"・"both"、知らせ)
 # llm_request の扱い口(CompareApi): (押したときに決めた correction, 子が書いた messages, 返事の口)。返事の口には
@@ -140,7 +145,12 @@ class VoiceHub:
         factory: Factory | None = None,
         system: str | None = None,
         sync: bool = False,
+        prepare_timeout: float = PREPARE_TIMEOUT,
+        transcribe_timeout: float = TRANSCRIBE_TIMEOUT,
     ) -> None:
+        self._prepare_timeout = prepare_timeout
+        self._transcribe_timeout = transcribe_timeout
+        self._watch_serial = 0  # 時間切れの見張りの世代(状態が変わったあとの古い見張りを捨てる)
         self._finder = finder
         self._factory = factory or (lambda argv, on_event: VoiceProcess(argv, on_event))
         self._system = system or _system()
@@ -171,6 +181,39 @@ class VoiceHub:
         self._awaiting: tuple[Any, str] | None = None  # stop(correct: true)を書いた (correction, 押した面)。次の text を待つ
         self._requested: dict[str | int, _Requested] = {}  # 頼んだ発話(text の id ごと)
         self._correcting: set[str | int] = set()  # 「LLM で直しています」を出している id
+
+    # --- スレッドの控え・時間切れの見張り ---
+
+    def _track(self, thread: threading.Thread) -> None:
+        """終わったスレッドを一覧から落とし、新しいものを足す(ロックの中で)。"""
+        with self._lock:
+            self._track_locked(thread)
+
+    def _track_locked(self, thread: threading.Thread) -> None:
+        self._threads = [t for t in self._threads if t.is_alive()]
+        self._threads.append(thread)
+
+    def _watch(self, process: VoiceProcess, state: str, seconds: float) -> None:
+        """process が state のまま seconds 秒を過ぎたら、子を止めて failed にする見張りを 1 つ立てる(daemon)。"""
+        with self._lock:
+            self._watch_serial += 1
+            serial = self._watch_serial
+        timer = threading.Timer(seconds, self._on_timeout, args=(process, state, serial))
+        timer.daemon = True
+        timer.name = "voice-watch"
+        timer.start()
+
+    def _on_timeout(self, process: VoiceProcess, state: str, serial: int) -> None:
+        with self._lock:
+            if self._closed or self._process is not process or self._state != state or self._watch_serial != serial:
+                return
+            self._state = FAILED
+            self._note = failure_note(CODE_TIMEOUT)
+            self._process = None
+            self._awaiting = None
+            self._drain_requests_locked()
+        self._track(process.stop_in_background())
+        self._changed()
 
     # --- つなぐ ---
 
@@ -215,7 +258,7 @@ class VoiceHub:
                 self._outbox.put(None)  # 箱に残っている知らせを送り終えてから、送り役を終わらせる
         if process is not None:
             self._write_cancelled(process, pending)
-            self._threads.append(process.stop_in_background(cancel=recording))
+            self._track(process.stop_in_background(cancel=recording))
 
     def shutdown(self, timeout: float) -> None:
         """止める処理が終わるのを、合計で timeout 秒まで待つ(app.run が窓を閉じた後に呼ぶ。窓はもう無いので目に見えない)。"""
@@ -296,16 +339,29 @@ class VoiceHub:
             self._changed()
             return False
         self._changed()
+        if message["type"] == "stop":
+            self._watch(process, TRANSCRIBING, self._transcribe_timeout)
         return True
 
     def cancel(self) -> bool:
-        """録音中なら cancel を書いて待ちに戻る(Esc・窓を閉じる・比べ直す・入力を変える・窓を切り離す・戻す)。それ以外は何もしない。"""
+        """録音中なら cancel を書いて待ちに戻る(Esc・窓を閉じる・比べ直す・入力を変える・窓を切り離す・戻す)。
+
+        文字にしている途中・準備中は、子を止めて探し直す(子が答えないまま戻らないのを防ぐ。準備中の表示から始まり、使えるようになれば待ちに戻る)。
+        それ以外は何もしない。
+        """
         with self._lock:
             process = self._process
-            if process is None or self._state != RECORDING:
+            if process is None or self._state not in (RECORDING, TRANSCRIBING, PREPARING):
                 return False
-            self._state = IDLE
-            self._note = None
+            if self._state != RECORDING:
+                restart = True
+            else:
+                restart = False
+                self._state = IDLE
+                self._note = None
+        if restart:
+            self._begin(self._read_settings(), force=True)
+            return True
         process.send({"type": "cancel"})
         self._changed()
         return True
@@ -338,10 +394,12 @@ class VoiceHub:
         except Exception:  # noqa: BLE001 - 設定を読めなければ既定(入・自動で探す)
             return VoiceSettings()
 
-    def _begin(self, settings: VoiceSettings) -> None:
+    def _begin(self, settings: VoiceSettings, force: bool = False) -> None:
         """今の子を止め、設定に合わせて探して起動する(仕事は daemon のスレッド)。"""
         with self._lock:
             if self._closed:
+                return
+            if force and self._process is None:
                 return
             self._generation += 1
             generation = self._generation
@@ -355,13 +413,13 @@ class VoiceHub:
             pending = self._drain_requests_locked()
         if process is not None:
             self._write_cancelled(process, pending)
-            self._threads.append(process.stop_in_background(cancel=recording))
+            self._track(process.stop_in_background(cancel=recording))
         if changed:
             self._changed()
         if not settings.enabled:
             return
         thread = threading.Thread(target=self._find_and_start, args=(generation, settings.cli), daemon=True, name="voice-find")
-        self._threads.append(thread)
+        self._track(thread)
         thread.start()
 
     def _find(self, setting: str) -> Discovery:
@@ -406,6 +464,8 @@ class VoiceHub:
             stale = generation != self._generation or self._closed
         if stale:
             process.stop_in_background()
+        else:
+            self._watch(process, PREPARING, self._prepare_timeout)
 
     # --- LLM の直し(REQ-342) ---
 
@@ -572,7 +632,7 @@ class VoiceHub:
                 self._note = failure_note(code)
                 self._process = None
                 self._drain_requests_locked()  # 子はもう無い(書く先が無いので返さない)
-                self._threads.append(process.stop_in_background())
+                self._track_locked(process.stop_in_background())
             else:
                 return
         if deliver_text is not None:

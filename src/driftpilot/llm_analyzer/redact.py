@@ -41,7 +41,9 @@ from driftpilot.llm_analyzer.payload import (
     _Sides,
     _value_path,
     _name_in_block,
+    secret_value_texts,
 )
+from driftpilot.diff_engine.secret_values import CATEGORY as SECRET_VALUES
 
 # llm_analyzer は messages を読まないので、利用者に見える文はここに持つ(日本語・英語。REQ-258)。鍵の組と差し込みの名前は両方で同じ
 _TEXTS_JA = {
@@ -163,6 +165,14 @@ def _structured_row(
         line = str(masked).strip()
         before, after = (line, "") if op == "removed" else ("", line)
         return RedactedDiff(op, category, "", _PARENT_JOIN.join(shown), before, after, False)
+    if category == SECRET_VALUES:
+        # 伏せる値だけが変わった行(ADR-0269)。AI に送るときと同じ判定で、同じ値は同じ記号、違う値は違う記号になる
+        shown, masked_before, masked_after = secret_value_texts(diff, masker, sides, rec)
+        if masked_before is None or masked_after is None:
+            return _omitted_diff(op, category)
+        return RedactedDiff(
+            op, category, _PARENT_JOIN.join(shown), _PARENT_JOIN.join(diff["path"]), masked_before, masked_after, False
+        )
     if _name_in_block(diff, sides, rec):
         return _omitted_diff(op, category)
     before = _mask_tree(diff["before"], _value_path(diff, diff["before"]), masker, sides, rec)
@@ -294,6 +304,10 @@ def _plain_structured_row(diff: Diff) -> RedactedDiff:
         line = str(text).strip()
         before, after = (line, "") if op == "removed" else ("", line)
         return RedactedDiff(op, category, "", _PARENT_JOIN.join(p.strip() for p in parents), before, after, False)
+    if category == SECRET_VALUES:
+        return RedactedDiff(
+            op, category, diff["name"] or "", _PARENT_JOIN.join(diff["path"]), str(diff["before"]), str(diff["after"]), False
+        )
     return RedactedDiff(
         op, category, diff["name"] or "", _PARENT_JOIN.join(diff["path"]), _dump(diff["before"]), _dump(diff["after"]), False
     )

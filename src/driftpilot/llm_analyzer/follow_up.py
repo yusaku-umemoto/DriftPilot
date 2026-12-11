@@ -19,6 +19,7 @@ from driftpilot.llm_analyzer.masking import (
     Masker,
     ancestors_by_indent,
     has_unseen_char,
+    make_masker,
     normalize_words,
     wrapped_secret_groups,
 )
@@ -127,8 +128,9 @@ def rebuild_after_text(
     first: LlmAnalysis,
     extra_words: Sequence[str],
     max_full_text_chars: int = DEFAULT_MAX_FULL_TEXT_CHARS,
+    mask_secrets: bool = True,
 ) -> AfterText | str:
-    """追加の質問で送る変更後の全文(ADR-0158 決定7)。作れなければ理由(REBUILD_MISMATCH・REBUILD_TOO_LONG)。
+    """追加の質問で送る変更後の全文(ADR-0158 決定7)。mask_secrets は最初の送信で秘密語を伏せたか(ADR-0270 決定2)。作れなければ理由(REBUILD_MISMATCH・REBUILD_TOO_LONG)。
 
     max_full_text_chars は全文の上限(設定の送る文の上限 − 余白。省けば既定。ADR-0259)。
 
@@ -151,7 +153,7 @@ def rebuild_after_text(
         after_source=inputs.after_source,
         show_command=inputs.show_command,
         platform=inputs.platform,
-        masker=Masker(secret_words=words),
+        masker=make_masker(words, mask_secrets),
         max_diffs=first.max_diffs,
         include_after_text=True,
     )
@@ -257,6 +259,7 @@ def rebuild_whole_after_text(
     first: LlmAnalysis,
     extra_words: Sequence[str],
     max_full_text_chars: int = DEFAULT_MAX_FULL_TEXT_CHARS,
+    mask_secrets: bool = True,
 ) -> AfterText | str:
     """全部の組をまとめて送った答えへの追加の質問で送る、選んでいる組の変更後の全文(ADR-0152 決定10・ADR-0158 決定7)。
 
@@ -268,7 +271,7 @@ def rebuild_whole_after_text(
     if first.max_diffs is None or not isinstance(first.payload, str) or not 0 <= selected < len(sections):
         return REBUILD_MISMATCH
     words = normalize_words([*(first.secret_words or ()), *extra_words])
-    masker = Masker(secret_words=words)
+    masker = make_masker(words, mask_secrets)  # 最初の送信と同じ伏せ方(ADR-0270 決定2)
     whole = whole_body(sections, masker, first.max_diffs, unchanged=unchanged)
     if not whole.sent or selected not in whole.sent or whole.body not in first.payload:
         return REBUILD_MISMATCH

@@ -13,6 +13,9 @@ SDK の例外はこのモジュールの外へ出さず、client.py の例外に
 同じ決まりで DriftPilot が繰り返す(接続の失敗・500・502・503・504・529 だけ。429 は繰り返さない)。
 引数 max_retries はこの DriftPilot の再試行の回数。
 
+送り先は https か http(http_json.is_allowed_url。ほかの接続と同じ。loopback 以外の http も通し、注意は使う側が出す)。違えば送る前に LLMConnectionError。
+SDK にはリダイレクトについていかない http のクライアント(DefaultHttpxClient(follow_redirects=False))を渡す。
+
 見出しは Authorization: Bearer(SDK のまま)。api-key の見出しで送るのは openai_http_client(REQ-100 §3)。
 wire(REQ-100 §4)の上限・thinking は extra_body、問い合わせの値は extra_query で渡す(既定値なら何も渡さない)。
 """
@@ -25,7 +28,7 @@ from typing import Any
 from driftpilot import i18n
 from driftpilot.llm_analyzer import api_error
 from driftpilot.llm_analyzer.client import LLMClientUnavailable, LLMConnectionError, LLMError, LLMResponseError
-from driftpilot.llm_analyzer.http_json import DeltaRecord, ask_stream_with_retries, ask_with_retries
+from driftpilot.llm_analyzer.http_json import DeltaRecord, ask_stream_with_retries, ask_with_retries, is_allowed_url
 from driftpilot.llm_analyzer.wire import (
     CHAT_COMPLETIONS,
     DEFAULT_WIRE,
@@ -117,15 +120,27 @@ class OpenAICompatibleClient:
             self._options["extra_body"] = body
         if wire.query:
             self._options["extra_query"] = dict(wire.query)
+        self._base_url = base_url or DEFAULT_BASE_URL
         kwargs: dict[str, Any] = {
             "api_key": api_key,
-            "base_url": base_url or DEFAULT_BASE_URL,
+            "base_url": self._base_url,
             "timeout": timeout,
             "max_retries": 0,
         }
-        if http_client is not None:  # テストで通信を差し替えるときだけ
+        if http_client is None:
+            # SDK の既定はリダイレクトについていく。キーを別の送り先に渡さないよう、ついていかないクライアントを渡す
+            # (ほかの接続の http_json.NoRedirect と同じ。3xx は SDK の APIStatusError → LLMResponseError)
+            default_client = getattr(openai, "DefaultHttpxClient", None)
+            if default_client is not None:
+                http_client = default_client(follow_redirects=False)
+        if http_client is not None:  # テストで通信を差し替えるときは、渡されたものを使う
             kwargs["http_client"] = http_client
         self._client = openai.OpenAI(**kwargs)
+
+    def _check(self) -> None:
+        """送り先が https か http でなければ(file: など)、送る前に断る(再試行しない。ほかの接続と同じ http_json.is_allowed_url)。"""
+        if not is_allowed_url(self._base_url):
+            raise LLMConnectionError()
 
     @property
     def model_name(self) -> str:
@@ -244,6 +259,7 @@ class OpenAICompatibleClient:
         再試行は文字が届く前だけ、ask と同じ決まりで DriftPilot が繰り返す(ADR-0168 決定6)。
         考えの文字は on_thinking があるときだけ渡し、届いたら「届いた」に数える(ADR-0169 決定1・2)。送る値は変えない。
         """
+        self._check()
         record = DeltaRecord(on_delta, on_thinking)
         thinking = record.think if on_thinking is not None else None
         return ask_stream_with_retries(
@@ -264,6 +280,7 @@ class OpenAICompatibleClient:
         return content
 
     def ask(self, prompt: str) -> str:
+        self._check()
         try:
             return ask_with_retries(
                 lambda: self._send_once(prompt),

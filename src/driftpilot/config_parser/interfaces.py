@@ -6,12 +6,11 @@ Config View は使わず、ツリーの子行を表(PATTERNS)の書式に当て�
 
 import re
 from bisect import insort
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv4Interface, IPv6Address, IPv6Interface
 
 from hier_config import HConfig, HConfigChild
-from hier_config.platforms.functions import expand_range
 
 from driftpilot.config_parser.aos_switch_ports import AosPorts, expand_ports, expand_vlans, parse_vlan_number
 from driftpilot.config_parser.device_settings import has_mask_word, has_secret
@@ -19,7 +18,8 @@ from driftpilot.config_parser.huawei import vlan_list
 from driftpilot.config_parser.ir import Interface, InterfaceType, Vrrp, new_interface
 from driftpilot.config_parser.isis import is_key_form
 from driftpilot.config_parser.patterns import Pattern, apply_first
-from driftpilot.config_parser.tracking import InterpretedLines
+from driftpilot.config_parser.tracking import FieldConflict, InterpretedLines
+from driftpilot.config_parser.vlans import vlan_ids
 
 # 名前の先頭で決まる type(大文字小文字は区別する。IOS・Arista・NX-OS の running-config の表記を並べる。ADR-0043 決定5)
 _TYPE_BY_NAME_PREFIX: tuple[tuple[str, InterfaceType], ...] = (
@@ -29,6 +29,9 @@ _TYPE_BY_NAME_PREFIX: tuple[tuple[str, InterfaceType], ...] = (
     ("Port-Channel", "port_channel"),
     ("port-channel", "port_channel"),
     ("loopback", "loopback"),
+    # L2 のポートになれない IOS の名前(調査の低の項目。IR に tunnel の型は無いので routed。行の有無で switchport にしない)
+    ("Tunnel", "routed"),
+    ("Serial", "routed"),
 )
 # Huawei VRP と見立てた config だけに足す名前の先頭の判定(大文字小文字は区別する。`Vlanif` は上の `Vlan` で svi。
 # ADR-0231 決定 3、REQ-336)。見立てない config の `LoopBack…`・`Eth-Trunk…` の type は今のまま
@@ -182,7 +185,7 @@ def _vlan_trunk_allowed(m: re.Match[str], ctx: _Ctx) -> bool:
     if not current and ctx.allowed_all:
         return False
     try:
-        added = expand_range(m["range"])
+        added = vlan_ids(m["range"])
     except ValueError:
         return False
     switchport["trunk_allowed_vlan"] = tuple(sorted(set(current) | set(added)))
@@ -268,7 +271,7 @@ def _native_vlan_none(m: re.Match[str], ctx: _Ctx) -> bool:
 
 def _allowed_vlan(m: re.Match[str], ctx: _Ctx) -> bool:
     try:
-        ctx.interface["switchport"]["trunk_allowed_vlan"] = tuple(expand_range(m["range"]))
+        ctx.interface["switchport"]["trunk_allowed_vlan"] = tuple(vlan_ids(m["range"]))
     except ValueError:
         return False
     ctx.interface["switchport"]["trunk_allowed_none"] = False
@@ -302,7 +305,7 @@ def _allowed_vlan_add(m: re.Match[str], ctx: _Ctx) -> bool:
     if not current and not (ctx.awplus and not switchport["trunk_allowed_none"] and not ctx.allowed_all):
         return False
     try:
-        added = expand_range(m["range"])
+        added = vlan_ids(m["range"])
     except ValueError:
         return False
     switchport["trunk_allowed_vlan"] = tuple(sorted(set(current) | set(added)))
@@ -319,16 +322,29 @@ def _allowed_vlan_remove(m: re.Match[str], ctx: _Ctx) -> bool:
     if not ctx.awplus or not current:
         return False
     try:
-        removed = expand_range(m["range"])
+        removed = vlan_ids(m["range"])
     except ValueError:
         return False
     switchport["trunk_allowed_vlan"] = tuple(sorted(set(current) - set(removed)))
     return True
 
 
+def _masked_interface(m: re.Match[str]) -> IPv4Interface:
+    """`<アドレス> <マスク>` の IPv4Interface。点で区切ったマスクは、左から 1 が続くネットマスクだけ読む。
+
+    ワイルドカード(`0.0.0.255`)や飛び飛びのマスクは、ライブラリが別の長さ(/24 など)に読み替えるので ValueError にして
+    行を未解釈に残す(調査の低の項目)。数だけのマスク(Huawei の `24`)は今のまま長さとして読む。
+    """
+    mask = m["mask"]
+    interface = IPv4Interface(f"{m['addr']}/{mask}")
+    if "." in mask and str(interface.netmask) != mask:
+        raise ValueError("not a netmask")
+    return interface
+
+
 def _ip_address(m: re.Match[str], ctx: _Ctx) -> bool:
     try:
-        ctx.interface["ip_address"] = IPv4Interface(f"{m['addr']}/{m['mask']}")
+        ctx.interface["ip_address"] = _masked_interface(m)
     except ValueError:
         return False
     return True
@@ -336,7 +352,7 @@ def _ip_address(m: re.Match[str], ctx: _Ctx) -> bool:
 
 def _ip_address_secondary(m: re.Match[str], ctx: _Ctx) -> bool:
     try:
-        address = IPv4Interface(f"{m['addr']}/{m['mask']}")
+        address = _masked_interface(m)
     except ValueError:
         return False
     ctx.interface["secondary_addresses"].append(address)
@@ -441,7 +457,7 @@ def _asa_ip_address_standby(m: re.Match[str], ctx: _Ctx) -> bool:
     if not ctx.asa or ctx.has_children:
         return False
     try:
-        address = IPv4Interface(f"{m['addr']}/{m['mask']}")
+        address = _masked_interface(m)
         standby = IPv4Address(m["standby"])
     except ValueError:
         return False
@@ -1376,6 +1392,21 @@ def _is_aos_trunk_name(name: str) -> bool:
     return number != name and number.isascii() and number.isdigit()
 
 
+def _short_name_type(name: str) -> InterfaceType | None:
+    """Cisco の決まった短縮の名前(`Po1`・`Lo0`・`Vl10`・`Tu0`・`Se0/0`)の type。正式な名前の先頭の表で決める。
+
+    短縮の表(_SHORT_INTERFACE_HEADS)に無い名前と、正式な名前が先頭の表に無い名前(`Gi0/1` など)は None(2026-12-09)。
+    """
+    parts = _name_parts(name)
+    if parts is None:
+        return None
+    for full in _SHORT_INTERFACE_HEADS.get(parts[0], ()):
+        for prefix, type_ in _TYPE_BY_NAME_PREFIX:
+            if prefix.lower() == full:
+                return type_
+    return None
+
+
 def _derive_type(m: None, ctx: _Ctx) -> bool:
     """type を判定する。名前の先頭 → AOS-CX の名前 → AOS-Switch の `Trk<数>` → routed の条件 → switchport の順。
 
@@ -1386,6 +1417,9 @@ def _derive_type(m: None, ctx: _Ctx) -> bool:
         if ctx.name.startswith(prefix):
             interface["type"] = type_
             return True
+    if (short_type := _short_name_type(ctx.name)) is not None:
+        interface["type"] = short_type
+        return True
     if ctx.huawei:
         for prefix, type_ in _HUAWEI_TYPE_BY_NAME_PREFIX:
             if ctx.name.startswith(prefix):
@@ -2465,6 +2499,8 @@ PATTERNS: tuple[Pattern, ...] = (
         note=(
             "手続き。名前の先頭(Vlan → svi / Loopback・loopback → loopback / "
             "Port-channel・Port-Channel・port-channel → port_channel。大文字小文字は区別する)、"
+            "Cisco の決まった短縮の名前(`Po`・`Lo`・`Vl`・`Tu`・`Se` の後ろに数字。大文字小文字は区別しない。"
+            "正式な名前の先頭と同じ type。2026-12-09)、"
             "AOS-CX の名前(`lag <数>` と、後ろに空白と語が続く `lag <数> …` → port_channel、`vlan <数>`・`vlan<数>` → svi。"
             "`lagX`・`vlan10a`・`vlan abc` は当たらない。ADR-0210 決定2、REQ-294)、"
             "Huawei と見立てた config の `LoopBack` → loopback・`Eth-Trunk` → port_channel・`Vbdif` → svi(大文字小文字は区別する。"
@@ -2620,6 +2656,31 @@ def _write_aos_ports(
     interpreted.conflicts.extend(resolved.conflicts)
 
 
+# インターフェースの塊の中で 1 つの値だけを持つ項目のうち、2 回書かれたら食い違いとして知らせるもの(2026-12-09 の
+# バグの調べの直し。前は AOS-Switch と見立てた config の所属と trunk だけだった)。secondary のアドレスは別の項目なので数えない
+_SINGLE_VALUE_ITEMS = ("ip_address", "vrf", "channel_group")
+# 食い違いの記録の item の名前(AOS-Switch の所属と trunk の `channel_group` と分けるため、コマンドの書き方にする)
+_CONFLICT_ITEM_NAMES = {"ip_address": "ip_address", "vrf": "vrf", "channel_group": "channel-group"}
+
+
+def _note_single_values(before: tuple[object, ...], interface: Interface, written: dict[str, list[object]]) -> None:
+    """行を読んだ前後で値が変わり、空でない値になった項目の値を written に足す。"""
+    for item, old in zip(_SINGLE_VALUE_ITEMS, before):
+        new = interface[item]
+        if new is not None and new != old:
+            written.setdefault(item, []).append(new)
+
+
+def _record_single_value_conflicts(
+    scope: tuple[str, ...], written: dict[str, list[object]], interpreted: InterpretedLines
+) -> None:
+    """同じ塊で同じ項目に違う値が 2 つ以上書かれていたら、interpreted.conflicts に記録する(値は持たない。後の行の値を使う)。"""
+    for item in _SINGLE_VALUE_ITEMS:
+        values = written.get(item, [])
+        if any(value != values[0] for value in values[1:]):
+            interpreted.conflicts.append(FieldConflict(scope, _CONFLICT_ITEM_NAMES[item], len(values)))
+
+
 def extract_interfaces(
     tree: HConfig,
     interpreted: InterpretedLines,
@@ -2643,6 +2704,8 @@ def extract_interfaces(
     `LoopBack…`・`Eth-Trunk…`・`Vbdif…` の type を決める。ADR-0231 決定 3、REQ-336)。
     さらに、ポートの L2(`port link-type`・`port default vlan`・`port trunk allow-pass vlan`・`port trunk pvid vlan`・
     `eth-trunk <N>`)を switchport・channel_group に写す(ADR-0231 決定 3(2)、REQ-337)。
+    どの config でも、塊の中で ip_address・vrf・channel_group に違う値が 2 回以上書かれていたら、後の行の値を使い、
+    interpreted.conflicts に記録する(item は `ip_address`・`vrf`・`channel-group`。2026-12-09 のバグの調べの直し)。
     """
     interfaces: dict[str, Interface] = {}
     aos_ports = AosPorts() if aos_switch else None
@@ -2652,6 +2715,8 @@ def extract_interfaces(
         if heading is None:
             continue
         interpreted.mark(block, heading.id)
+        # 1 つの値だけを持つ項目ごとの、値を書いた行の値(出現順)。違う値が 2 つ以上なら食い違いとして記録する
+        written: dict[str, list[object]] = {}
 
         for line_index, line in enumerate(block.children):
             if ctx.comment:
@@ -2666,8 +2731,10 @@ def extract_interfaces(
             ctx.vrrp_group = None
             ctx.cts_manual = False
             ctx.hsrp_prefix = None
+            before = tuple(ctx.interface[item] for item in _SINGLE_VALUE_ITEMS)
             if (pattern := apply_first(PATTERNS, "interface", line.text, ctx)) is not None:
                 interpreted.mark(line, pattern.id)
+                _note_single_values(before, ctx.interface, written)
                 if ctx.block_key is not None:
                     _read_block(line, [" ".join(line.text.split())], ctx, interpreted)
                 if ctx.vrrp_group is not None:
@@ -2679,6 +2746,7 @@ def extract_interfaces(
 
         _TYPE.apply(None, ctx)
         interfaces[ctx.name] = ctx.interface
+        _record_single_value_conflicts(tuple(block.path()), written, interpreted)
     if aos_ports is not None:
         for block in tree.children:
             number = _aos_vlan_number(block.text)
@@ -2687,3 +2755,92 @@ def extract_interfaces(
         _read_aos_ports(tree, interpreted, aos_ports)
         _write_aos_ports(aos_ports, interfaces, interpreted)
     return interfaces
+
+
+# --- 名前の短縮の対応づけ(2026-12-09 のバグの調べの直し。ADR-0043 の追記) ---
+
+# Cisco の決まった短縮の頭 → 正式な名前の頭(どちらも小文字で比べる)。後ろが数字で始まる名前だけに当てる。
+# 表に無い短縮(`GE`・`Gig` など)と、頭が表に無い名前(`Eth-Trunk1`・`ge-0/0/0`・`port1` など)は対応づけない
+_SHORT_INTERFACE_HEADS: dict[str, tuple[str, ...]] = {
+    "gi": ("gigabitethernet",),
+    "te": ("tengigabitethernet",),
+    "fa": ("fastethernet",),
+    "fo": ("fortygigabitethernet",),
+    "hu": ("hundredgige", "hundredgigabitethernet"),
+    "tw": ("twogigabitethernet",),
+    "twe": ("twentyfivegige",),
+    "eth": ("ethernet",),
+    "et": ("ethernet",),
+    "po": ("port-channel",),
+    "lo": ("loopback",),
+    "vl": ("vlan",),
+    "tu": ("tunnel",),
+    "se": ("serial",),
+}
+def _name_parts(name: str) -> tuple[str, str] | None:
+    """名前を、最初の数字の前の頭(小文字)と数字から後ろに分ける。
+
+    頭が ASCII の英字で始まり英字と `-` だけで、後ろが空白を含まないときだけ返す。形が合わなければ None
+    (表を通さない正規表現は使えないので、文字列の操作で見る)。
+    """
+    index = next((i for i, char in enumerate(name) if char.isascii() and char.isdigit()), None)
+    if index is None or index == 0 or any(char.isspace() for char in name):
+        return None
+    head = name[:index]
+    if not (head[0].isascii() and head[0].isalpha()) or not all(c == "-" or (c.isascii() and c.isalpha()) for c in head):
+        return None
+    return head.lower(), name[index:]
+
+
+def _short_name_renames(short_side: Mapping[str, object], long_side: Mapping[str, object]) -> dict[str, str]:
+    """short_side の短縮の名前 → long_side の正式な名前。
+
+    対応づけるのは、短縮の名前が long_side に無く、long_side に頭が表の正式な名前で後ろが同じ名前がちょうど 1 つあり、
+    その名前が short_side に無く、ほかの短縮の名前と取り合わないときだけ(誤って別のインターフェースを同じにしない)。
+    """
+    index: dict[tuple[str, str], list[str]] = {}
+    for name in long_side:
+        if (parts := _name_parts(name)) is not None:
+            index.setdefault(parts, []).append(name)
+    found: dict[str, str] = {}
+    for name in short_side:
+        parts = _name_parts(name)
+        if name in long_side or parts is None or parts[0] not in _SHORT_INTERFACE_HEADS:
+            continue
+        candidates = [
+            other
+            for head in _SHORT_INTERFACE_HEADS[parts[0]]
+            for other in index.get((head, parts[1]), ())
+            if other not in short_side
+        ]
+        if len(candidates) == 1:
+            found[name] = candidates[0]
+    targets = list(found.values())
+    return {short: full for short, full in found.items() if targets.count(full) == 1}
+
+
+def interface_name_renames(
+    before: Mapping[str, object], after: Mapping[str, object]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """変更前・変更後のインターフェースの名前のうち、片方だけが Cisco の決まった短縮の名前(`Gi0/1` と
+    `GigabitEthernet0/1`)の組を、(変更前の短縮 → 正式な名前, 変更後の短縮 → 正式な名前) で返す。"""
+    return _short_name_renames(before, after), _short_name_renames(after, before)
+
+
+def rename_interfaces(interfaces: dict[str, Interface], renames: Mapping[str, str]) -> dict[str, Interface]:
+    """名前を renames で置き換えた新しい辞書(並びは元のまま)。元の辞書は変えない。
+
+    置き換えたサブインターフェースの parent_interface は新しい名前の `.` の前にし、ほかの parent_interface も同じ表で置き換える。
+    """
+    if not renames:
+        return interfaces
+    result: dict[str, Interface] = {}
+    for name, interface in interfaces.items():
+        new_name = renames.get(name, name)
+        parent = interface.get("parent_interface")
+        if parent is not None:
+            new_parent = new_name.split(".", 1)[0] if name in renames and "." in new_name else renames.get(parent, parent)
+            if new_parent != parent:
+                interface = {**interface, "parent_interface": new_parent}  # type: ignore[typeddict-item]
+        result[new_name] = interface
+    return result

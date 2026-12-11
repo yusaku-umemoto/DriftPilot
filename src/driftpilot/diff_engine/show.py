@@ -81,9 +81,16 @@ def _unique_key(rows_a: list[Row], rows_b: list[Row]) -> str | None:
         return None
     for rows in (rows_a, rows_b):
         values = [r.get(first) for r in rows]
-        if any(v in (None, "", []) for v in values) or len(set(map(str, values))) != len(values):
+        if any(v in (None, "", []) for v in values) or len(set(map(_row_key, values))) != len(values):
             return None
     return first
+
+
+def _row_key(value: Any) -> tuple:
+    """表の行のキーの値を、型の名前つきのハッシュできる形にする(`1` と `"1"`、リストと文字列を同じキーにしない)。"""
+    if isinstance(value, (list, tuple)):
+        return (type(value).__name__, tuple(_row_key(v) for v in value))
+    return (type(value).__name__, value)
 
 
 # 識別の列の単位(ADR-0204 決定3)。上ほど先に試す。括弧の単位は 2 つの列をいっしょに使う。後で足せるように 1 つの定数に置く
@@ -284,18 +291,20 @@ def _compare_rows_counted(before: list[Row], after: list[Row], replacements: Com
             else:
                 diffs.append({"op": "added", "key": None, "before": None, "after": r, "fields": {}})
         return diffs, None, 0
-    b_map = {str(r[key]): r for r in before}
-    a_map = {str(r[key]): r for r in after}
+    # 突き合わせは型の名前つきの値で行い、出力のキーは今までどおり str() の文字にする
+    b_map = {_row_key(r[key]): r for r in before}
+    a_map = {_row_key(r[key]): r for r in after}
     same = 0
     for k, row in b_map.items():
+        shown = str(row[key])
         if k not in a_map:
-            diffs.append({"op": "removed", "key": k, "before": row, "after": None, "fields": {}})
+            diffs.append({"op": "removed", "key": shown, "before": row, "after": None, "fields": {}})
         else:
-            diff, count = _changed_diff(k, row, a_map[k], replacements, skip)
+            diff, count = _changed_diff(shown, row, a_map[k], replacements, skip)
             same += count
             if diff is not None:
                 diffs.append(diff)
-    diffs += [{"op": "added", "key": k, "before": None, "after": row, "fields": {}}
+    diffs += [{"op": "added", "key": str(row[key]), "before": None, "after": row, "fields": {}}
               for k, row in a_map.items() if k not in b_map]
     return diffs, key, same
 

@@ -16,6 +16,10 @@ custom-http-json の定義(REQ-101 §2): custom の欄(url・auth・headers・bo
 無ければ書かない(既存のファイルの見た目を変えない)。定義だけを1つのファイルに書き出す・読み込む関数もここに置く
 (write_custom_file・read_custom_file。キーは入れない・読まない)。
 
+調査 2026-12-09 の守り: CLI の2形式の model は決まった文字だけ(cli_client.is_cli_model。読む・書く・取り込む)。
+timeout_seconds は 86,400 まで、max_output_tokens は 1,000,000 まで(読む・書く)。接続先を使う形式の base_url は
+https か http(file: などは断る。http_json.is_allowed_url)で、書くとき・取り込むときに確かめる(読むときは見ず、送るときに各接続が断る)。
+
 CLI の2形式(codex-cli・claude-code-cli。REQ-102 §4): cli_path(CLI のプログラムの場所)・timeout_seconds(時間の上限の秒)。
 欄が無ければ既定値(PATH から探す・60 秒)として読み、既定値の欄は書かない。形式を変えても残す(使わない)。
 cli_effort(Thinking の深さ。ADR-0157 決定10)は CLI の2形式だけに書ける値で、形式ごとの一覧(CLI_EFFORTS)の中だけを許す。
@@ -45,7 +49,14 @@ from typing import Any
 
 from driftpilot import key_store
 from driftpilot.key_store import DEFAULT_PROFILE_ID, StoreResult, is_profile_id
-from driftpilot.llm_analyzer.cli_client import CLAUDE_CODE_CLI, CLI_EFFORTS, CODEX_CLI
+from driftpilot.llm_analyzer.cli_client import (
+    CLAUDE_CODE_CLI,
+    CLI_EFFORTS,
+    CLI_MODEL_MAX_CHARS,
+    CODEX_CLI,
+    MAX_CLI_TIMEOUT_SECONDS,
+    is_cli_model,
+)
 from driftpilot.llm_analyzer.custom_http import (
     CUSTOM_AUTHS,
     CUSTOM_FIELDS,
@@ -54,6 +65,7 @@ from driftpilot.llm_analyzer.custom_http import (
     CustomProblem,
     custom_problem,
 )
+from driftpilot.llm_analyzer.http_json import is_allowed_url
 from driftpilot.llm_analyzer.wire import (
     AUTH_BEARER,
     AUTH_HEADERS,
@@ -86,6 +98,10 @@ CUSTOM_FILE_MARK = "driftpilot_custom_http_json"
 CUSTOM_FILE_VERSION = 1
 
 _UNSET: Any = object()  # update_profile で「渡していない」を None と区別する
+# 送る上限(max_output_tokens)に書ける最も大きな値。今の AI の出力の上限より十分に大きく、桁の打ち間違いに気づける値
+MAX_OUTPUT_TOKENS_LIMIT = 1_000_000
+# 接続先(base_url)を使う形式。CLI の2形式と custom-http-json は base_url を使わない(custom の url は custom_problem が見る)
+_BASE_URL_FORMATS = ("chat-completions", "responses", "anthropic-messages")
 
 
 def _err(key: str, **values: object) -> str:
@@ -199,6 +215,8 @@ def _check_send_options(base_url: str | None, auth_header: Any, wire: Any, prefi
         raise SettingsError(_err("wire_shape", prefix=prefix))
     if wire.max_output_tokens is not None and not is_limit(wire.max_output_tokens):
         raise SettingsError(_err("max_output_tokens", prefix=prefix))
+    if wire.max_output_tokens is not None and wire.max_output_tokens > MAX_OUTPUT_TOKENS_LIMIT:
+        raise SettingsError(_err("too_large", prefix=prefix, field=MAX_OUTPUT_TOKENS, limit=f"{MAX_OUTPUT_TOKENS_LIMIT:,}"))
     if wire.max_tokens_name is not None and (not isinstance(wire.max_tokens_name, str) or not wire.max_tokens_name.strip()):
         raise SettingsError(_err("wire_names_name", prefix=prefix))
     if wire.thinking not in THINKING_VALUES:
@@ -240,7 +258,32 @@ def _check_cli(cli_path: Any, timeout_seconds: Any, prefix: str) -> str | None:
         raise SettingsError(_err("cli_path", prefix=prefix))
     if timeout_seconds is not None and not is_limit(timeout_seconds):
         raise SettingsError(_err("timeout_seconds", prefix=prefix))
+    if timeout_seconds is not None and timeout_seconds > MAX_CLI_TIMEOUT_SECONDS:
+        raise SettingsError(
+            _err("too_large", prefix=prefix, field="timeout_seconds", limit=f"{MAX_CLI_TIMEOUT_SECONDS:,}")
+        )
     return cli_path.strip() if cli_path is not None else None
+
+
+def _check_model(api_format: Any, model: str | None, prefix: str) -> None:
+    """CLI の2形式のモデルの名前の形(is_cli_model。読むとき・書くとき・取り込むときで同じ)。空は CLI の既定のモデル。値は文に入れない。
+
+    Windows の npm の入口(.cmd)は cmd.exe を通るので、引数に入れる値を決まった文字に絞る。HTTP の形式は本文の JSON に入るだけなので見ない
+    (形式を CLI に変えて保存するときに見る)。
+    """
+    if api_format in CLI_EFFORTS and model and not is_cli_model(model):
+        raise SettingsError(_err("model_form", prefix=prefix, limit=CLI_MODEL_MAX_CHARS))
+
+
+def check_base_url_scheme(api_format: Any, base_url: str | None, prefix: str) -> None:
+    """接続先を使う形式で、base_url が https か http(http_json.is_allowed_url)でなければ断る(書くとき・取り込むとき)。
+
+    loopback でない http も通す(ADR-0073 の追記 2026-12-09)。暗号化されない注意は保存の知らせと送るときに出す(http_json.is_plain_http_url)。
+
+    ほかの3つの接続(api-key・anthropic-messages・custom-http-json)と同じ決まり(ADR-0073 決定5)。値は文に入れない。
+    """
+    if api_format in _BASE_URL_FORMATS and base_url is not None and not is_allowed_url(base_url):
+        raise SettingsError(_err("base_url_scheme", prefix=prefix))
 
 
 def _check_cli_effort(api_format: Any, cli_effort: Any, prefix: str) -> None:
@@ -344,6 +387,7 @@ def profile_from_item(item: Any, where: str) -> LlmProfile:
     model = item.get("model")
     if not isinstance(model, str):
         raise SettingsError(_err("where_model", where=where))
+    _check_model(item["api_format"], model.strip(), f"{where}.")
     base_url = item.get("base_url")
     if base_url is not None and (not isinstance(base_url, str) or not base_url.strip()):
         raise SettingsError(_err("where_base_url", where=where))
@@ -407,10 +451,17 @@ def load_profiles(path: Path) -> LlmProfiles | None:
         data = json.loads(raw.decode("utf-8"))
     except UnicodeDecodeError:
         raise SettingsError(_err("not_utf8", path=path)) from None
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: 入れ子が深すぎる(prompt_profiles と同じ扱い)
         raise SettingsError(_err("not_json", path=path)) from None
     if not isinstance(data, dict):
         raise SettingsError(_err("top_not_object", path=path))
+    try:
+        return _profiles_of(data, path)
+    except RecursionError:  # custom の body などの入れ子が深すぎて、確かめの途中で尽きた
+        raise SettingsError(_err("not_json", path=path)) from None
+
+
+def _profiles_of(data: dict[str, Any], path: Path) -> LlmProfiles:
     version = data.get("schema_version")
     if type(version) is not int or version != SCHEMA_VERSION:
         raise SettingsError(_err("schema_version", path=path, version=SCHEMA_VERSION))
@@ -535,7 +586,10 @@ def _checked(profile: LlmProfile, others: tuple[LlmProfile, ...], path: Path) ->
     if profile.base_url is not None and (not isinstance(profile.base_url, str) or not profile.base_url.strip()):
         raise SettingsError(_err("base_url_form", path=path))
     base_url = profile.base_url.strip() if profile.base_url is not None else None
+    _check_model(profile.api_format, (profile.model or "").strip(), f"{path}: ")
     _check_send_options(base_url, profile.auth_header, profile.wire, f"{path}: ")
+    # 書くとき(取り込みも)だけ見る。読むときは見ない(今のファイルを読めなくしない。送るときは各接続が断る)
+    check_base_url_scheme(profile.api_format, base_url, f"{path}: ")
     _check_custom(profile.api_format, profile.custom, f"{path}: ")
     cli_path = _check_cli(profile.cli_path, profile.timeout_seconds, f"{path}: ")
     _check_cli_effort(profile.api_format, profile.cli_effort, f"{path}: ")

@@ -16,7 +16,7 @@ from typing import Literal
 
 from hier_config import HConfig, HConfigChild
 
-from driftpilot.config_parser.ir import Certificate, CertificateChain
+from driftpilot.config_parser.ir import CertificateChain
 from driftpilot.config_parser.patterns import Pattern, apply_first
 from driftpilot.config_parser.tracking import InterpretedLines
 

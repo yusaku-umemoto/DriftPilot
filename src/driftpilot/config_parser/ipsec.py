@@ -9,6 +9,10 @@
 鍵の値は IR に入れない。語が key・password・secret に等しい最初の位置から行の終わりまでを外し、ブロックの中の行では
 keys_configured を True に、最上位の行では末尾に ` <key>` を付ける。外した残りに語の中に鍵が埋まった形(`key=` など)が
 残る行は未解釈にする。`pre-shared-key` は語として key と等しくないので外さない。
+最上位の `crypto isakmp key [0|6|7] <値> address|hostname <相手> …` だけは、鍵の値(と種類の数字)を外して相手の部分を
+残す(相手の変更・別の相手の鍵の行の追加が差分に出るように。調査 B17。ADR-0104 決定2 の「行の終わりまで外す」の例外)。
+`set peer` は先の相手が優先なので、違う相手の `set peer` が 2 つ以上あるブロックだけ、出現順を
+`set peer order: <相手>, <相手>, …` の 1 行にして settings に足す(順の入れ替えが差分に出るように。ADR-0104 の追記)。
 `crypto pki …` は certificates.py・trustpoints.py が読み、`crypto key …` は読まない。
 インターフェースの `tunnel …` は interfaces.py が読む。
 
@@ -59,6 +63,8 @@ class _Ctx:
     has_children: bool = False
     # `ip security` の中の項目を読んでいる間の状態。項目の見出しの次の段からその行までの行の文字列
     path: list[str] = field(default_factory=list)
+    # ブロックごとの `set peer` の相手の出現順。id(ブロック) → (ブロック, 相手の一覧)。先の相手が優先なので順を残す
+    peer_orders: dict[int, tuple[IpsecBlock, list[str]]] = field(default_factory=dict)
 
 
 def _ipsec(ctx: _Ctx) -> Ipsec:
@@ -96,9 +102,42 @@ def _block(m: re.Match[str], ctx: _Ctx) -> bool:
     return True
 
 
+# 最上位の `crypto isakmp key [0|6|7] <値> address|hostname …`。鍵の値(と種類の数字)だけを外し、相手の部分は残す(B17)
+_ISAKMP_KEY_HEAD = ("crypto", "isakmp", "key")
+_ISAKMP_KEY_TYPES = frozenset({"0", "6", "7"})
+_ISAKMP_PEER_WORDS = frozenset({"address", "hostname"})
+
+
+def _strip_isakmp_key(text: str) -> tuple[str, bool] | None:
+    """`crypto isakmp key [0|6|7] <値> address|hostname <相手> …` なら、鍵の値を外して相手の部分を残した文字列と True。
+    違えば None(大文字小文字は区別しない)。
+
+    相手の部分に鍵の語がもう一度ある行は、今までどおりの外し方(_strip_key)に任せる。
+    """
+    words = text.split()
+    head = words[:1] if words[:1] and words[0].lower() == "no" else []
+    rest = words[len(head) :]
+    if tuple(word.lower() for word in rest[:3]) != _ISAKMP_KEY_HEAD:
+        return None
+    after = rest[3:]
+    if len(after) >= 4 and after[0] in _ISAKMP_KEY_TYPES and after[2].lower() in _ISAKMP_PEER_WORDS:
+        tail = after[2:]
+    elif len(after) >= 3 and after[1].lower() in _ISAKMP_PEER_WORDS:
+        tail = after[1:]
+    else:
+        return None
+    if any(word.lower() in _KEY_WORDS for word in tail):
+        return None
+    return " ".join([*head, *rest[:2], *tail]), True
+
+
 def _option(m: re.Match[str], ctx: _Ctx) -> bool:
-    """子を持たない行の原文を options に足す。鍵を外した行は末尾に ` <key>` を付ける。"""
-    rest, stripped = _strip_key(m.string)
+    """子を持たない行の原文を options に足す。鍵を外した行は末尾に ` <key>` を付ける。
+
+    `crypto isakmp key <値> address|hostname <相手> …` は、鍵の値だけを外して相手の部分を残す
+    (相手を変えた・別の相手の鍵の行を足したときに差分が出るように。B17)。
+    """
+    rest, stripped = _strip_isakmp_key(m.string) or _strip_key(m.string)
     if ctx.has_children or has_secret(rest):
         return False
     _add(_ipsec(ctx)["options"], rest + _KEY_MARK if stripped else rest)
@@ -114,7 +153,33 @@ def _setting(m: re.Match[str], ctx: _Ctx) -> bool:
         ctx.current["keys_configured"] = True
     if rest:
         _add(ctx.current["settings"], rest)
+        _note_peer(rest, ctx)
     return True
+
+
+# 相手が 2 つ以上あるブロックに足す、`set peer` の順の文字列の頭(調査の保留の項目。ADR-0104 の追記)
+_PEER_ORDER_HEAD = "set peer order: "
+
+
+def _note_peer(rest: str, ctx: _Ctx) -> None:
+    """`set peer <相手> …` なら、相手(`set peer` の後ろの原文)をブロックの出現順の一覧に足す。同じ相手は重ねない。"""
+    words = rest.split()
+    if len(words) < 3 or words[0].lower() != "set" or words[1].lower() != "peer":
+        return
+    _, peers = ctx.peer_orders.setdefault(id(ctx.current), (ctx.current, []))
+    peer = " ".join(words[2:])
+    if peer not in peers:
+        peers.append(peer)
+
+
+def _add_peer_orders(ctx: _Ctx) -> None:
+    """相手が 2 つ以上あるブロックの settings に、`set peer order: <相手>, <相手>, …`(出現順)を足す。
+
+    settings は文字列の昇順の集合なので、順の入れ替えはこの 1 行の違いとして差分に出る(先の相手が優先のため)。
+    """
+    for block, peers in ctx.peer_orders.values():
+        if len(peers) >= 2:
+            _add(block["settings"], _PEER_ORDER_HEAD + ", ".join(peers))
 
 
 def _ip_security(m: re.Match[str], ctx: _Ctx) -> bool:
@@ -270,7 +335,9 @@ PATTERNS: tuple[Pattern, ...] = (
         note=(
             "手続き。子を持たない行の原文を options の集合に足す(同じ文字列は重ねず、文字列の昇順。"
             "no 付きの行も原文のまま。ADR-0121、REQ-166)。"
-            f"{_STRIP_NOTE}。外した行は末尾に ` <key>` を付ける(例 `crypto isakmp <key>`)。子を持つ行は ipsec.block だけで試す"
+            f"{_STRIP_NOTE}。外した行は末尾に ` <key>` を付ける(例 `crypto isakmp <key>`)。"
+            "ただし `crypto isakmp key [0|6|7] <値> address|hostname <相手> …` は鍵の値(と種類の数字)だけを外し、"
+            "相手の部分を残す(例 `crypto isakmp address 198.51.100.1 <key>`)。子を持つ行は ipsec.block だけで試す"
         ),
     ),
     Pattern(
@@ -278,7 +345,9 @@ PATTERNS: tuple[Pattern, ...] = (
         note=(
             "手続き。ブロックの中の子を持たない行の原文を settings の集合に足す(同じ文字列は重ねず、文字列の昇順)。"
             f"{_STRIP_NOTE}。外したら keys_configured を True にし、残りが空でなければ足す。"
-            "子を持つ行(ikev2 keyring の peer など)は、子も含めて未解釈"
+            "子を持つ行(ikev2 keyring の peer など)は、子も含めて未解釈。"
+            "`set peer <相手> …` が 2 つ以上(違う相手)あるブロックは、出現順を `set peer order: <相手>, <相手>` の 1 行にして"
+            "足す(先の相手が優先なので、順の入れ替えを差分に出す。ADR-0104 の追記)"
         ),
     ),
     Pattern(
@@ -432,4 +501,5 @@ def extract_ipsec(tree: HConfig, interpreted: InterpretedLines) -> Ipsec | None:
             ctx.has_children = bool(line.children)
             if (setting := apply_first(PATTERNS, scope, line.text, ctx)) is not None:
                 interpreted.mark(line, setting.id)
+    _add_peer_orders(ctx)
     return ctx.ipsec

@@ -58,9 +58,12 @@ if TYPE_CHECKING:  # compare_api は session を読むので、型の注記の�
 
 
 def _webview_create_window(*args: Any, **kwargs: Any) -> Any:
+    """webview.create_window。js_api は公開のメソッドだけを持つ入れ物に包んで渡す(B11。bridge.public_api)。"""
     import webview
 
-    return webview.create_window(*args, **kwargs)
+    from driftpilot.gui_web.bridge import create_window_with_public_api
+
+    return create_window_with_public_api(webview.create_window)(*args, **kwargs)
 
 
 def _in_daemon_thread(work: Callable[[], None]) -> None:

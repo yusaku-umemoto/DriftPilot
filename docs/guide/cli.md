@@ -54,8 +54,8 @@ All the examples on this page use the sample files in [`examples/`](../../exampl
 | Standard output | The result only (text or JSON). Safe to pipe or redirect. |
 | Standard error | Notes, warnings, summaries and errors (for example "saved to …", the batch summary). |
 | Network | None, unless you pass `--llm` (AI analysis) or run `llm-check`. `--llm-dry-run` never sends. |
-| Files | Nothing is written unless you pass `--save`, `--output`, `--summary`, `--write-manifest` or `--output` of the table commands. Existing files are **never overwritten**; the command stops with exit code 2 instead. A `--save DIR` folder must already exist. |
-| Input | Files only; standard input (`-`) is not supported. UTF-8 (with or without BOM), UTF-16 with BOM and Shift_JIS (cp932) are read. Text copied in odd forms is restored before comparing: RTF, HTML `<pre>`, line numbers or the same prefix on every line, a common indent, and FortiGate lines wrapped by the terminal. A warning tells you when this happened. |
+| Files | Nothing is written unless you pass `--save`, `--output`, `--summary`, `--write-manifest` or `--output` of the table commands. Existing files are **never overwritten**; the command stops with exit code 2 instead (only the table commands `patterns`, `show-commands` and `mask-patterns` take `--force`, to overwrite). A `--save DIR` folder must already exist. |
+| Input | Files only; standard input (`-`) is not supported. UTF-8 (with or without BOM), UTF-16 with BOM and Shift_JIS (cp932) are read. UTF-16 without a BOM is read only when it cannot be read in the other ways and clearly looks like UTF-16; a warning tells you. Text copied in odd forms is restored before comparing: RTF, HTML `<pre>`, line numbers or the same prefix on every line, a common indent, and FortiGate lines wrapped by the terminal. A warning tells you when this happened. |
 | Default comparison | `--mode both` (structured + simple), `--kind config`, Cisco-family parser. Use `--platform auto` to detect FortiGate, Si-R and the others. |
 | Secrets in results | Text and JSON results and saved files contain the original values, including passwords. Treat them like the configs. Only what is sent to the AI is masked. |
 
@@ -508,6 +508,7 @@ base_url = "https://api.openai.com/v1"      # any OpenAI-compatible endpoint
 ```
 
 - API key: `DRIFTPILOT_LLM_API_KEY` (or the key store through the app). Writing `api_key` in the file also works but is less safe.
+- `base_url` can be `https://` or `http://`. An `http://` address outside this computer (for example an AI server on your LAN) is not encrypted, so each command that sends to the AI prints a one-line note on standard error.
 
 Check the connection (one short fixed text is sent; a very small charge may apply):
 

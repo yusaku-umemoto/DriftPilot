@@ -29,13 +29,13 @@ from driftpilot.config_parser.pattern_docs import _DOC as _PATTERN_DOC
 from driftpilot.config_parser.pattern_docs import _cell, _code, _record
 from driftpilot.config_parser.platforms import FLAT_PLATFORMS, patterns_fingerprint
 
-GENERATE_COMMAND = "driftpilot patterns --platform fujitsu_sir --output docs/notes/flat-patterns.md"
-FORTINET_GENERATE_COMMAND = "driftpilot patterns --platform fortinet --output docs/notes/fortinet-patterns.md"
-YAMAHA_GENERATE_COMMAND = "driftpilot patterns --platform yamaha --output docs/notes/yamaha-patterns.md"
-JUNOS_GENERATE_COMMAND = "driftpilot patterns --platform juniper_junos --output docs/notes/junos-patterns.md"
-PANOS_GENERATE_COMMAND = "driftpilot patterns --platform paloalto_panos --output docs/notes/panos-patterns.md"
-GAIA_GENERATE_COMMAND = "driftpilot patterns --platform checkpoint_gaia --output docs/notes/gaia-patterns.md"
-F5_GENERATE_COMMAND = "driftpilot patterns --platform f5_bigip --output docs/notes/f5-patterns.md"
+GENERATE_COMMAND = "driftpilot patterns --platform fujitsu_sir --output docs/notes/flat-patterns.md --force"
+FORTINET_GENERATE_COMMAND = "driftpilot patterns --platform fortinet --output docs/notes/fortinet-patterns.md --force"
+YAMAHA_GENERATE_COMMAND = "driftpilot patterns --platform yamaha --output docs/notes/yamaha-patterns.md --force"
+JUNOS_GENERATE_COMMAND = "driftpilot patterns --platform juniper_junos --output docs/notes/junos-patterns.md --force"
+PANOS_GENERATE_COMMAND = "driftpilot patterns --platform paloalto_panos --output docs/notes/panos-patterns.md --force"
+GAIA_GENERATE_COMMAND = "driftpilot patterns --platform checkpoint_gaia --output docs/notes/gaia-patterns.md --force"
+F5_GENERATE_COMMAND = "driftpilot patterns --platform f5_bigip --output docs/notes/f5-patterns.md --force"
 
 _HEADER_JA = f"""<!-- 自動生成。手で編集しない。 -->
 # パーサー対応一覧(平坦 config: {{platform}})
@@ -101,9 +101,13 @@ _YAMAHA_HEADER_JA = f"""<!-- 自動生成。手で編集しない。 -->
   (字下げは問わない)。後ろにほかの語がある行は範囲を選ぶ行にしない
 - `<数字>`・`anonymous` は範囲 `pp <数字>`・`pp anonymous`・`tunnel <数字>` を今の範囲にする。範囲のノードは最上位に、初めて選んだ行で作る。
   同じ範囲をもう一度選んだときは同じノードを使い、選び直しの行は範囲の子に出現順で置く(重複の警告にはしない)。`none` は今の範囲を無くす(行は木に入れない)
+- 全体のコマンドの頭(`ipsec auto refresh`・`ipsec transport `・`ip keepalive `・`pptp service `・`l2tp service `)で始まる行は、字下げがあっても
+  範囲の中でも最上位の行にする(この行は下の (a) の「直前の行」を変えない)
 - ほかの行は、今の範囲があり、(a) 字下げがあって直前の行が範囲の子か範囲を選ぶ行だった、または (b) 行の頭が文脈の語
   (`pp `・`tunnel `・`ppp `・`pppoe `・`ip pp `・`ipv6 pp `・`ip tunnel `・`ipv6 tunnel `・`ipsec tunnel `・`ipsec sa policy `・`ipsec ike `・`l2tp `。
-  `pp select `・`tunnel select `・`l2tp service ` を除く)なら範囲の子、そうでなければ最上位の行にする。範囲の子は 1 段だけ(字下げの深さは木にしない)
+  `pp select `・`tunnel select `・`l2tp service ` を除く。範囲の中だけで使う `description pp `・`description tunnel `・`queue pp `・`queue tunnel `・
+  `pptp tunnel `・`no pp `・`mobile access-point `・`mobile auto `・`mobile disconnect `、2〜5 語目に `pp` のある `netvolante-dns ` の行も)なら範囲の子、
+  そうでなければ最上位の行にする。範囲の子は 1 段だけ(字下げの深さは木にしない)
 - 同じ範囲(最上位を含む)の子のうち、テキスト(空白を 1 つにまとめた行)が同じ行が 2 つ以上あると、警告(`duplicate_line`)を出す。
   どちらの行も捨てない。範囲を選ぶ行の選び直しは警告しない
 """
@@ -125,9 +129,12 @@ A line is looked at as a string with whitespace squeezed to one space. Whether i
   (indentation does not matter). A line with other words after it is not a scope-selecting line
 - `<digits>` and `anonymous` make the scope `pp <digits>`, `pp anonymous` or `tunnel <digits>` the current scope. The scope node is made at the top level by the line that first selects it.
   When the same scope is selected again, the same node is used, and the selecting line is put as a child of the scope in order of appearance (it is not a duplicate warning). `none` clears the current scope (the line is not put in the tree)
+- A line that starts with the head of a global command (`ipsec auto refresh`, `ipsec transport `, `ip keepalive `, `pptp service `, `l2tp service `) is a top-level line even if it is indented
+  or inside a scope (this line does not change "the previous line" of (a) below)
 - Any other line is a child of the scope if there is a current scope and either (a) it is indented and the previous line was a child of the scope or a scope-selecting line, or (b) the line head is a context word
   (`pp `, `tunnel `, `ppp `, `pppoe `, `ip pp `, `ipv6 pp `, `ip tunnel `, `ipv6 tunnel `, `ipsec tunnel `, `ipsec sa policy `, `ipsec ike `, `l2tp `.
-  Except `pp select `, `tunnel select ` and `l2tp service `). Otherwise it is a top-level line. A child of a scope is one level only (the depth of indentation is not put in the tree)
+  Except `pp select `, `tunnel select ` and `l2tp service `. Also `description pp `, `description tunnel `, `queue pp `, `queue tunnel `, `pptp tunnel `, `no pp `,
+  `mobile access-point `, `mobile auto `, `mobile disconnect `, used only inside a scope, and a `netvolante-dns ` line with `pp` as its 2nd to 5th word). Otherwise it is a top-level line. A child of a scope is one level only (the depth of indentation is not put in the tree)
 - When two or more children of the same scope (including the top level) have the same text (the line with whitespace squeezed to one space), a warning (`duplicate_line`) is given.
   Neither line is dropped. Selecting the same scope again is not warned
 - The notes and the targets in the table rows are developer notes and are shown in Japanese
@@ -375,7 +382,8 @@ Junos の config(ADR-0224)は、同じ設定が 2 つの形で出る。`show con
   `set `・`deactivate ` で始まる行だけがあれば set。両方あれば構造のエラー(`mixed`。文に行番号だけを入れる)。どちらも無ければ set として読む
   (全部が最上位の行になり、未解釈に残る)。木の組み立ての版 `{JUNOS_TREE_VERSION}` は、brace の木の版 `{BRACE_TREE_VERSION}`・
   set の行の読み方の版 `{SET_TREE_VERSION}`・この見分けと木の作り方の規則をまとめた版で、表の指紋に入るのはこの 1 つだけ(どれかを変えたら上げる)
-- brace: `{{ }}` の対で入れ子の木を作り(`[ a b ]` は要素ごとの葉に展開。`replace: ` は外す。注釈・`#` で始まる行・行末の ` # …`・`replace:` だけの行は木に入れない。
+- brace: `{{ }}` の対で入れ子の木を作り(`[ a b ]` は要素ごとの葉に展開。語の中の `a[1]` は展開しない。`replace: `・`protect: ` は外す。注釈・`#` で始まる行・行末の ` # …`・`replace:`・`protect:` だけの行・
+  画面の印の行(`{{master:0}}`・`[edit …]`)は木に入れず、行頭の `---(more)---` は外す。見出しの入れ子は 200 段まで。
   `{{` だけの行は直前の `;` などで終わらない行の見出しにし、`;` の無い行は `;` を書き忘れた葉として読む。1 行に 2 つ以上の文がある行は止める)、
   根から葉までの見出しと葉のテキストをつないで 1 つの文にする(子の無い見出し `foo {{ }}` は、その見出しまでの経路が 1 つの文)。
   `delete: `・`insert ` で始まる見出しか葉は外さず、その下の文も含めてテキストのまま文に入れ、未解釈に残す
@@ -409,7 +417,8 @@ Indentation is not looked at. hier_config is not used either. The words of a set
   if there are lines starting with `set ` or `deactivate ` only, it is set. If both, it is a structure error (`mixed`; the message holds only the line number). If neither, it is read as set
   (every line becomes a top-level line and stays uninterpreted). The tree building version `{JUNOS_TREE_VERSION}` puts together the brace tree version `{BRACE_TREE_VERSION}`,
   the set line reading version `{SET_TREE_VERSION}` and the rules of this telling and of building the tree; only this one goes into the table fingerprint (raise it when any of them changes)
-- Brace: a nested tree is built from the `{{ }}` pairs (`[ a b ]` is expanded to one leaf for each element; `replace: ` is removed; comments, lines starting with `#`, ` # ...` at the end of a line, and lines holding only `replace:` are not put in the tree;
+- Brace: a nested tree is built from the `{{ }}` pairs (`[ a b ]` is expanded to one leaf for each element, but `a[1]` inside a word is not; `replace: ` and `protect: ` are removed; comments, lines starting with `#`, ` # ...` at the end of a line, lines holding only `replace:` or `protect:`,
+  and screen mark lines (`{{master:0}}`, `[edit ...]`) are not put in the tree, and `---(more)---` at the head of a line is removed; headings nest up to 200 levels;
   a line holding only `{{` makes the line before it, which does not end with `;` and so on, its heading; a line without `;` is read as a leaf whose `;` was forgotten; a line holding two or more statements stops the reading),
   and the texts of the headings and the leaf from the root to the leaf are joined into one statement (a heading without children, `foo {{ }}`, makes the path up to that heading one statement).
   A heading or a leaf that starts with `delete: ` or `insert ` is not removed; it goes into a statement as text, together with the statements below it, and stays uninterpreted
@@ -468,7 +477,7 @@ set(`set cli config-output-format set` の後の `show`。1 行が根からの�
   - `[` は 1 つの文に 1 組。中身が空・前の語が無い・2 組目・`]` の後ろの語・入れ子・対の無いものは構造のエラー(`list`。推測で展開しない)
   - `set ` で始まらない行(空行・`#` で始まる行は飛ばす)は最上位の行(未解釈)
 - brace: `{{ }}` の対で入れ子の木を作り(引用符が行の終わりまでに閉じなければ、set と同じに次の行から閉じの引用符まで続けて 1 つの値として読み、閉じの後ろの `;` で葉を終える。
-  改行を含む値は set と同じ 1 語。`[ a b ]` は要素ごとの葉に展開。注釈・`#` で始まる行は木に入れない。1 行に 2 つ以上の文がある行は止める)、
+  改行を含む値は set と同じ 1 語。`[ a b ]` は要素ごとの葉に展開(語の中の `a[1]` は展開しない。set と同じ)。注釈・`#` で始まる行は木に入れない。1 行に 2 つ以上の文がある行は止める)、
   根から葉までの見出しと葉のテキストをつないで 1 つの文にする(子の無い見出し `foo {{ }}` は、その見出しまでの経路が 1 つの文)。
   Junos の `inactive: `・`delete: `・`insert ` のような印は特別に扱わない(文のテキストのまま入る)。brace の構造のエラーは brace の木のエラーのまま出る
 - 同じ最上位の語の下に同じ文が 2 回以上あると、警告(`duplicate_line`)を出す。どちらの行も捨てない
@@ -516,7 +525,7 @@ set (`show` after `set cli config-output-format set`; one line is a path from th
   - `[` is one pair for a statement. An empty list, no word before it, a second pair, a word after `]`, nesting and an unpaired one are a structure error (`list`; nothing is expanded by guessing)
   - A line that does not start with `set ` (blank lines and lines starting with `#` are skipped) is a top-level line (uninterpreted)
 - Brace: a nested tree is built from the `{{ }}` pairs (if a quotation mark is not closed by the end of the line, the reading continues from the next line to the closing quotation mark as one value, the same as set, and a `;` after the closing one ends the leaf.
-  A value with a newline becomes the same one word as in set. `[ a b ]` is expanded to one leaf for each element; comments and lines starting with `#` are not put in the tree; a line holding two or more statements stops the reading),
+  A value with a newline becomes the same one word as in set. `[ a b ]` is expanded to one leaf for each element (`a[1]` inside a word is not, as in set); comments and lines starting with `#` are not put in the tree; a line holding two or more statements stops the reading),
   and the texts of the headings and the leaf from the root to the leaf are joined into one statement (a heading without children, `foo {{ }}`, makes the path up to that heading one statement).
   The marks of Junos such as `inactive: `, `delete: ` and `insert ` are not treated specially (they go in as the text of a statement). A structure error of brace comes out as the error of the brace tree
 - When the same statement appears two or more times under the same top word, a warning (`duplicate_line`) is given. Neither line is dropped
@@ -933,7 +942,7 @@ Gaia の config(ADR-0234。`show configuration` の出力)は、字下げの無�
   最後のスコープは、`set`・`add` の後ろの語そのものがスコープ名になる(`set dns primary 192.0.2.53` はスコープ `dns` の子 `primary 192.0.2.53`)
 - `delete …` で始まる行と、`set`・`add` の後ろの語が無い・形に合わない行は、どのスコープにも当たらず、行全体が最上位の 1 つのノードになる(未解釈)
 - 同じスコープの下で同じ行が 2 回以上ある、または同じ項目に違う値が書かれていると、警告(`duplicate_line`)を出す。どちらの行も捨てない
-- 範囲・列挙の展開はしない。木の組み立ての版 `{GAIA_TREE_VERSION}` は `#` の行の外し方の版で、表の指紋に入る(外し方を変えたら上げる)
+- 範囲・列挙の展開はしない。木の組み立ての版 `{GAIA_TREE_VERSION}` は `#` の行の外し方と、行の読み方(語の間のタブを空白 1 つに読む・添字の数の形)の版で、表の指紋に入る(どちらかを変えたら上げる)
 - 表の行の備考と写し先は開発者向けのメモで、日本語のまま出す
 """
 
@@ -954,7 +963,7 @@ It is made into a tree by the same flat reading as Si-R, with a line-head scope 
   For the last scope, the word after `set` or `add` is the scope name itself (`set dns primary 192.0.2.53` is `primary 192.0.2.53` under the scope `dns`)
 - A line that starts with `delete …`, and a line with no word after `set` or `add` or in a form that does not fit, matches no scope, and the whole line becomes one top-level node (uninterpreted)
 - If the same line appears twice or more under the same scope, or different values are written for the same item, a warning (`duplicate_line`) is given. Neither line is dropped
-- Ranges and lists are not expanded. The tree building version `{GAIA_TREE_VERSION}` is the version of how the `#` lines are removed, and it goes into the table fingerprint (raise it if the way is changed)
+- Ranges and lists are not expanded. The tree building version `{GAIA_TREE_VERSION}` is the version of how the `#` lines are removed and how the lines are read (a tab between words is read as one space, the form of the index numbers), and it goes into the table fingerprint (raise it if either is changed)
 - The notes and targets of the table rows are memos for developers, and are shown in Japanese as they are
 """
 
@@ -1086,7 +1095,7 @@ iRule・iApp のテンプレートの本文は Tcl の文で、波かっこの�
   (複数行の形で単独の `description` の行を送るのと同じ扱い)
 - 名前の無い項目: 前に語の無い `{{`(`cm device` の `unicast-address {{ {{ effective-ip … }} }}`・APM の `rules {{ {{ … }} }}`)は、名前の無い見出し `{{}}` として開く。
   同じ親の下の同じテキストの見出しは 1 つのノードにまとまるので、名前の無い項目も 1 つの `{{}}` にまとまる(どの葉がどの項目に属していたかは分からなくなる。行は失わない)
-- Tcl の塊(行のまま持つ。中を文として読まない): 最上位の見出しが `ltm rule `・`gtm rule `・`pem irule `・`sys icall script ` で始まるもの、と、
+- Tcl の塊(行のまま持つ。中を文として読まない): 最上位の見出しが `ltm rule `・`gtm rule `・`pem irule `・`sys icall script `・`cli script ` で始まるもの、と、
   どの段でも見出しのテキストが `implementation`・`presentation`・`html-help`・`definition`・`macro` のもの。塊が始まるのは、見出しを開く `{{` が行の最後の字のときだけ
   (同じ行の中で閉じる形は普通の文。行の途中で開いて閉じないまま行が終わるときは構造のエラー `tcl_inline`)。次の行から、`\\` の付かない `{{` を +1、`}}` を −1 と数え
   (引用符・`#` は区別しない。Tcl の決まり)、数が 0 に戻った行で閉じる。その行が、開いた行と同じ字下げの `}}` だけの行でない・数が 0 より下がったときは構造のエラー `tcl_close`、
@@ -1129,7 +1138,7 @@ Indentation is used only to check the end of a Tcl block.
   A line whose whole-line judgment is "pass" (such as a line starting with `description`) cannot be prevented here (the same treatment as sending a lone `description` line in a multi-line form)
 - Unnamed items: a `{{` with no word before it (`unicast-address {{ {{ effective-ip … }} }}` of `cm device`, `rules {{ {{ … }} }}` of APM) is opened as an unnamed heading `{{}}`.
   Headings with the same text under the same parent are put together into one node, so unnamed items also become one `{{}}` (which leaf belonged to which item is no longer known. No line is lost)
-- Tcl blocks (kept as lines; the inside is not read as statements): a top-level heading starting with `ltm rule `, `gtm rule `, `pem irule ` or `sys icall script `, and, at any level, a heading whose text is
+- Tcl blocks (kept as lines; the inside is not read as statements): a top-level heading starting with `ltm rule `, `gtm rule `, `pem irule `, `sys icall script ` or `cli script `, and, at any level, a heading whose text is
   `implementation`, `presentation`, `html-help`, `definition` or `macro`. A block starts only when the `{{` that opens the heading is the last character of the line
   (a form closed in the same line is an ordinary statement; if it is opened in the middle of a line and the line ends with it still open, it is a structure error `tcl_inline`). From the next line, a `{{` without a `\\` counts +1 and a `}}` counts −1
   (quotation marks and `#` are not distinguished, which is the Tcl rule), and the block closes at the line where the count returns to 0. If that line is not a line holding only `}}` at the same indentation as the opening line, or the count goes below 0, it is a structure error `tcl_close`,

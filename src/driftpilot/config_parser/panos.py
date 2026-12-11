@@ -537,7 +537,7 @@ _MAP_PATTERNS: tuple[Pattern, ...] = (
         "interface ethernet ethernet1/1 layer3 ip 192.0.2.1/24", _if_ip, note=_MAP_NOTE + _PHYS_NOTE + _IP_NOTE,
     ),
     Pattern(
-        "interfaces.panos.layer3_mtu", TOP_NETWORK, rf"{_PHYS} layer3 mtu (?P<mtu>[0-9]+)", "interfaces[].mtu",
+        "interfaces.panos.layer3_mtu", TOP_NETWORK, rf"{_PHYS} layer3 mtu (?P<mtu>[0-9]{{1,10}})", "interfaces[].mtu",
         "interface ethernet ethernet1/1 layer3 mtu 1500", _if_mtu, note=_MAP_NOTE + _PHYS_NOTE + _CONFLICT_NOTE,
     ),
     Pattern(
@@ -565,7 +565,7 @@ _MAP_PATTERNS: tuple[Pattern, ...] = (
         note=_MAP_NOTE + _VUNIT_NOTE + _CONFLICT_NOTE,
     ),
     Pattern(
-        "interfaces.panos.virtual_unit_mtu", TOP_NETWORK, rf"{_VUNIT} mtu (?P<mtu>[0-9]+)", "interfaces[].mtu",
+        "interfaces.panos.virtual_unit_mtu", TOP_NETWORK, rf"{_VUNIT} mtu (?P<mtu>[0-9]{{1,10}})", "interfaces[].mtu",
         "interface tunnel units tunnel.1 mtu 1400", _if_mtu, note=_MAP_NOTE + _VUNIT_NOTE + _CONFLICT_NOTE,
     ),
     Pattern(
@@ -591,7 +591,7 @@ _MAP_PATTERNS: tuple[Pattern, ...] = (
         note=_MAP_NOTE + _ROUTE_NOTE + _CONFLICT_NOTE,
     ),
     Pattern(
-        "static_routes.panos.admin_dist", TOP_NETWORK, rf"{_ROUTE} admin-dist (?P<dist>[0-9]+)", "static_routes[].distance",
+        "static_routes.panos.admin_dist", TOP_NETWORK, rf"{_ROUTE} admin-dist (?P<dist>[0-9]{{1,10}})", "static_routes[].distance",
         "virtual-router default routing-table ip static-route default-route admin-dist 10", _route_distance,
         note=_MAP_NOTE + _ROUTE_NOTE + _CONFLICT_NOTE,
     ),

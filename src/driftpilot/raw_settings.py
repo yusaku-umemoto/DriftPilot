@@ -137,8 +137,10 @@ def save_raw_defaults(
             os.fsync(fh.fileno())
         os.replace(tmp, path)
         tmp = None
-    except OSError as exc:
-        raise SettingsError(_T["cannot_write"].format(path=path, reason=exc.strerror or type(exc).__name__)) from None
+    except (OSError, UnicodeEncodeError) as exc:  # UnicodeEncodeError: 孤立サロゲートなど UTF-8 にできない文字
+        raise SettingsError(
+            _T["cannot_write"].format(path=path, reason=getattr(exc, "strerror", None) or type(exc).__name__)
+        ) from None
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)

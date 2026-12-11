@@ -291,7 +291,7 @@ export function createVoice(options) {
     });
     // 録音中の Esc（その窓のどこでも）は取り消し
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !event.isComposing && view !== null && view.state === "recording") {
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229 && view !== null && view.state === "recording") {
         cancel();
       }
     });

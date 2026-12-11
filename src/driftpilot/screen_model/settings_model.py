@@ -139,7 +139,12 @@ from driftpilot.llm_settings import (
     write_template,
 )
 from driftpilot.llm_settings import store_problem as _store_problem
+from driftpilot.llm_settings import WORKDIR_CONFIG as _WORKDIR_CONFIG
 from driftpilot.messages import raw_defaults_saved
+from driftpilot.messages import workdir_destination
+from driftpilot.messages import PLAIN_HTTP_NOTE
+from driftpilot.llm_analyzer.http_json import is_plain_http_url
+from driftpilot.llm_settings import plain_http_marked
 from driftpilot.messages import (
     API_FORMAT_CHOICE,
     API_FORMAT_SHORT,
@@ -612,10 +617,10 @@ def parse_custom_text(text: ProfileWireText) -> CustomHttpJson | str:
 def parse_cli_text(text: ProfileWireText) -> tuple[str | None, int | None] | str:
     """CLI の欄の文字を (CLI の場所, 時間の上限の秒) にする。空はどちらも None(既定: PATH から探す・60 秒)。
 
-    時間の上限が正の整数でなければ理由の文(値は入れない)。
+    時間の上限が正の整数でない・86,400 秒を超えるときは理由の文(値は入れない)。
     """
     timeout_text = text.timeout_seconds.strip()
-    timeout = _parse_limit(timeout_text) if timeout_text else None
+    timeout = _parse_limit(timeout_text, CLI_TIMEOUT_MAX_SECONDS) if timeout_text else None
     if timeout_text and timeout is None:
         return cli_timeout_invalid()
     return text.cli_path.strip() or None, timeout
@@ -1424,7 +1429,7 @@ def save_as_new(
     message = profile_saved(profile.name)
     if suffix_dropped:
         message = sms_append_note(message, ENV_SUFFIX_NOT_COPIED)
-    return ProfileAction(True, message, profile.id)
+    return ProfileAction(True, _with_plain_http_note(message, profile), profile.id)
 
 
 def save_selected(
@@ -1475,7 +1480,22 @@ def save_selected(
         )
     except SettingsError as exc:
         return ProfileAction(False, str(exc), profile_id)
-    return ProfileAction(True, profile_saved(profile.name), profile.id)
+    return ProfileAction(True, _with_plain_http_note(profile_saved(profile.name), profile), profile.id)
+
+
+def _sent_url(profile: LlmProfile) -> str | None:
+    """その形式で送る先の URL。custom-http-json は定義の url、CLI の2形式は無し(None)、ほかは接続先(空なら既定の https)。"""
+    if profile.api_format == CUSTOM_HTTP_JSON:
+        return profile.custom.url if profile.custom is not None else None
+    if is_cli(profile.api_format):
+        return None
+    return profile.base_url
+
+
+def _with_plain_http_note(message: str, profile: LlmProfile) -> str:
+    """保存した送り先が暗号化されない http(http_json.is_plain_http_url)なら、保存の知らせに注意の文を続ける。保存は断らない
+    (ADR-0073 の追記 2026-12-09)。https・loopback・CLI の形式では今の知らせのまま。"""
+    return sms_append_note(message, PLAIN_HTTP_NOTE) if is_plain_http_url(_sent_url(profile)) else message
 
 
 def add_new_profile(
@@ -1902,19 +1922,27 @@ def delete_api_key(*, profile_id: str = DEFAULT_PROFILE_ID, platform: str | None
 # --- 設定ファイル(config.toml)の上限と伏せる語(REQ-93 §3 / ADR-0071 決定1・3・4。書くのは user_config_writer だけ) ---
 
 
-def _parse_limit(text: str) -> int | None:
-    """上限の欄の文字を数にする。空・数でない・1 未満は None。"""
+# 数の欄の桁数の上限(これより長い数字は数にしない。int() の桁の上限・TOML の整数の範囲を超えないため)
+LIMIT_MAX_DIGITS = 12
+# CLI の時間の上限の秒の上限(1 日。llm_profiles.py の読み込みの側と同じ)
+CLI_TIMEOUT_MAX_SECONDS = 86_400
+
+
+def _parse_limit(text: str, maximum: int | None = None) -> int | None:
+    """上限の欄の文字を数にする。空・半角の 10 進の数字でない・12 桁を超える・1 未満・maximum を超えるときは None。"""
     value = text.strip()
-    if not value.isdecimal():
+    if not (value.isascii() and value.isdecimal()) or len(value) > LIMIT_MAX_DIGITS:
         return None
     number = int(value)
-    return number if number >= 1 else None
+    if number < 1 or (maximum is not None and number > maximum):
+        return None
+    return number
 
 
 def _parse_prompt_chars(text: str) -> int | None:
     """「AI に送る文の上限」の欄の文字を数にする(ADR-0259 決定4)。前後の空白を外し、10 進の数字だけで範囲の中のときだけ数。ほかは None。"""
     value = text.strip()
-    if not (value.isascii() and value.isdecimal()):
+    if not (value.isascii() and value.isdecimal()) or len(value) > LIMIT_MAX_DIGITS:
         return None
     number = int(value)
     return number if is_prompt_chars(number) else None
@@ -2619,6 +2647,23 @@ def prompt_choices(
     rows = profiles.all()
     ids = tuple(p.id for p in rows)
     return ProfileChoices(ids, tuple(p.name for p in rows), ids.index(profiles.active) if profiles.active in ids else -1)
+
+
+def workdir_destination_key(settings: LlmSettings) -> tuple[str, str] | None:
+    """送り先の接続先が作業フォルダの設定ファイル(driftpilot.toml)の値なら (接続先, ファイルの場所)。ほかは None(ADR-0035 の追記)。
+
+    llm-profiles.json があるときは作業フォルダの base_url を使わない(base_url_source が profile)ので None。
+    """
+    if settings.base_url_source != "workdir" or not settings.base_url:
+        return None
+    path = settings.workdir_config if settings.workdir_config is not None else Path(_WORKDIR_CONFIG).absolute()
+    return settings.base_url, str(path)
+
+
+def workdir_destination_note(settings: LlmSettings) -> str | None:
+    """送り先の接続先が作業フォルダの設定の値のとき、送る前の確認に必ず出す 1 行(送り先と「作業フォルダの設定の値です」)。ほかは None。"""
+    key = workdir_destination_key(settings)
+    return None if key is None else workdir_destination(plain_http_marked(key[0]), Path(key[1]))
 
 
 def destination_of(settings: LlmSettings) -> tuple[str, str]:

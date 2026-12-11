@@ -28,6 +28,7 @@ import itertools
 import json
 import os
 import tempfile
+import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
 from collections.abc import Callable
@@ -39,6 +40,7 @@ from driftpilot.llm_profiles import (
     DEFAULT_PROFILE_NAME,
     LlmProfile,
     LlmProfiles,
+    check_base_url_scheme,
     load_profiles,
     profile_from_item,
     wire_json,
@@ -67,6 +69,9 @@ from driftpilot.prompt_profiles import (
 FORMAT = "driftpilot-profiles"
 VERSION = 1
 MAX_BYTES = 5 * 1024 * 1024
+# 取り込む件数(接続・指示文それぞれ)と名前の長さの上限(調査 2026-12-09)
+MAX_ITEMS = 200
+MAX_NAME_CHARS = 200
 # 許す項目の名前
 TOP_FIELDS = ("format", "version", "connections", "prompts")
 CONNECTION_FIELDS = ("name", "api_format", "model", "base_url", "auth_header", "wire", "custom", "timeout_seconds")
@@ -299,10 +304,31 @@ def _check_names(data: Any, path: Path) -> None:
 
 
 def _connection(item: dict[str, Any], where: str) -> LlmProfile:
-    """llm_profiles の読むときの決まりで確かめる(wire の表は llm-profiles.json と同じ平らな欄にして渡す)。"""
+    """llm_profiles の読むときの決まりで確かめる(wire の表は llm-profiles.json と同じ平らな欄にして渡す)。
+
+    接続先の形(https か http。file: などは断る)は書くときの決まりなので、取り込む前のここでも確かめる。
+    """
     flat = {name: value for name, value in item.items() if name != "wire"}
     flat.update(item.get("wire", {}))
-    return profile_from_item(flat, where)
+    profile = profile_from_item(flat, where)
+    check_base_url_scheme(profile.api_format, profile.base_url, f"{where}.")
+    return profile
+
+
+def _is_bad_name_char(ch: str) -> bool:
+    """名前に入れない文字(制御文字 Cc と、向きを変える文字など書式の文字 Cf)。"""
+    return unicodedata.category(ch) in ("Cc", "Cf")
+
+
+def _check_limits(data: dict[str, Any], path: Path) -> None:
+    """件数(MAX_ITEMS まで)と名前の形(MAX_NAME_CHARS 文字まで・制御文字や向きを変える文字なし)。値は文に入れない。"""
+    for name in ("connections", "prompts"):
+        if len(data[name]) > MAX_ITEMS:
+            raise SettingsError(_err("too_many", path=path, name=name, limit=MAX_ITEMS))
+        for index, item in enumerate(data[name]):
+            value = item.get("name")
+            if isinstance(value, str) and (len(value) > MAX_NAME_CHARS or any(_is_bad_name_char(ch) for ch in value)):
+                raise SettingsError(_err("name_form", where=f"{path}: {name}[{index}]", limit=MAX_NAME_CHARS))
 
 
 def _check_unique(names: list[str], label: str, path: Path) -> None:
@@ -331,8 +357,12 @@ def read_bundle(path: Path) -> Bundle:
     if not ok:
         raise SettingsError(_llm_err("not_json", path=path))
     _check_names(data, path)
+    _check_limits(data, path)
     check_keys(data, str(path))
-    connections = [_connection(item, f"{path}: connections[{i}]") for i, item in enumerate(data["connections"])]
+    try:
+        connections = [_connection(item, f"{path}: connections[{i}]") for i, item in enumerate(data["connections"])]
+    except RecursionError:  # custom の body などの入れ子が深すぎる
+        raise SettingsError(_err("too_deep", where=str(path))) from None
     prompts = [
         prompt_from_item(item["name"], item["template"], f"{path}: prompts[{i}]") for i, item in enumerate(data["prompts"])
     ]

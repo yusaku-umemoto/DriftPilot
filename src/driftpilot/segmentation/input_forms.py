@@ -3,7 +3,8 @@
 工程の順(ADR-0138 決定1): ファイル(バイト列) → ① 文字コード → ②〜⑤(REQ-186〜188) → ページ送りの印 → 切り分け。
 CLI・一括・画面のファイルは read_config_input、画面の貼り付けは normalize_text を通す。
 
-① 文字コード(決定3): UTF-8 の BOM → UTF-16 の BOM → UTF-8 → cp932 の順に試す。UTF-8 以外で読んだときは
+① 文字コード(決定3): UTF-8 の BOM → UTF-16 の BOM → UTF-8 → cp932 → BOM の無い UTF-16(確かな証拠があるときだけ。
+ADR-0138 の 2026-12-09 の追記)の順に試す。UTF-8 以外で読んだときは
 知らせ(InputNote)を付ける。入口はこれを SideInput.notes に入れ、core が警告 input_form にする(決定7)。
 どれでも読めなければ UTF-8 として読んだときの UnicodeDecodeError を上げる(入口の文は今までどおり)。
 改行は Path.read_text と同じく \\r\\n と \\r を \\n にそろえる(UTF-8 のときに今までと同じ文字列にするため)。
@@ -34,6 +35,9 @@ normalize_text は文字コードの後の工程の入口(②〜⑤)。
   (0 より下にはしない。字下げは問わないので、マルチ VDOM の `config vdom` の中の字下げの無い config・end も数える)
 - 引用符の中: つないでいる途中の行の長さが幅の倍数で、証拠があるときだけ。依頼書の「set の行で開いた値」の条件は入れない
   (折り返しの無い config の鍵の行がつながるため。REQ-188 の判断の記録 1)
+- 文の最初の行の終わりで開いていた `'` が、行頭が `next`・`end`(その語だけ)・`edit <キー>`・`config <名前>` の行をまたぐなら、
+  その `'` は引用符ではない(`set alias Bob's` のような語の中の `'`)として読み直す(`_bare_apostrophes`。fortinet_tree._logical と同じ。
+  ADR-0138 の追記)。`"` の値(証明書など)は今までどおり行をまたぐ。wrap_unrepaired の数え方も同じ
 長さは行末の \\r を除いた文字の数。間に何も入れず、つないだ側の行末の \\r は落とす(最後の1本の \\r は残す)。
 
 案内(決定7。REQ-189)。入力は直さず、比較を止める条件も増やさない。diagnose_input は形を戻した後のテキスト(①〜⑤の後)を見て、
@@ -45,13 +49,19 @@ normalize_text は文字コードの後の工程の入口(②〜⑤)。
 - html_no_pre: 左の空白を除いた先頭が < で、<html がある(大文字・小文字は問わない)。そして <pre(② と同じ正規表現)が無い
 - utf16_no_bom: 先頭の 200 文字の半分以上が NUL。英数字だけの BOM の無い UTF-16 は UTF-8 として読めてしまい、
   1 バイトが 1 文字になるので、バイト列で見るのと同じ(判断の記録 2)。読めないときは diagnose_bytes がバイト列で見て、
-  InputDecodeError の hints に入れる(入口が読めない文の後ろに足す)
+  InputDecodeError の hints に入れる(入口が読めない文の後ろに足す)。
+  日本語の多い UTF-16 は 0 が半分に届かないので、0 のバイトが偶数番目か奇数番目の片側に偏る形でも当てる(`_utf16_bias`。
+  ADR-0138 の追記)。cp932 として読めた文は cp932 に戻したバイト列で見る。読めた文は読み直さない(案内だけ)
+- BOM の無い UTF-16 の読み直し(ADR-0138 の追記。2026-12-09 決定者の承認): UTF-8 でも cp932 でも読めず、UTF-16 の確かな証拠
+  (`_utf16_without_bom`)があるときだけ、UTF-16 として読み直し、知らせ encoding:utf-16-no-bom を付ける。証拠が欠ければ今までどおり
+  読めない文に案内を足す。読み直した文には NUL が無いので、utf16_no_bom の案内は出ない
 - partial_prefix: 空でない行が 3 行以上で、③ の形を上から試し、8 割以上が当たった最初の1つで、全部ではないとき。
   数は当たらなかった行。行番号は ③ と同じく、当たった行の数字が 1 ずつ増えるときだけ
 """
 
 import html
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +70,7 @@ from driftpilot.segmentation.splitter import _strip_pager
 ENCODING_UTF8_BOM = "encoding:utf-8-bom"
 ENCODING_UTF16 = "encoding:utf-16"
 ENCODING_CP932 = "encoding:cp932"
+ENCODING_UTF16_NO_BOM = "encoding:utf-16-no-bom"
 
 # Python の cp932 は、表に無い1バイト(0x80・0xA0・0xFD〜0xFF)をエラーにせず U+0080・U+F8F0〜U+F8F3 に変える。
 # これが1つでもあれば cp932 として読めないことにする(判断の記録 1)
@@ -91,6 +102,7 @@ _PRE_OPEN = re.compile(r"<pre(\s[^>]*)?>")
 _PRE_CLOSE = "</pre>"
 _FIRST_NEWLINE = re.compile(r"\r\n|\n|\r")
 _HTML_TAG = re.compile(r"</?[A-Za-z][^>]*>")
+_NEWLINES = re.compile(r"\r+\n|\r")
 
 TIMESTAMP = "timestamp"
 LINE_NUMBER = "line_number"
@@ -132,6 +144,18 @@ _HTML_OPEN = "<html"
 _UTF16_HEAD = 200
 _BOMS = (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")
 _PARTIAL_SHARE = (4, 5)  # 8 割
+# 0 のバイトの偏り(ADR-0138 の追記)。片側(偶数番目か奇数番目)の 0 が、その側の位置の 1/4 以上で、もう片側の 0 の 4 倍以上
+_UTF16_SIDE_SHARE = 4
+_UTF16_BIAS = 4
+# BOM の無い UTF-16 の読み直しの証拠(ADR-0138 の追記。案内より厳しい)。0 の多い側の 0 が、その側の位置の半分以上で、
+# もう片側の 0 の 8 倍以上。読んだ文は ASCII が半分以上、改行が 1 つ以上、1 行の平均が 1024 文字以下
+_REREAD_MIN_BYTES = 4
+_REREAD_SIDE_SHARE = 2
+_REREAD_BIAS = 8
+_REREAD_ASCII_SHARE = 2
+_REREAD_MAX_AVERAGE_LINE = 1024
+# 読み直した文に出てはいけない文字。NUL・制御文字(タブ・改行・改ページ・バックスペース・ESC のほか)・サロゲート・置き換え文字
+_REREAD_BAD = re.compile(r"[\x00-\x07\x0b\x0e-\x1a\x1c-\x1f\ud800-\udfff\ufffd]")
 
 
 @dataclass(frozen=True)
@@ -184,8 +208,13 @@ def normalize_input(data: bytes) -> InputText:
     try:
         text, kind = _decode(data)
     except UnicodeDecodeError as exc:
-        raise InputDecodeError(exc, diagnose_bytes(data)) from None
-    result = normalize_text(text.replace("\r\n", "\n").replace("\r", "\n"))
+        hints = diagnose_bytes(data)
+        if not hints and b"\0" in data and not data.startswith(_BOMS):
+            # 日本語を含む UTF-16 は 0 が半分に届かないことがある。0 があって読めなければ、BOM の無い UTF-16 として案内する
+            hints = (InputHint(UTF16_NO_BOM, 1),)
+        raise InputDecodeError(exc, hints) from None
+    # CR CR LF(改行を 2 回変換したファイル)も 1 つの改行にする。CR だけ・CR LF は今までどおり
+    result = normalize_text(_NEWLINES.sub("\n", text))
     if kind is None:
         return result
     return InputText(result.text, (InputNote(kind, 1), *result.notes))
@@ -291,19 +320,78 @@ def _block_depth(depth: int, head: str | None) -> int:
     return depth
 
 
-def _feed_quotes(chunk: str, quote: str | None, escape: bool) -> tuple[str | None, bool]:
-    """文字を読んで、引用符の状態(開いている引用符, 次の1文字を飛ばすか)を進める。fortinet_tree._Quotes と同じ決まり。"""
-    for ch in chunk:
+def _feed_quotes(
+    chunk: str, quote: str | None, escape: bool, skip: Collection[int] = ()
+) -> tuple[str | None, bool]:
+    """文字を読んで、引用符の状態(開いている引用符, 次の1文字を飛ばすか)を進める。fortinet_tree._Quotes と同じ決まり。
+
+    skip は、引用符として読まない `'` の位置(chunk の中の位置。`_bare_apostrophes` が決める)。
+    """
+    for col, ch in enumerate(chunk):
         if escape:
             escape = False
         elif ch == "\\":
             escape = True
         elif quote is None:
-            if ch in _REJOIN_QUOTES:
+            if ch in _REJOIN_QUOTES and col not in skip:
                 quote = ch
         elif ch == quote:
             quote = None
     return quote, escape
+
+
+def _is_block_line(line: str) -> bool:
+    """行頭が `next`・`end`(その語だけ)か `edit <キー>`・`config <名前>` の行か(fortinet_tree._is_block_line と同じ)。"""
+    words = line.split()
+    if not words:
+        return False
+    if words[0] in ("next", _END):
+        return len(words) == 1
+    return words[0] in ("edit", _CONFIG) and len(words) > 1
+
+
+def _track_quotes(
+    chunk: str, line: int, state: tuple[str | None, bool, tuple[int, int] | None], skip: Collection[int]
+) -> tuple[str | None, bool, tuple[int, int] | None]:
+    """`_feed_quotes` と同じ決まりで読み、開いている引用符の位置(行, 位置)も持つ。"""
+    quote, escape, opened = state
+    for col, ch in enumerate(chunk):
+        if escape:
+            escape = False
+        elif ch == "\\":
+            escape = True
+        elif quote is None:
+            if ch in _REJOIN_QUOTES and col not in skip:
+                quote, opened = ch, (line, col)
+        elif ch == quote:
+            quote = None
+    return quote, escape, opened
+
+
+def _bare_apostrophes(bodies: list[str]) -> dict[int, frozenset[int]]:
+    """引用符として読まない `'` の位置(行の番号 → 行の中の位置)。fortinet_tree._logical と同じ読み直し(ADR-0138 の追記)。
+
+    文(引用符の外で始まる行から、引用符が閉じるまで)の最初の行の終わりで `'` が開いていて、`'` が開いたまま
+    `next`・`end`・`edit `・`config ` の行に来たら、その `'` を引用符でないとして文の頭から読み直す。`"` は今までどおり行をまたぐ。
+    """
+    ignore: dict[int, set[int]] = {}
+    index = 0
+    while index < len(bodies):
+        state = _track_quotes(bodies[index], index, (None, False, None), ignore.get(index, ()))
+        first_quote, first_at = state[0], state[2]
+        last = index
+        retry = False
+        while state[0] is not None and last + 1 < len(bodies):
+            if first_quote == "'" and state[0] == "'" and first_at is not None and _is_block_line(bodies[last + 1]):
+                ignore.setdefault(first_at[0], set()).add(first_at[1])
+                retry = True
+                break
+            last += 1
+            state = _track_quotes("\n", -1, state, ())
+            state = _track_quotes(bodies[last], last, state, ignore.get(last, ()))
+        if not retry:
+            index = last + 1
+    return {line: frozenset(cols) for line, cols in ignore.items()}
 
 
 def _rejoin(text: str, notes: list[InputNote]) -> str:
@@ -316,14 +404,16 @@ def _rejoin(text: str, notes: list[InputNote]) -> str:
     if width < _MIN_WIDTH:
         return text
     evidence = lengths.count(width) >= _EVIDENCE_LINES
+    # 語の中の `'`(`set alias Bob's`)は引用符として読まない(fortinet_tree._logical と同じ読み直し)
+    bare = _bare_apostrophes([_split_cr(line)[0] for line in lines])
     out: list[str] = []
     joined = 0
     depth = 0  # config の塊の深さ(今の行の前まで)
     current, cr = _split_cr(lines[0])
     head = _first_word(current)  # 今の行の文の頭の語。引用符の中で始まった行は None
-    quote, escape = _feed_quotes(current, None, False)
+    quote, escape = _feed_quotes(current, None, False, bare.get(0, ()))
     piece = len(current)  # 直前の1本(端末の1行)の長さ
-    for line in lines[1:]:
+    for number, line in enumerate(lines[1:], start=1):
         body, line_cr = _split_cr(line)
         if not line.strip(_BLANK):
             join = False
@@ -344,7 +434,7 @@ def _rejoin(text: str, notes: list[InputNote]) -> str:
             quote, escape = _feed_quotes("\n", quote, escape)
             head = None if quote is not None else _first_word(body)
         cr = line_cr
-        quote, escape = _feed_quotes(body, quote, escape)
+        quote, escape = _feed_quotes(body, quote, escape, bare.get(number, ()))
         piece = len(body)
     out.append(current + cr)
     if not joined:
@@ -360,15 +450,28 @@ def diagnose_input(text: str) -> tuple[InputHint, ...]:
 
 
 def diagnose_bytes(data: bytes) -> tuple[InputHint, ...]:
-    """読めなかったバイト列から案内を当てる。BOM で始まらず、先頭の 200 バイトの半分以上が 0 なら utf16_no_bom。"""
+    """読めなかったバイト列から案内を当てる。BOM で始まらず、先頭の 200 バイトの半分以上が 0 か、0 が片側に偏るなら utf16_no_bom。"""
     head = data[:_UTF16_HEAD]
-    if data.startswith(_BOMS) or not _mostly_nul(head.count(0), len(head)):
+    if data.startswith(_BOMS) or not (_mostly_nul(head.count(0), len(head)) or _utf16_bias(head)):
         return ()
     return (InputHint(UTF16_NO_BOM, 1),)
 
 
 def _mostly_nul(nul: int, size: int) -> bool:
     return size > 0 and nul * 2 >= size
+
+
+def _utf16_bias(head: bytes) -> bool:
+    """0 のバイトが偶数番目か奇数番目の片側に偏るか(BOM の無い UTF-16 の形。ADR-0138 の追記)。
+
+    英数字は UTF-16 で上の 1 バイトが 0 になり、日本語は 0 にならないので、日本語が多いと 0 は半分に届かない。
+    それでも 0 は片側にだけ出る。片側の 0 がその側の位置の 1/4 以上で、もう片側の 0 の 4 倍以上なら真。
+    UTF-8・cp932 の文には 0 のバイトが無く、ふつうのバイナリーの 0 は両側に出るので当たらない。
+    """
+    side = len(head) // 2
+    even, odd = head[0::2].count(0), head[1::2].count(0)
+    high, low = max(even, odd), min(even, odd)
+    return side > 0 and high * _UTF16_SIDE_SHARE >= side and high >= low * _UTF16_BIAS
 
 
 def _wrap_suspected(text: str) -> InputHint | None:
@@ -392,27 +495,35 @@ def _wrap_unrepaired(text: str) -> InputHint | None:
     depth = 0  # config の塊の深さ(今の行の前まで)
     quote: str | None = None
     escape = False
-    for line in stripped.split("\n"):
-        body, _ = _split_cr(line)
-        if quote is None and line.strip(_BLANK):
+    bodies = [_split_cr(line)[0] for line in stripped.split("\n")]
+    bare = _bare_apostrophes(bodies)  # 語の中の `'` は引用符として読まない(⑤ と同じ)
+    for number, body in enumerate(bodies):
+        if quote is None and body.strip(_BLANK):
             if depth > 0 and not _starts_statement(body):
                 count += 1
             depth = _block_depth(depth, _first_word(body))
-        quote, escape = _feed_quotes(body + "\n", quote, escape)
+        quote, escape = _feed_quotes(body + "\n", quote, escape, bare.get(number, ()))
     return InputHint(WRAP_UNREPAIRED, count) if count else None
 
 
 def _html_no_pre(text: str) -> InputHint | None:
     """<pre の無い HTML。<pre の有無は ② の取り出しと同じ正規表現で見る(<pre-shared-key> は数えない)。"""
-    if not text.lstrip().startswith("<") or _HTML_OPEN not in text.lower() or _PRE_OPEN.search(text):
+    if not text.lstrip().startswith("<") or _HTML_OPEN not in text.lower() or _search_pre_open(text):
         return None
     return InputHint(HTML_NO_PRE, 1)
 
 
 def _utf16_text(text: str) -> InputHint | None:
-    """UTF-8 として読めてしまった BOM の無い UTF-16(判断の記録 2)。先頭の 200 文字の半分以上が NUL。"""
+    """UTF-8・cp932 として読めてしまった BOM の無い UTF-16(判断の記録 2)。先頭の 200 文字の半分以上が NUL か、
+    cp932 に戻した先頭の 200 バイトで 0 が片側に偏る(`_utf16_bias`。日本語の多い UTF-16 が cp932 として読めたとき)。
+    """
     head = text[:_UTF16_HEAD]
-    return InputHint(UTF16_NO_BOM, 1) if _mostly_nul(head.count("\0"), len(head)) else None
+    if "\0" not in head:
+        return None
+    if _mostly_nul(head.count("\0"), len(head)):
+        return InputHint(UTF16_NO_BOM, 1)
+    raw = head.encode("cp932", errors="replace")[:_UTF16_HEAD]
+    return InputHint(UTF16_NO_BOM, 1) if _utf16_bias(raw) else None
 
 
 def _partial_prefix(text: str) -> InputHint | None:
@@ -434,7 +545,7 @@ def _partial_prefix(text: str) -> InputHint | None:
 
 def _pre_text(text: str) -> str | None:
     """最初の <pre …> から </pre> までの本文。</pre> が無ければ None。"""
-    opened = _PRE_OPEN.search(text)
+    opened = _search_pre_open(text)
     if opened is None:
         return None
     end = text.find(_PRE_CLOSE, opened.end())
@@ -444,7 +555,15 @@ def _pre_text(text: str) -> str | None:
     first = _FIRST_NEWLINE.match(body)
     if first is not None:
         body = body[first.end() :]
-    return html.unescape(_HTML_TAG.sub("", body))
+    # 最後の > より後ろにタグは無い。そこを照らさないので、> の無い `<a <a …` の繰り返しでも 2 乗にならない
+    last = body.rfind(">") + 1
+    return html.unescape(_HTML_TAG.sub("", body[:last]) + body[last:])
+
+
+def _search_pre_open(text: str) -> re.Match[str] | None:
+    """最初の <pre …>。最後の > より後ろは照らさない(> の無い `<pre <pre …` の繰り返しで 2 乗にならない)。結果は全文の search と同じ。"""
+    last = text.rfind(">")
+    return None if last < 0 else _PRE_OPEN.search(text, 0, last + 1)
 
 
 def _decode_rtf_bytes(data: bytearray) -> str:
@@ -577,9 +696,46 @@ def _decode(data: bytes) -> tuple[str, str | None]:
     except UnicodeDecodeError as exc:
         utf8_error = exc
     try:
-        text = data.decode("cp932")
+        text: str | None = data.decode("cp932")
     except UnicodeDecodeError:
+        text = None
+    if text is not None and not _CP932_UNMAPPED.intersection(text):
+        return text, ENCODING_CP932
+    # UTF-8 でも cp932 でも読めない。BOM の無い UTF-16 の確かな証拠があるときだけ読み直す(ADR-0138 の追記)
+    reread = _utf16_without_bom(data)
+    if reread is None:
         raise utf8_error from None
-    if _CP932_UNMAPPED.intersection(text):
-        raise utf8_error
-    return text, ENCODING_CP932
+    return reread, ENCODING_UTF16_NO_BOM
+
+
+def _utf16_without_bom(data: bytes) -> str | None:
+    """BOM の無い UTF-16 として読んだ文。確かな証拠が1つでも欠ければ None(ADR-0138 の追記)。
+
+    証拠: BOM で始まらない・バイト数が偶数で 4 以上・0 の多い側(偶数番目か奇数番目)の 0 がその側の位置の半分以上で、
+    もう片側の 0 の 8 倍以上・その向き(奇数番目なら LE、偶数番目なら BE)で全体が誤りなく読める・読んだ文に
+    NUL・制御文字・サロゲート・置き換え文字が無い・ASCII が半分以上・改行が 1 つ以上で 1 行の平均が 1024 文字以下。
+    呼ぶのは UTF-8 と cp932 の両方で読めなかったときだけ。
+    """
+    size = len(data)
+    if size < _REREAD_MIN_BYTES or size % 2 or data.startswith(_BOMS):
+        return None
+    side = size // 2
+    even, odd = data[0::2].count(0), data[1::2].count(0)
+    high, low = max(even, odd), min(even, odd)
+    if high * _REREAD_SIDE_SHARE < side or high < low * _REREAD_BIAS:
+        return None
+    # 英数字の上の 1 バイトが 0。LE なら奇数番目、BE なら偶数番目に出る
+    encoding = "utf-16-le" if odd > even else "utf-16-be"
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError:
+        return None
+    if not text or _REREAD_BAD.search(text):
+        return None
+    ascii_count = len(text.encode("ascii", errors="ignore"))
+    breaks = _NEWLINES.sub("\n", text).count("\n")
+    if ascii_count * _REREAD_ASCII_SHARE < len(text) or breaks < 1:
+        return None
+    if len(text) > _REREAD_MAX_AVERAGE_LINE * (breaks + 1):
+        return None
+    return text

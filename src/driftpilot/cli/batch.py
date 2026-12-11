@@ -86,6 +86,7 @@ from driftpilot.messages import (
     selection_text,
 )
 from driftpilot.cli.output import machine_stdout, open_machine_file
+from driftpilot.cli.render import visible
 from driftpilot.core import (
     AUTO_PLATFORM,
     DEFAULT_MAX_TOTAL_DIFFS,
@@ -554,7 +555,7 @@ def _dry_run_text(manifest_path: Path, manifest: Manifest) -> str:
             lines.append("  " + " / ".join(extra))
     lines.append("")
     lines.append(cli_batch_dry_total(len(manifest.jobs), len(missing)))
-    return "\n".join(lines) + "\n"
+    return visible("\n".join(lines) + "\n")
 
 
 # --- --pair-by-name(ADR-0020) ---
@@ -566,7 +567,7 @@ def _run_pairing(args: argparse.Namespace) -> int:
     except PairingError as exc:
         raise CliError(str(exc)) from exc
     # 件数の言い方は GUI の一括比較画面と同じ関数から作る(REQ-27 §A-2)
-    listing = pairing_text(pairing)
+    listing = visible(pairing_text(pairing))
     if not args.confirm and args.write_manifest is None:
         sys.stdout.write(listing)
         print(CLI_BATCH_PAIR_NOT_RUN)

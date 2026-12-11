@@ -29,8 +29,10 @@ $Venv = "build\pkg-venv"
 $Py = "$Venv\Scripts\python.exe"
 Write-Host "== 1/6 ビルド用の環境（$Venv）"
 foreach ($p in @($Venv, "build\pyinstaller", "dist\DriftPilot")) { if (Test-Path $p) { Remove-Item -Recurse -Force $p } }
+# 古い build\lib・build\bdist.* から、消したファイルが wheel に入るのを防ぐ（B34）。消すのはリポジトリの中の決まった名前だけ
+foreach ($p in @("build\lib") + @(Get-ChildItem -Path "build" -Directory -Filter "bdist.*" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })) { if (Test-Path $p) { Remove-Item -Recurse -Force $p } }
 Invoke-Checked $Python @("-m", "venv", $Venv)
-Invoke-Checked $Py @("-m", "pip", "install", "-q", "--upgrade", "pip")
+Invoke-Checked $Py @("-m", "pip", "install", "-q", "pip==26.3", "setuptools==84.2.1")
 Invoke-Checked $Py @("-m", "pip", "install", "-q", "-c", "packaging\constraints.txt", ".[gui,llm]", "-r", "packaging\requirements-build.txt", "pip-licenses")
 
 Write-Host "== 2/6 PyInstaller"
@@ -55,6 +57,8 @@ $Base = (& $Py -c "import sys; print(sys.base_prefix)").Trim()
 $PyVer = (& $Py -c "import platform; print(platform.python_version())").Trim()
 $Text = ($Licenses -join "`n") + "`n`nPython $PyVer`nPSF License`n" + (Get-Content -Raw -Encoding UTF8 "$Base\LICENSE.txt")
 [IO.File]::WriteAllText("$Root\$Out\THIRD_PARTY_LICENSES.txt", $Text, (New-Object Text.UTF8Encoding $false))
+Copy-Item "LICENSE" "$Out\LICENSE"
+Copy-Item "NOTICE" "$Out\NOTICE"
 Copy-Item "packaging\README-first.txt" "$Out\はじめにお読みください.txt"
 Copy-Item "packaging\README-first.en.txt" "$Out\READ ME FIRST.txt"
 

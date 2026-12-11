@@ -14,10 +14,16 @@
   - 同じ範囲をもう一度選んだときは、同じノードを今の範囲にし、選ぶ行は repeated_scope のノードとして範囲の子に出現順で置く
     (パスは範囲のノードと同じ。重複の警告にはしない)。選び直した後の行も同じ範囲の子になるので、2 つの塊は 1 つにまとまる
   - `none` なら今の範囲を無くす。`none` の行は木に入れない(行として数えない)
+- 全体のコマンドの頭(`ipsec auto refresh`・`ipsec transport `・`ip keepalive `・`pptp service `・`l2tp service `)で始まる行は、
+  字下げがあっても範囲の中でも最上位の行にする。この行は下の (a) の「直前の行」を変えない(2026-12-09。字下げの有無で場所を変えない)。
+  `ip route ` は含めない(範囲の中の経路も写しの表で static_routes に写り、写した行は汎用の形に入らないので、字下げの有無で IR は変わらない。
+  写せない形の `ip route` の行だけは、今までどおり字下げで場所が変わる)
 - ほかの行は、今の範囲があり、次のどちらかを満たせば範囲の子(テキストは行)、そうでなければ最上位の行にする
   - (a) 元の行に字下げがあり、直前の行(注釈・空の行・`none` の行を除く)が範囲の子か範囲を選ぶ行だった
   - (b) 行の頭が文脈の語: `pp `・`tunnel `(`pp select `・`tunnel select ` を除く)、`ppp `・`pppoe `・`ip pp `・`ipv6 pp `・
-    `ip tunnel `・`ipv6 tunnel `・`ipsec tunnel `・`ipsec sa policy `・`ipsec ike `、`l2tp `(`l2tp service ` を除く)
+    `ip tunnel `・`ipv6 tunnel `・`ipsec tunnel `・`ipsec sa policy `・`ipsec ike `、`l2tp `(`l2tp service ` を除く)、
+    範囲の中だけで使う `description pp `・`description tunnel `・`queue pp `・`queue tunnel `・`pptp tunnel `・`no pp `・`mobile access-point `・
+    `mobile auto `・`mobile disconnect `、2〜5 語目に `pp` のある `netvolante-dns ` の行(2026-12-09)
   - 範囲が無い(まだ選んでいない・`none` の後)ときは、文脈の語でも最上位の行にする
 - 範囲の子は 1 段だけ。字下げの深さは木にしない(2 字下げの行も範囲の 1 段目)
 
@@ -33,7 +39,7 @@ from driftpilot.config_parser.flat_tree import DuplicateLine, FlatNode, FlatTree
 
 PLATFORM = "yamaha"
 # 組み立ての規則の版。規則を変えたら上げる(パターン表の指紋に入る)
-TREE_VERSION = "yamaha-tree-v1"
+TREE_VERSION = "yamaha-tree-v2"
 
 SCOPE_ID_PP = "YMH-pp"
 SCOPE_ID_TUNNEL = "YMH-tunnel"
@@ -49,10 +55,28 @@ _CONTEXT_HEADS = (
     "ipsec sa policy ", "ipsec ike ", "l2tp ",
 )
 _CONTEXT_EXCEPTIONS = ("pp select ", "tunnel select ", "l2tp service ")
+# 文脈の語に足す、範囲の中だけで使うコマンドの頭(2026-12-09。コーパスで範囲の外に出ない物。字下げの無い形でも範囲の子にそろえる)
+_SCOPED_HEADS = (
+    "description pp ", "description tunnel ", "queue pp ", "queue tunnel ", "pptp tunnel ", "no pp ",
+    "mobile access-point ", "mobile auto ", "mobile disconnect ",
+)
+# 範囲の中に字下げで書かれていても最上位の行にする、全体のコマンドの頭(2026-12-09。機器では全体の設定。字下げの有無で場所を変えない)。
+# この行は「直前の行が範囲の子か」を変えない(後ろの字下げのある行は、今までどおり範囲の子になる)。
+# `ip route ` は入れない(範囲の中の経路は写しの表〔static_routes.ymh.pp_route など〕で写る。写した行は汎用の形に入らない)
+_GLOBAL_HEADS = ("ipsec auto refresh", "ipsec transport ", "ip keepalive ", "pptp service ", "l2tp service ")
+_NETVOLANTE = "netvolante-dns "
 
 
 def _is_context(line: str) -> bool:
+    if line.startswith(_SCOPED_HEADS):
+        return True
+    if line.startswith(_NETVOLANTE) and "pp" in line.split()[1:5]:
+        return True  # `netvolante-dns hostname host pp …`・`netvolante-dns use pp …`(選んだ pp の相手の設定)
     return line.startswith(_CONTEXT_HEADS) and not line.startswith(_CONTEXT_EXCEPTIONS)
+
+
+def _is_global(line: str) -> bool:
+    return line.startswith(_GLOBAL_HEADS)
 
 
 def build_yamaha_tree(text: str) -> FlatTree:
@@ -81,7 +105,9 @@ def build_yamaha_tree(text: str) -> FlatTree:
             current = node
             previous_in_scope = True
             continue
-        if current is not None and ((indented and previous_in_scope) or _is_context(line)):
+        if _is_global(line):
+            tree._add(FlatNode(line, None, line_no))
+        elif current is not None and ((indented and previous_in_scope) or _is_context(line)):
             current._add(FlatNode(line, current, line_no))
             previous_in_scope = True
         else:

@@ -54,22 +54,16 @@ _NXOS_PRIV_METHODS = frozenset({"des", "aes-128", "aes-256"})
 
 
 def _hostname(m: re.Match[str], result: Global) -> bool:
-    if result["hostname"] is not None:
-        return False
     result["hostname"] = m["name"]
     return True
 
 
 def _domain_name(m: re.Match[str], result: Global) -> bool:
-    if result["domain_name"] is not None:
-        return False
     result["domain_name"] = m["name"]
     return True
 
 
 def _timezone(m: re.Match[str], result: Global) -> bool:
-    if result["timezone"] is not None:
-        return False
     result["timezone"] = m["value"]
     return True
 
@@ -233,15 +227,11 @@ def _service(m: re.Match[str], result: Global) -> bool:
 
 
 def _vlan_internal(m: re.Match[str], result: Global) -> bool:
-    if result["vlan_internal"] is not None:
-        return False
     result["vlan_internal"] = m["rest"]
     return True
 
 
 def _virtual_router_mac(m: re.Match[str], result: Global) -> bool:
-    if result["virtual_router_mac"] is not None:
-        return False
     result["virtual_router_mac"] = m["mac"]
     return True
 
@@ -265,8 +255,6 @@ def _banner(m: re.Match[str], result: Global) -> bool:
 
 
 def _default_gateway(m: re.Match[str], result: Global) -> bool:
-    if result["default_gateway"] is not None:
-        return False
     try:
         result["default_gateway"] = str(IPv4Address(m["addr"]))
     except ValueError:
@@ -387,22 +375,19 @@ def _snmp_set(key: Literal["groups", "views", "options"], group: str | None) -> 
 
 
 def _snmp_location(m: re.Match[str], result: Global) -> bool:
-    if result["snmp"]["location"] is not None:
-        return False
     result["snmp"]["location"] = m["text"]
     return True
 
 
 def _snmp_contact(m: re.Match[str], result: Global) -> bool:
-    if result["snmp"]["contact"] is not None:
-        return False
     result["snmp"]["contact"] = m["text"]
     return True
 
 
 # IPv4 / IPv6 のアドレスの語(`snmp-server host` の 1 語目の次の語がこれなら ASA の nameif つきの形。REQ-307)。
-# IPv6 は 16 進・`:`・`.` だけの語で `:` が 2 つ以上あるもの
-_ADDRESS_WORD = r"(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)"
+# IPv6 は 16 進・`:`・`.` だけの語で `:` が 2 つ以上あるもの。
+# `:` が 2 つあるかは先読みで 1 回だけ確かめ、語は 1 回で取り込む(`*` を 3 つ並べると `:` の長い語で 3 乗になるため)
+_ADDRESS_WORD = r"(?:\d{1,3}(?:\.\d{1,3}){3}|(?=[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:)[0-9A-Fa-f:.]+)"
 
 
 # `snmp-server host` で、コミュニティ名の位置に来ても値ではない語(キーワード)。この語をコミュニティ名として読む行は読まない
@@ -550,11 +535,9 @@ def _username(m: re.Match[str], result: Global) -> bool:
 
 
 def _enable(key: Literal["enable_secret", "enable_password"]) -> Callable[[re.Match[str], Global], bool]:
-    """enable secret / enable password の行を写す関数。二度目の行は読まない(未解釈)。"""
+    """enable secret / enable password の行を写す関数。二度目の行は後の行の値で上書きする(前の行は extract_global が未解釈に戻す)。"""
 
     def apply(m: re.Match[str], result: Global) -> bool:
-        if result[key] is not None:
-            return False
         result[key] = {"type": m["type"], "value": m["value"]}
         return True
 
@@ -565,7 +548,10 @@ def _no_enable(m: re.Match[str], result: Global) -> bool:
     return True
 
 
-_ONCE = "二度目に現れた行は上書きせず読まない(未解釈)"
+_ONCE = (
+    "二度目に現れた行は後の行の値で上書きし(機器と同じく後の行が勝つ)、上書きされた前の行は未解釈に戻す"
+    "(黙って消さない。2026-12-09 のバグの調べの直し)"
+)
 
 # 並び＝優先順位(現在の if / elif の順)。aaa.new_model は aaa.line より前に、
 # aaa.no_new_model は aaa.no_line より前に置く。
@@ -621,14 +607,13 @@ PATTERNS: tuple[Pattern, ...] = (
         "global.domain_name_legacy", "top", r"ip domain-name (?P<name>\S+)", "domain_name",
         "ip domain-name example.net", _domain_name,
         note=(
-            "ip domain name(新しい書き方)と同じ項目。"
-            "どちらの書き方でも二度目に現れた行は上書きせず読まない(未解釈)"
+            "ip domain name(新しい書き方)と同じ項目。どちらの書き方でも" + _ONCE
         ),
     ),
     Pattern(
         "global.dns_domain", "top", r"dns domain (?P<name>\S+)", "domain_name", "dns domain example.org",
         _domain_name,
-        note="ip domain name と同じ項目。どの書き方でも二度目に現れた行は上書きせず読まない(未解釈)",
+        note="ip domain name と同じ項目。どの書き方でも" + _ONCE,
     ),
     Pattern(
         "global.timezone", "top", r"clock timezone (?P<value>\S.*)", "timezone", "clock timezone JST 9 0",
@@ -696,7 +681,7 @@ PATTERNS: tuple[Pattern, ...] = (
         "domain-name example.test", _domain_name,
         note=(
             "ASA と見立てた config だけ(ADR-0214 決定 5、REQ-304)。ip domain name と同じ項目で、"
-            "どの書き方でも二度目に現れた行は上書きせず読まない(未解釈)。子を持つ行は読まない"
+            "どの書き方でも" + _ONCE + "。子を持つ行は読まない"
         ),
     ),
     Pattern(
@@ -1075,6 +1060,29 @@ def _read_asa_dns_group(block: HConfigChild, result: Global, interpreted: Interp
     return found
 
 
+# 1 つの値だけを持つ項目の書式(パターンの ID → 項目の名前)。同じ項目の行が 2 回あれば、機器と同じく後の行が勝ち、
+# 前の行は未解釈に戻す(黙って消さない。2026-12-09 のバグの調べの直し。前は「二度目は読まず未解釈」だった)
+_LAST_WINS: dict[str, str] = {
+    "global.hostname": "hostname",
+    "global.huawei_sysname": "hostname",
+    "global.huawei_snmp_location": "snmp.location",
+    "global.huawei_snmp_contact": "snmp.contact",
+    "global.domain_name": "domain_name",
+    "global.domain_name_legacy": "domain_name",
+    "global.dns_domain": "domain_name",
+    "global.asa_domain_name": "domain_name",
+    "global.timezone": "timezone",
+    "global.default_gateway": "default_gateway",
+    "global.snmp.location": "snmp.location",
+    "global.snmp.contact": "snmp.contact",
+    "global.enable_secret": "enable_secret",
+    "global.enable_password_asa": "enable_password",
+    "global.enable_password": "enable_password",
+    "global.vlan_internal": "vlan_internal",
+    "global.virtual_router_mac": "virtual_router_mac",
+}
+
+
 def _without(patterns: tuple[Pattern, ...], excluded: frozenset[str]) -> tuple[Pattern, ...]:
     return tuple(pattern for pattern in patterns if pattern.id not in excluded)
 
@@ -1096,6 +1104,7 @@ def extract_global(tree: HConfig, interpreted: InterpretedLines, asa: bool = Fal
     最上位の domain-name と dns server-group DefaultDNS も読む(REQ-304)。
     huawei が真のとき(Huawei VRP と見立てた config)だけ、最上位の `sysname <名前>` を hostname に写す(ADR-0231、REQ-336)。
     あわせて `ntp-service unicast-server`・`dns server`・`info-center loghost`・`snmp-agent sys-info location|contact` も写す(REQ-338)。
+    hostname など 1 つの値だけを持つ項目(_LAST_WINS)は、同じ項目の行が 2 回あれば後の行が勝ち、前の行は未解釈に戻す。
     """
     result = new_global()
     if asa:
@@ -1104,6 +1113,8 @@ def extract_global(tree: HConfig, interpreted: InterpretedLines, asa: bool = Fal
         block_patterns, leaf_patterns = _HUAWEI_BLOCK_PATTERNS, _HUAWEI_LEAF_PATTERNS
     else:
         block_patterns, leaf_patterns = _NON_ASA_BLOCK_PATTERNS, _NON_ASA_LEAF_PATTERNS
+    # 後の行が勝つ項目の、いま勝っている行(項目の名前 → 行)。上書きされた前の行は未解釈に戻す
+    winners: dict[str, HConfigChild] = {}
     for block in tree.children:
         patterns = block_patterns if block.children else leaf_patterns
         if (pattern := apply_first(patterns, "top", block.text, result)) is not None:
@@ -1112,6 +1123,10 @@ def extract_global(tree: HConfig, interpreted: InterpretedLines, asa: bool = Fal
                     interpreted.mark(block, pattern.id)
                 continue
             interpreted.mark(block, pattern.id)
+            if (item := _LAST_WINS.get(pattern.id)) is not None:
+                if (earlier := winners.get(item)) is not None:
+                    interpreted.reserve(earlier)
+                winners[item] = block
             if pattern.id in _BLOCK_ONLY:
                 _read_aaa_block(block, pattern.id, result, interpreted)
     result["certificate_chains"] = extract_certificate_chains(tree, interpreted)

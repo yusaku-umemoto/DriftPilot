@@ -55,7 +55,8 @@ INSTALL_WINDOWS_ZIP = "windows_zip"
 INSTALL_MAC_APP = "mac_app"
 INSTALL_SOURCE = "source"
 
-_VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+# 版の数は ASCII の数字だけで 6 桁まで(とても長い数字で int() が例外にならないように。bugfix 2026-12-09)
+_VERSION = re.compile(r"^v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 Fetch = Callable[[str], bytes]
@@ -95,7 +96,7 @@ class UpdateStatus:
 
 
 def parse_version(text: Any) -> tuple[int, int, int] | None:
-    """「0.2.0」と「v0.2.0」の形だけを読む(^v?(\\d+)\\.(\\d+)\\.(\\d+)$)。ほか(文字でない・空も)は None。"""
+    """「0.2.0」と「v0.2.0」の形だけを読む(数は ASCII の数字で 6 桁まで)。ほか(文字でない・空も)は None。"""
     if not isinstance(text, str):
         return None
     match = _VERSION.fullmatch(text)
@@ -118,16 +119,35 @@ def request_headers() -> dict[str, str]:
     }
 
 
+class HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """転送先(リダイレクト)は https:// だけ許す。ほかは HTTPError にする(つながない)。download.py も同じ物を使う。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201 - urllib の形のまま
+        if not isinstance(newurl, str) or not newurl.lower().startswith("https://"):
+            raise urllib.error.HTTPError(req.full_url, code, UPDATE_TEXTS["redirect_not_https"], headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _https_only_urlopen(request: urllib.request.Request, *, timeout: float, context: Any) -> Any:
+    """urllib.request.urlopen(context=…) と同じつなぎ方に、転送先を https に限る HttpsOnlyRedirect を足したもの。"""
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), HttpsOnlyRedirect)
+    return opener.open(request, timeout=timeout)
+
+
+# 既定の fetch がつなぐ関数(テストは偽物に差し替える)
+_urlopen = _https_only_urlopen
+
+
 def default_fetch(url: str) -> bytes:
     """GitHub の API に GET して本文を返す。待ち時間 10 秒、TLS は ssl_context、プロキシは urllib の既定(OS の設定・環境変数)。
 
     本文は MAX_BODY_BYTES まで(超えていれば ResponseTooLarge)。HTTP の誤りは urllib の HTTPError のまま上げる。
-    GitHub の API でない URL にはつながない(ValueError)。
+    GitHub の API でない URL にはつながない(ValueError)。転送先は https:// だけ(HttpsOnlyRedirect)。
     """
     if not url.startswith(API_PREFIX):
         raise ValueError(UPDATE_TEXTS["url_not_api"])
     request = urllib.request.Request(url, headers=request_headers(), method="GET")
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS, context=ssl_context()) as response:
+    with _urlopen(request, timeout=TIMEOUT_SECONDS, context=ssl_context()) as response:
         body = response.read(MAX_BODY_BYTES + 1)
     if len(body) > MAX_BODY_BYTES:
         raise ResponseTooLarge
@@ -192,6 +212,18 @@ def check_latest(current: str, fetch: Fetch | None = None) -> UpdateStatus:
         return unavailable(UPDATE_REASON_UNREACHABLE)
     except ValueError:  # 本文が大きすぎる
         return unavailable(UPDATE_REASON_UNREADABLE)
+    try:
+        return _status_from_body(body, current, current_version)
+    except Exception:  # noqa: BLE001 - 思いがけない形の答え(深い入れ子など)も「確かめられない」にする
+        return unavailable(UPDATE_REASON_UNREADABLE)
+
+
+def _status_from_body(body: bytes, current: str, current_version: tuple[int, int, int]) -> UpdateStatus:
+    """答えの本文を読む。読めない形は unavailable。"""
+
+    def unavailable(reason: str) -> UpdateStatus:
+        return UpdateStatus(STATE_UNAVAILABLE, current, reason=reason)
+
     try:
         data = json.loads(body)
     except (ValueError, TypeError):  # JSON でない・UTF-8 でない(UnicodeDecodeError も ValueError)

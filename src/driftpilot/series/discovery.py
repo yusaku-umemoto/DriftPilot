@@ -12,6 +12,11 @@
 Windows はコンソールを出さない)。標準出力の最初の JSON の行の `product` が `PartsPilot` で、終わりのコードが 0 なら使う。
 違う・読めない・0 以外・時間切れなら次の候補へ。
 
+自動で見つけた候補(設定で決めたもの以外)は、起動する前に、持ち主が今の利用者か root で、ほかの利用者が書けないことを
+確かめる(trusted_executable。posix だけ)。Mac では、PartsPilot の .app の中の物か(bundle id・.app のフォルダーの持ち主)も
+確かめる(trusted_mac_bundle。bugfix 2026-12-09)。PartsPilot は ad-hoc の署名なので、Team ID の確かめはしない。
+Windows の Authenticode・持ち主の確かめはまだ無い(ADR-0233 の追記)。
+
 自動で見つけた場所は、どこにも書かない(合意の 10 章)。このモジュールは設定を読み書きしない(設定の場所は引数で受ける)。
 探すのは時間がかかるので、呼ぶ側は画面の操作を止めない裏のスレッドで呼ぶ。
 場所の材料(Places)・実行できるファイルか(runner)・mdfind は差し替えられる(テストは本物の場所・本物の CLI を見ない)。
@@ -19,8 +24,13 @@ Windows はコンソールを出さない)。標準出力の最初の JSON の�
 
 import json
 import os
+import plistlib
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +43,8 @@ PROBE_TIMEOUT = 10.0
 MDFIND_TIMEOUT = 5.0
 MAX_PROBE_OUTPUT = 1024 * 1024
 MAX_VERSION_CHARS = 64
+PROBE_REAP_WAIT = 2.0  # 打ち切ったあと、読みの終わり・子の終わりを待つ長さ
+MAX_INFO_PLIST = 1024 * 1024  # .app の Info.plist を読む上限
 
 # どの順で見つけたか
 FOUND_SETTINGS = "settings"
@@ -170,7 +182,112 @@ def _mdfind(bundle_id: str) -> list[Path]:
     if done.returncode != 0:
         return []
     lines = done.stdout.decode("utf-8", errors="replace").splitlines()
-    return [Path(line.strip()) for line in lines if line.strip().endswith(".app")]
+    found = [Path(line.strip()) for line in lines if line.strip().endswith(".app")]
+    return [app for app in found if not _in_untrusted_place(app)]
+
+
+def _untrusted_roots() -> list[Path]:
+    """mdfind が見つけた .app を使わない場所(マウントした dmg・共有、ダウンロード、キャッシュ、一時、ごみ箱)。"""
+    home = Path.home()
+    roots = [
+        Path("/Volumes"),
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path("/var/folders"),
+        Path("/private/var/folders"),
+        Path("/.Trashes"),
+        home / "Downloads",
+        home / "Library" / "Caches",
+        home / ".Trash",
+    ]
+    try:
+        roots.append(Path(tempfile.gettempdir()))
+    except Exception:  # noqa: BLE001
+        pass
+    return roots
+
+
+def _in_untrusted_place(app: Path) -> bool:
+    """app(そのままの場所と、シンボリックリンクを解決した先の両方)が、使わない場所の下にあれば真。"""
+    roots = _untrusted_roots()
+    resolved: list[Path] = [app]
+    try:
+        resolved.append(app.resolve())
+    except (OSError, RuntimeError):
+        pass
+    for place in resolved:
+        for root in roots:
+            for base in {root, root.resolve() if root.exists() else root}:
+                if place == base or base in place.parents:
+                    return True
+    return False
+
+
+def trusted_executable(path: Path) -> bool:
+    """Mac・Linux: 自動で見つけた CLI が、今の利用者か root の持ち物で、ほかの利用者が書けないとき真。
+
+    シンボリックリンクは解決した先を、その置かれたフォルダーも含めて調べる。無いファイルは真(起動できるかは runner が決める)。
+    Windows では調べない(真)。署名の検証は別に決める(ADR-0233 決定1)。
+    """
+    if os.name != "posix":
+        return True
+    try:
+        real = path.resolve(strict=True)
+        checks = (real.stat(), real.parent.stat())
+    except FileNotFoundError:
+        return True
+    except (OSError, RuntimeError):
+        return False
+    owners = {os.getuid(), 0}
+    for info in checks:
+        if info.st_uid not in owners or info.st_mode & stat.S_IWOTH:
+            return False
+    return True
+
+
+def _owner_ok(info: os.stat_result) -> bool:
+    """今の利用者か root の持ち物で、ほかの利用者が書けない(posix だけ。ほかの OS は真)。"""
+    if os.name != "posix":
+        return True
+    return info.st_uid in {os.getuid(), 0} and not info.st_mode & stat.S_IWOTH
+
+
+def trusted_mac_bundle(path: Path) -> bool:
+    """Mac で自動で見つけた CLI が、PartsPilot の .app の中の物か(bugfix 2026-12-09)。
+
+    PartsPilot は今 ad-hoc の署名(Team ID が無い)なので、署名では作り手を確かめられない。代わりに次を全部確かめる:
+    - シンボリックリンクを解決した先が `<名前>.app/Contents/MacOS/<CLI>` の形
+    - その .app の Contents/Info.plist(リンクでない・1 MiB まで)の CFBundleIdentifier が BUNDLE_ID か、
+      その下の名前(前の版の `io.github.yusaku-umemoto.partspilot.<機能>`)
+    - MacOS・Contents・.app のフォルダーが、今の利用者か root の持ち物で、ほかの利用者が書けない
+    無いファイルは真(起動できるかは runner が決める。trusted_executable と同じ)。
+    """
+    try:
+        real = path.resolve(strict=True)
+    except FileNotFoundError:
+        return True
+    except (OSError, RuntimeError):
+        return False
+    if len(real.parents) < 3:
+        return False
+    macos, contents, app = real.parent, real.parents[1], real.parents[2]
+    if macos.name != "MacOS" or contents.name != "Contents" or app.suffix != ".app":
+        return False
+    plist = contents / "Info.plist"
+    try:
+        if not all(_owner_ok(folder.stat()) for folder in (macos, contents, app)):
+            return False
+        if plist.is_symlink() or not plist.is_file():
+            return False
+        with open(plist, "rb") as stream:
+            data = stream.read(MAX_INFO_PLIST + 1)
+        if len(data) > MAX_INFO_PLIST:
+            return False
+        info = plistlib.loads(data)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+    identifier = info.get("CFBundleIdentifier") if isinstance(info, dict) else None
+    return isinstance(identifier, str) and (identifier == BUNDLE_ID or identifier.startswith(BUNDLE_ID + "."))
 
 
 def default_runner(path: Path) -> list[str] | None:
@@ -220,23 +337,87 @@ def parse_capabilities(stdout: bytes) -> Probe | None:
     return None
 
 
-def probe(argv: list[str], timeout: float = PROBE_TIMEOUT) -> Probe | None:
-    """`<CLI> pilot-call capabilities` を起動して読む。起動できない・時間切れ・0 以外・読めないときは None。"""
+def _group_options() -> dict[str, Any]:
+    """子を自分のプロセスのまとまりにして起動する(時間切れのとき孫ごと止めるため)。"""
+    if os.name == "posix":
+        return {"start_new_session": True}
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return {"creationflags": flags} if flags else {}
+
+
+def _kill_group(proc: "subprocess.Popen[bytes]") -> None:
     try:
-        done = subprocess.run(
-            [*argv, "pilot-call", "capabilities"],
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_limited(command: list[str], timeout: float, limit: int) -> tuple[int, bytes] | None:
+    """起動して標準出力を limit バイトまで読む。上限を超えた・時間切れは、まとまりごと止めて None。
+
+    標準出力は読みのスレッドで読み(全部をためてから確かめない)、止めた後の待ちにも時間切れを付ける。
+    """
+    try:
+        proc = subprocess.Popen(
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-            **hidden_console(),
+            **_group_options(),
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    if done.returncode != 0:
+    chunks: list[bytes] = []
+    state = {"size": 0, "over": False}
+
+    def read() -> None:
+        stream = proc.stdout
+        assert stream is not None
+        try:
+            while True:
+                data = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+                if not data:
+                    return
+                state["size"] += len(data)
+                if state["size"] > limit:
+                    state["over"] = True
+                    return
+                chunks.append(data)
+        except (OSError, ValueError):
+            return
+
+    reader = threading.Thread(target=read, daemon=True, name="probe-read")
+    reader.start()
+    reader.join(timeout)
+    finished = not reader.is_alive() and not state["over"]
+    if finished:
+        try:
+            proc.wait(timeout=max(timeout, 0.1))
+        except subprocess.TimeoutExpired:
+            finished = False
+    if not finished:
+        _kill_group(proc)
+        reader.join(PROBE_REAP_WAIT)
+        try:
+            proc.wait(timeout=PROBE_REAP_WAIT)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
         return None
-    return parse_capabilities(done.stdout)
+    return proc.returncode, b"".join(chunks)
+
+
+def probe(argv: list[str], timeout: float = PROBE_TIMEOUT) -> Probe | None:
+    """`<CLI> pilot-call capabilities` を起動して読む。起動できない・時間切れ・上限超え・0 以外・読めないときは None。"""
+    done = _run_limited([*argv, "pilot-call", "capabilities"], timeout, MAX_PROBE_OUTPUT)
+    if done is None or done[0] != 0:
+        return None
+    return parse_capabilities(done[1])
 
 
 def discover(
@@ -253,6 +434,10 @@ def discover(
     """
     other_product = False
     for order, path in candidates(setting, places):
+        if order != FOUND_SETTINGS and not trusted_executable(path):
+            continue  # 自動で見つけたものは、持ち主・書き込みの権限を確かめる(設定で決めたものは使う)
+        if order != FOUND_SETTINGS and places.system == SYSTEM_MAC and not trusted_mac_bundle(path):
+            continue  # Mac で自動で見つけたものは、PartsPilot の .app の中の物か(bundle id・持ち主)も確かめる
         argv = runner(path)
         if argv is None:
             continue

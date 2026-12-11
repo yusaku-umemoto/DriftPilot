@@ -12,6 +12,9 @@
 引用符(`"` と `'`)は行をまたいで追う。`\\` の次の1文字は飛ばす(`\\"` では閉じない)。`''` は空の文字列。
 `set` の値の引用符がその行で閉じなければ、閉じ引用符の行までを1つのノードにする(決定3)。テキストは
 `set <attr> <embedded> lines <N> sha256 <64桁>` で、本文は木に入らない。ブロック名や中身の語では判定しない。
+最初の行の終わりで開いていた `'` が、行頭が `next`・`end`・`edit `・`config ` の行をまたぐときは、その `'` は引用符ではない
+(`set alias Bob's` のような語の中の字)として読み直す。`"` の値は今までどおり行をまたぐ。
+1 行の文では、引用符の外のタブを含む空白の並びを空白 1 つにする。config / edit の入れ子が MAX_DEPTH 段を超えれば止める。
 
 最上位の行の前処理(ADR-0129 決定1、REQ-174。保存のたびに変わる値を木に入れない):
 - `#conf_file_ver=<数字>` の行は木に入れない(空行と同じく飛ばす。行番号の数え方は変えない)
@@ -29,7 +32,7 @@ from driftpilot.config_parser.flat_tree import DuplicateLine, FlatNode, FlatTree
 
 PLATFORM = "fortinet"
 # 組み立ての規則の版。規則を変えたら上げる(パターン表の指紋に入る)
-TREE_VERSION = "fortinet-tree-v2"
+TREE_VERSION = "fortinet-tree-v3"
 # 埋め込みの値のハッシュの取り方の版(docs/notes/req-22-fortigate.md)
 HASH_INPUT_VERSION = 1
 EMBEDDED = "<embedded>"
@@ -42,6 +45,8 @@ _QUOTES = frozenset("\"'")
 _CONF_FILE_VER = "#conf_file_ver="
 _CONFIG_VERSION = "#config-version="
 _USER = "user="
+# config / edit の入れ子の深さの上限。超えたら FortinetStructureError("deep")(下流の再帰で RecursionError を出さないため)
+MAX_DEPTH = 200
 
 
 class FortinetStructureError(ValueError):
@@ -68,6 +73,7 @@ _STRUCTURE_JA = {
     "unmatched_end": "対応する config の無い end があります",
     "end_in_edit": "{opened_line} 行目の edit を閉じる next がありません",
     "unclosed_block": "この {scope} を閉じる {closer} がありません(ファイルが途中で切れている可能性があります)",
+    "deep": "config・edit の入れ子が深すぎます(" + str(MAX_DEPTH) + " 段まで)",
 }
 _STRUCTURE_EN = {
     "head": "FortiGate config, line {line}: ",
@@ -79,6 +85,7 @@ _STRUCTURE_EN = {
     "unmatched_end": "there is an end without a matching config",
     "end_in_edit": "the edit on line {opened_line} has no next that closes it",
     "unclosed_block": "there is no {closer} that closes this {scope} (the file may have been cut off)",
+    "deep": "config and edit are nested too deeply (up to " + str(MAX_DEPTH) + " levels)",
 }
 _STRUCTURE = i18n.choose(_STRUCTURE_JA, _STRUCTURE_EN)
 
@@ -92,14 +99,18 @@ class EmbeddedValue:
 
 
 class _Quotes:
-    """引用符の状態を、行をまたいで追う。spans は閉じた文字列の (開き, 閉じ) の位置(つないだ文字列の中の位置)。"""
+    """引用符の状態を、行をまたいで追う。spans は閉じた文字列の (開き, 閉じ) の位置(つないだ文字列の中の位置)。
 
-    def __init__(self) -> None:
+    ignore は引用符として読まない `'` の位置(_logical が、`next`・`end`・`edit `・`config ` の行をまたいだ `'` を入れる)。
+    """
+
+    def __init__(self, ignore: frozenset[int] = frozenset()) -> None:
         self.quote: str | None = None
         self.escape = False
         self.opened_at = 0
         self.pos = 0
         self.spans: list[tuple[int, int]] = []
+        self.ignore = ignore
 
     def feed(self, chunk: str) -> None:
         if not self.escape and self.quote is None and "\\" not in chunk and not _QUOTES & set(chunk):
@@ -111,7 +122,7 @@ class _Quotes:
             elif ch == "\\":
                 self.escape = True
             elif self.quote is None:
-                if ch in _QUOTES:
+                if ch in _QUOTES and self.pos not in self.ignore:
                     self.quote, self.opened_at = ch, self.pos
             elif ch == self.quote:
                 self.spans.append((self.opened_at, self.pos))
@@ -129,6 +140,67 @@ def unquote(word: str) -> str:
     return word
 
 
+def _is_block_line(line: str) -> bool:
+    """行頭が `next`・`end`(その語だけ)か `edit <キー>`・`config <名前>` の行か(引用符の中の本文には、ふつう現れない行)。"""
+    words = line.split()
+    if not words:
+        return False
+    if words[0] in ("next", "end"):
+        return len(words) == 1
+    return words[0] in (EDIT, CONFIG) and len(words) > 1
+
+
+def _logical(lines: list[str], index: int) -> tuple[str, _Quotes, int]:
+    """lines[index] から始まる論理行(引用符が閉じるまでつないだもの)・引用符の状態・最後の行の添字。
+
+    最初の行の終わりで開いていた `'` が、`next`・`end`・`edit `・`config ` の行をまたぐなら、その `'` は引用符ではない
+    (`set alias Bob's` のような語の中の `'`)として読み直す。`"` の値(証明書など)は今までどおり行をまたぐ。
+    ファイルの終わりまで閉じなければ、引用符が開いたままの状態を返す(呼び側が止めるか、末尾までを数える)。
+    """
+    ignore: set[int] = set()
+    while True:
+        quotes = _Quotes(frozenset(ignore))
+        logical = lines[index]
+        quotes.feed(logical)
+        first_quote, first_at = quotes.quote, quotes.opened_at
+        last = index
+        retry = False
+        while quotes.quote is not None and last + 1 < len(lines):
+            if first_quote == "'" and quotes.quote == "'" and _is_block_line(lines[last + 1]):
+                ignore.add(first_at)
+                retry = True
+                break
+            last += 1
+            quotes.feed("\n" + lines[last])
+            logical += "\n" + lines[last]
+        if not retry:
+            return logical, quotes, last
+
+
+def _untab(line: str, quotes: _Quotes) -> str:
+    """引用符の外の、タブを含む空白の並びを空白 1 つにする(1 行の論理行だけ。引用符の中は変えない)。"""
+    if "\t" not in line:
+        return line
+    inside = [False] * len(line)
+    for opened, closed in quotes.spans:
+        for pos in range(opened, min(closed + 1, len(line))):
+            inside[pos] = True
+    out: list[str] = []
+    index = 0
+    while index < len(line):
+        if not inside[index] and line[index].isspace():
+            end = index
+            while end < len(line) and not inside[end] and line[end].isspace():
+                end += 1
+            run = line[index:end]
+            out.append(" " if "\t" in run else run)
+            index = end
+        else:
+            out.append(line[index])
+            index += 1
+    return "".join(out)
+
+
 def embedded_lines(text: str) -> frozenset[int]:
     """行をまたぐ引用符の値が占める行の番号(1始まり。開き引用符の行から閉じ引用符の行まで)。
 
@@ -140,11 +212,7 @@ def embedded_lines(text: str) -> frozenset[int]:
     index = 0
     while index < len(lines):
         start = index
-        quotes = _Quotes()
-        quotes.feed(lines[index])
-        while quotes.quote is not None and index + 1 < len(lines):
-            index += 1
-            quotes.feed("\n" + lines[index])
+        _, quotes, index = _logical(lines, index)
         if index > start or quotes.quote is not None:
             found.update(range(start + 1, index + 2))
         index += 1
@@ -190,17 +258,11 @@ def build_fortinet_tree(text: str) -> FlatTree:
     index = 0
     while index < len(lines):
         line_no = index + 1
-        quotes = _Quotes()
-        quotes.feed(lines[index])
-        logical = lines[index]
-        while quotes.quote is not None:
-            index += 1
-            if index >= len(lines):
-                raise FortinetStructureError("unclosed_quote", line_no)
-            quotes.feed("\n" + lines[index])
-            logical += "\n" + lines[index]
+        logical, quotes, index = _logical(lines, index)
+        if quotes.quote is not None:
+            raise FortinetStructureError("unclosed_quote", line_no)
         index += 1
-        line = logical.strip()
+        line = (logical if "\n" in logical else _untab(logical, quotes)).strip()
         if not line:
             continue
         if not stack and (line := _preprocess_top(line)) is None:
@@ -212,6 +274,8 @@ def build_fortinet_tree(text: str) -> FlatTree:
             if word != "set":
                 raise FortinetStructureError("multiline_outside_set", line_no)
             container._add(FlatNode(_embedded_text(logical, quotes), parent, line_no))
+        elif word in (CONFIG, EDIT) and len(stack) >= MAX_DEPTH:
+            raise FortinetStructureError("deep", line_no)
         elif word == CONFIG:
             stack.append(container._add(FlatNode(line, parent, line_no, scope_id=CONFIG)))
         elif word == EDIT:

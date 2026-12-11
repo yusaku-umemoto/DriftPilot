@@ -98,6 +98,7 @@ from driftpilot.ui_state import (
 )
 
 CHANGED_EVENT = "log_view.changed"
+OUTPUT_PAGE = 5000  # output() が 1 回に渡す行数
 
 
 class LogViewApi(Api):
@@ -179,9 +180,13 @@ class LogViewApi(Api):
         """今の状態(一覧・選んでいる位置・状態の行・書き出せるか・出力の番号)。読むだけ。"""
         return _guarded(self._state)
 
-    def output(self) -> dict[str, Any]:
-        """選んでいる区間のコマンドと出力の行だけ。読むだけ。"""
-        return _guarded(self._output)
+    def output(self, offset: Any = 0) -> dict[str, Any]:
+        """選んでいる区間のコマンドと出力の行だけ。読むだけ。
+
+        行は OUTPUT_PAGE 行ずつ渡す(大きい区間で窓が固まらないように。バグの調べの直し)。offset は何行目から(0 から数える。省けば最初)。
+        返す output の lines はその 1 ページ、offset はその始まり、total はその区間の全部の行数。画面は offset + 行数 < total の間、続きを求める。
+        """
+        return _guarded(self._output, offset)
 
     def select(self, device: Any, segment: Any) -> dict[str, Any]:
         """機器とコマンドを選ぶ(どちらも 0 から数えた番号)。"""
@@ -312,7 +317,9 @@ class LogViewApi(Api):
         with self._lock:
             return self._ok()
 
-    def _output(self) -> dict[str, Any]:
+    def _output(self, offset: Any = 0) -> dict[str, Any]:
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset")
         with self._lock:
             log = self._log
             output = (
@@ -320,7 +327,9 @@ class LogViewApi(Api):
                 if log is not None
                 else {"command": None, "prompt_line": None, "lines": []}
             )
-            return {"ok": True, "output": {"revision": self._output_revision, **output}}
+            lines = output["lines"]
+            output["lines"] = lines[offset : offset + OUTPUT_PAGE]
+            return {"ok": True, "output": {"revision": self._output_revision, "offset": offset, "total": len(lines), **output}}
 
     def _select(self, device: Any, segment: Any) -> dict[str, Any]:
         with self._lock:
@@ -409,7 +418,14 @@ class LogViewApi(Api):
                 return self._ok()
             log = self._log
             positions = send_positions(log, self._checked, self._device, self._segment)
-            result = self._ask.ask(log, positions, question)  # 設定を読んで確認の中身を作る。送らない
+        # 設定を読んで確認の中身を作る(全区間を伏せる。送らない)。重いのでロックの外で(_read と同じ形)
+        result = self._ask.ask(log, positions, question)
+        with self._lock:
+            if self._closing or self._log is not log:
+                # 作る間にログが替わった・窓を閉じた。古いログで作った確認は捨てる(出さない)
+                self._ask.clear()
+                self._bump()
+                return self._ok()
             if not result["ok"]:
                 return result
             self._refresh_destination()  # 送るたびに送り先の行を読み直す
@@ -487,19 +503,25 @@ class LogViewApi(Api):
         failure: dict[str, Any] | None = None
         log: LoadedLog | None = None
         try:
-            log = read_log(path)
-        except InputReadError as exc:
-            failure = self._dialog(str(exc), COMPARE_READ_FAILED_TITLE)
-        with self._lock:
-            self._loading -= 1
-            if log is not None and not self._closing:
-                self._replace(log)
-                if more_dropped:
-                    self._notice_id += 1
-                    self._late_notice = {"id": self._notice_id, **self._dialog(LOG_VIEW_DROP_ONE_ONLY, LOG_VIEW_DROP_ONE_TITLE)}
-            elif failure is not None:
-                self._status = LOG_VIEW_READ_FAILED
-            self._bump()
+            try:
+                log = read_log(path)
+            except InputReadError as exc:
+                failure = self._dialog(str(exc), COMPARE_READ_FAILED_TITLE)
+        finally:
+            # 想定外の例外でも、読み込み中の印は必ず戻す(戻さないと画面が読み込み中のまま)
+            with self._lock:
+                self._loading -= 1
+                if log is not None and not self._closing:
+                    self._replace(log)
+                    if more_dropped:
+                        self._notice_id += 1
+                        self._late_notice = {
+                            "id": self._notice_id,
+                            **self._dialog(LOG_VIEW_DROP_ONE_ONLY, LOG_VIEW_DROP_ONE_TITLE),
+                        }
+                elif failure is not None:
+                    self._status = LOG_VIEW_READ_FAILED
+                self._bump()
         return failure
 
     def _browse(self) -> dict[str, Any]:
