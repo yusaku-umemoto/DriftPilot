@@ -16,6 +16,17 @@ from driftpilot.screen_model.model import StructuredRow
 _PATH_SEP = " > "
 
 SameKey = tuple[str, str, str, str, str]
+# 「同じ変更だけ表示」で残す鍵。1 つ(表の右クリック)か、鍵の集まり(一覧と詳細の 1 件の行の鍵。REQ-409)。None は「だけ表示」でない
+OnlyKeys = SameKey | Collection[SameKey] | None
+
+
+def only_key_set(only: OnlyKeys) -> frozenset[SameKey] | None:
+    """「だけ表示」で残す鍵を、鍵の集まりにそろえる。鍵 1 つ(文字の 5 つ組)は 1 つの集まり、None は None。"""
+    if only is None:
+        return None
+    if isinstance(only, tuple) and all(isinstance(part, str) for part in only):
+        return frozenset({only})  # type: ignore[arg-type]
+    return frozenset(only)  # type: ignore[arg-type]
 
 
 def _path_without_name(item: str) -> str:
@@ -50,25 +61,24 @@ def same_change_counts(rows: Sequence[StructuredRow]) -> list[int]:
     return [counts[key] for key in keys]
 
 
-def same_hidden_rows(
-    rows: Sequence[StructuredRow], hidden_keys: Collection[SameKey], only_key: SameKey | None
-) -> list[int]:
-    """隠す行の番号(昇順)。だけ表示のときは、その鍵ではない行の全部。何も隠していなければ空。"""
+def same_hidden_rows(rows: Sequence[StructuredRow], hidden_keys: Collection[SameKey], only_key: OnlyKeys) -> list[int]:
+    """隠す行の番号(昇順)。だけ表示のときは、残す鍵(1 つか集まり)ではない行の全部。何も隠していなければ空。"""
     keys = same_change_keys(rows)
-    if only_key is not None:
-        return [i for i, key in enumerate(keys) if key != only_key]
+    only = only_key_set(only_key)
+    if only is not None:
+        return [i for i, key in enumerate(keys) if key not in only]
     return [i for i, key in enumerate(keys) if key in hidden_keys]
 
 
-def same_counts_of(
-    rows: Sequence[StructuredRow], hidden_keys: Collection[SameKey], only_key: SameKey | None
-) -> tuple[int, int]:
+def same_counts_of(rows: Sequence[StructuredRow], hidden_keys: Collection[SameKey], only_key: OnlyKeys) -> tuple[int, int]:
     """表の上の文に入れる数 (件数, 種類の数)。
 
     隠したときは (隠した行の数, 隠した鍵の種類の数)。だけ表示のときは (残す行の数, 1)。何も隠していなければ (0, 0)。
+    件数は行の数のまま(一覧と詳細の「まとめた件の対象の数」ではない。REQ-409)。
     """
     keys = same_change_keys(rows)
-    if only_key is not None:
-        return sum(1 for key in keys if key == only_key), 1
+    only = only_key_set(only_key)
+    if only is not None:
+        return sum(1 for key in keys if key in only), 1
     present = {key for key in keys if key in hidden_keys}
     return sum(1 for key in keys if key in present), len(present)

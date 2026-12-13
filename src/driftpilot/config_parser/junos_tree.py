@@ -3,7 +3,7 @@ hier_config は使わない。
 
 機種に依らない部品。機種の登録・IR への写しはここではしない(木を組むだけ)。
 
-形の見分け(空行・`#` で始まる行・注釈 `/* … */`〔複数行の中も含む〕・引用符の外の ` ## …` を除き、右端の空白を除いて見る):
+形の見分け(空行・`#` で始まる行・注釈 `/* … */`〔複数行の中も含む。始まりの `/*` は行頭か空白の後ろだけ〕・引用符の外の ` ## …` を除き、右端の空白を除いて見る):
 - `{` で終わる行があり、`set `・`deactivate ` で始まる行が無ければ brace
 - `set `・`deactivate ` で始まる行があり、`{` で終わる行が無ければ set
 - 両方あれば JunosStructureError("mixed")。行番号は、後に出た形の最初の行
@@ -37,8 +37,8 @@ from driftpilot.config_parser.flat_tree import _ATTACH_ORDER, DuplicateLine, Fla
 from driftpilot.config_parser.junos_set_tree import KIND_DEACTIVATE, KIND_SET, read_set_lines
 from driftpilot.config_parser.junos_set_tree import TREE_VERSION as SET_TREE_VERSION
 
-# 見分けの規則・木の作り方と、上の 2 つの版をまとめた版(`brace-tree-v3` + `junos-set-tree-v2` + 規則 → この版)
-TREE_VERSION = "junos-tree-v4"
+# 見分けの規則・木の作り方と、上の 2 つの版をまとめた版(`brace-tree-v4` + `junos-set-tree-v3` + 規則 → この版)
+TREE_VERSION = "junos-tree-v5"
 # まとめた元の版(テストが固定して、変えたときに気づけるようにする)
 COMPOSED_OF = (BRACE_TREE_VERSION, SET_TREE_VERSION)
 
@@ -111,7 +111,7 @@ def _shape_text(line: str, state: dict[str, bool]) -> str:
             quoted = True
             out.append(ch)
             index += 1
-        elif line.startswith("/*", index):
+        elif line.startswith("/*", index) and (not out or out[-1].isspace()):
             state["comment"] = True
             out.append(" ")
             index += 2

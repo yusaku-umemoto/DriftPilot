@@ -84,6 +84,7 @@ GUI_WEB_FILES = (
     "static/js/compare.js",
     "static/js/ai_view.js",
     "static/js/ai_pane.js",
+    "static/js/attachments_view.js",  # AI の面の添付の一覧と、送る前の確認の添付の欄の描き方(REQ-412)
     "static/js/log_view.js",  # 「ログを見る」の窓の動き(ADR-0248 決定2 / REQ-377)
     "static/js/log_ask.js",  # 「ログを見る」の窓の AI の欄(ADR-0251 決定3 / REQ-382)
     "static/js/answer_view.js",
@@ -99,6 +100,7 @@ GUI_WEB_FILES = (
     "static/js/column_filter.js",  # 結果の表の列の絞り込みの値の一覧の窓(REQ-391)
     "static/js/find_bar.js",  # 比較の窓の「探す」の行と、ログビューアーの探すのキー(REQ-396)
     "static/js/raw_view.js",  # 単純比較の表の、見えている行だけを作る部品(ADR-0272)
+    "static/js/structured_list.js",  # 構造化比較のタブの一覧と詳細(REQ-409 / ADR-0274)
     "static/js/marks.js",
     "static/js/raw_options.js",
     "static/js/raw_rule_text.js",

@@ -2636,6 +2636,21 @@ def llm_choices(
     return ProfileChoices(ids, tuple(p.name for p in profiles.profiles), ids.index(profiles.active))
 
 
+def active_api_format(
+    *, env: Mapping[str, str] | None = None, platform: str | None = None, home: Path | None = None
+) -> str | None:
+    """使用中の AI プロファイルの送り先の形(api_format の名前)だけ。ファイルが無ければ chat-completions、読めなければ None。
+
+    API キーは読まない(OS の保管庫を呼ばない)。添付の一覧が、各件を今の送り先に送れるかを描くたびに使う(REQ-412)。
+    読むだけで、ファイルを作らない。
+    """
+    try:
+        profiles = load_profiles(profiles_path(platform=platform, env=env, home=home))
+        return CHAT_COMPLETIONS if profiles is None else profiles.active_profile.api_format
+    except SettingsError:
+        return None
+
+
 def prompt_choices(
     *, env: Mapping[str, str] | None = None, platform: str | None = None, home: Path | None = None
 ) -> ProfileChoices:

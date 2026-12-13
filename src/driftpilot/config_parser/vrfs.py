@@ -30,6 +30,9 @@ _OWNED: tuple[str, ...] = ("rd", "address-family", "vni", "description", "ip rou
 _SEPARATOR = " > "
 _COMMON_SCOPE = "vrf"
 _BLOCK_SCOPE = "vrf block"
+# IOS-XR の `vrf <名前>` の中の子を持つ行の中(_BLOCK_SCOPE より先に試す)と、`import route-target`・`export route-target` の中
+_XR_BLOCK_SCOPE = "vrf xr block"
+_XR_RT_SCOPE = "vrf xr rt"
 
 
 @dataclass
@@ -40,6 +43,10 @@ class _Ctx:
     has_children: bool = False
     # 見出しの次の段からその行までの行の文字列
     path: list[str] = field(default_factory=list)
+    # IOS-XR と見立てた config か(最上位の `vrf <名前>` を読む)
+    iosxr: bool = False
+    # 今読んでいる見出しが IOS-XR の `vrf <名前>` か(中の `import route-target`・`export route-target` を読む)
+    xr_block: bool = False
 
 
 def _add(values: list[str], text: str) -> None:
@@ -54,6 +61,27 @@ def _definition(m: re.Match[str], ctx: _Ctx) -> bool:
         return False
     ctx.current = new_vrf(m["name"])
     ctx.vrfs[m["name"]] = ctx.current
+    return True
+
+
+def _xr_definition(m: re.Match[str], ctx: _Ctx) -> bool:
+    """IOS-XR の最上位の `vrf <名前>`。XR と見立てた config だけ読む(AOS-CX などの同じ形の見出しは今のまま未解釈)。"""
+    if not ctx.iosxr or has_secret(m.string):
+        return False
+    return _definition(m, ctx)
+
+
+def _xr_route_target_heading(m: re.Match[str], ctx: _Ctx) -> bool:
+    """IOS-XR の `import route-target`・`export route-target`。子を持つときだけ解釈済みにする(中の行は呼び出し側が読む)。"""
+    return ctx.has_children and not has_secret(*ctx.path)
+
+
+def _xr_route_target(m: re.Match[str], ctx: _Ctx) -> bool:
+    """`import route-target` の中の値を、`<道すじ> > import <値>` にして route_targets に足す(`route-target import <値>` と同じ形)。"""
+    if ctx.has_children or has_secret(*ctx.path):
+        return False
+    direction = ctx.path[-2].split()[0]
+    _add(ctx.current["route_targets"], _SEPARATOR.join([*ctx.path[:-2], f"{direction} {' '.join(m.string.split())}"]))
     return True
 
 
@@ -152,6 +180,41 @@ PATTERNS: tuple[Pattern, ...] = (
             "unicast 以外(multicast など)の形は、その中の行も含めて読まない(未解釈)"
         ),
     ),
+    # IOS-XR の最上位の `vrf <名前>`(XR と見立てた config だけ)
+    Pattern(
+        "vrfs.xr", "top", r"vrf (?P<name>\S+)", "vrfs[name]", "vrf RED", _xr_definition,
+        note=(
+            "手続き。IOS-XR と見立てた config(閉じの語の塊・`!! IOS XR Configuration`・XR の名前のインターフェース。ADR-0211 決定3)"
+            "だけ読む。見立てない config の同じ形の見出し(AOS-CX など)は今のとおり未解釈。"
+            "同じ名前が二度目に現れたら読まない。語のどれかが password・secret・key の見出しは未解釈"
+        ),
+    ),
+    Pattern(
+        "vrfs.xr_address_family", "vrf xr", r"address-family (?P<family>ipv4|ipv6) unicast", "address_families",
+        "address-family ipv4 unicast", _address_family,
+        note=(
+            "手続き。address-family の見出し行だけを出現順に address_families に足す。中の行は vrfs.xr_route_target_heading・"
+            "vrfs.block.option が読む。unicast 以外(multicast・flowspec)の形は、その中の行も含めて読まない(未解釈)"
+        ),
+    ),
+    Pattern(
+        "vrfs.xr_route_target_heading", _XR_BLOCK_SCOPE, r"(?:import|export) route-target", "route_targets",
+        "import route-target", _xr_route_target_heading,
+        note=(
+            "手続き。IOS-XR の `vrf <名前>`(vrfs.xr)の中の、子を持つ `import route-target`・`export route-target`。"
+            "解釈済みにするだけで、中の行を vrfs.xr_route_target で読む。子を持たない行は未解釈。"
+            "vrfs.block.option より先に試す"
+        ),
+    ),
+    Pattern(
+        "vrfs.xr_route_target", _XR_RT_SCOPE, r"\S+(?: stitching)?", "route_targets", "64500:1", _xr_route_target,
+        note=(
+            "手続き。`import route-target`・`export route-target` の中の値(後ろの `stitching` も)を、見出しの次の段からの道すじに"
+            "続けて `<道すじ> > import <値>`・`<道すじ> > export <値>` にし、route_targets の集合に足す"
+            "(例 `address-family ipv4 unicast > import 64500:1`。IOS の `route-target import <値>` と同じ形)。"
+            "ほかの形(語が多い行)と子を持つ行は未解釈。" + _SECRET_NOTE
+        ),
+    ),
     # REQ-86。見出しの種類ごとの表(上)に当たらなかった直下の行を読む共通の表
     Pattern(
         "vrfs.description", _COMMON_SCOPE, r"description (?P<text>.+)", "description", "description management network",
@@ -200,9 +263,13 @@ PATTERNS: tuple[Pattern, ...] = (
 )
 
 # 見出しのパターン ID → 子行を最初に試す scope。無い見出し(vrf instance)は共通の表だけで読む
-_CHILD_SCOPES = {"vrfs.definition": "vrf definition", "vrfs.ip_vrf": "ip vrf", "vrfs.context": "vrf context"}
+_CHILD_SCOPES = {
+    "vrfs.definition": "vrf definition", "vrfs.ip_vrf": "ip vrf", "vrfs.context": "vrf context", "vrfs.xr": "vrf xr",
+}
 # 子を持つときに中を読むパターン
-_READS_INSIDE = frozenset({"vrfs.address_family", "vrfs.context_address_family", "vrfs.option", "vrfs.block.option"})
+_READS_INSIDE = frozenset({
+    "vrfs.address_family", "vrfs.context_address_family", "vrfs.xr_address_family", "vrfs.option", "vrfs.block.option",
+})
 
 
 def _read_block(node: HConfigChild, prefix: list[str], ctx: _Ctx, interpreted: InterpretedLines) -> None:
@@ -210,23 +277,38 @@ def _read_block(node: HConfigChild, prefix: list[str], ctx: _Ctx, interpreted: I
     for child in node.children:
         ctx.path = [*prefix, child.text]
         ctx.has_children = bool(child.children)
-        pattern = apply_first(PATTERNS, _BLOCK_SCOPE, child.text, ctx)
+        pattern = apply_first(PATTERNS, _XR_BLOCK_SCOPE, child.text, ctx) if ctx.xr_block else None
+        if pattern is None:
+            pattern = apply_first(PATTERNS, _BLOCK_SCOPE, child.text, ctx)
         if pattern is None:
             continue
         interpreted.mark(child, pattern.id)
-        if child.children and pattern.id in _READS_INSIDE:
+        if pattern.id == "vrfs.xr_route_target_heading":
+            _read_xr_route_targets(child, ctx.path, ctx, interpreted)
+        elif child.children and pattern.id in _READS_INSIDE:
             _read_block(child, ctx.path, ctx, interpreted)
 
 
-def extract_vrfs(tree: HConfig, interpreted: InterpretedLines) -> dict[str, Vrf]:
-    """VRF の見出し行から、名前をキーにした Vrf の辞書を返す。"""
-    ctx = _Ctx({})
+def _read_xr_route_targets(node: HConfigChild, prefix: list[str], ctx: _Ctx, interpreted: InterpretedLines) -> None:
+    """IOS-XR の `import route-target`・`export route-target` の中の値を読む。"""
+    for child in node.children:
+        ctx.path = [*prefix, child.text]
+        ctx.has_children = bool(child.children)
+        pattern = apply_first(PATTERNS, _XR_RT_SCOPE, child.text, ctx)
+        if pattern is not None:
+            interpreted.mark(child, pattern.id)
+
+
+def extract_vrfs(tree: HConfig, interpreted: InterpretedLines, iosxr: bool = False) -> dict[str, Vrf]:
+    """VRF の見出し行から、名前をキーにした Vrf の辞書を返す。iosxr は、IOS-XR と見立てた config か(最上位の `vrf <名前>` を読む)。"""
+    ctx = _Ctx({}, iosxr=iosxr)
     for block in tree.children:
         heading = apply_first(PATTERNS, "top", block.text, ctx)
         if heading is None:
             continue
         interpreted.mark(block, heading.id)
         scope = _CHILD_SCOPES.get(heading.id)
+        ctx.xr_block = heading.id == "vrfs.xr"
         for line in block.children:
             ctx.path = [line.text]
             ctx.has_children = bool(line.children)

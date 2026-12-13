@@ -10,6 +10,7 @@
 
 config 全文は既定では送らない。打ち切りは伏せる処理の前の件数で判定し、先頭から上限の件数までを使う。
 すべての行は masking.Masker の3段の判定を通る(文脈の行と見出しも)。送らなかった行は Unsent に件数と形だけを残す。
+行の差分・文脈の行・全文で、正規化ルールが直した行は、直す前の行でも判定する(ADR-0281 決定2。_judge_rewritten)。
 
 変更後の全文(ADR-0158。利用者が「差分＋全文を送る」を選んだときだけ): include_after_text が真なら、差分の本文を作った後に、
 同じ masker・_Sides・_Recorder で変更後の全部の行を _raw_line(context=True) に通す(判定は新しく書かない)。
@@ -25,8 +26,9 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from driftpilot import i18n
-from driftpilot.config_parser.gaia import first_not_plain, joined_line
+from driftpilot.config_parser.gaia import first_not_plain, joined_line, scope_side_not_plain
 from driftpilot.config_parser.platforms import FLAT_PLATFORMS
+from driftpilot.config_parser.type_words import is_sendable_type_word
 from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
 from driftpilot.diff_engine.raw import RawOptionsRecord
 from driftpilot.diff_engine.secret_values import CATEGORY as SECRET_VALUES
@@ -35,15 +37,21 @@ from driftpilot.llm_analyzer import fields
 from driftpilot.llm_analyzer.mask_patterns import masking_fingerprint, secret_show_command
 from driftpilot.llm_analyzer.masking import (
     PEM_BEGIN,
+    UNSEEN_SHAPE,
     WRAPPED_SHAPE,
+    LineJudgement,
     Masker,
+    PlainMasker,
     ancestors_by_indent,
     block_index,
+    has_unseen_char,
     normalize_words,
     pem_blocks,
     pem_start_shape,
     scope_label,
+    unsent_shape,
 )
+from driftpilot.llm_analyzer.rewrite_check import masked_values, rewrite_reveals_secret  # noqa: F401 - masked_values は REQ-417 のテストが読む
 from driftpilot.llm_analyzer.types import LlmSource, Unsent, UnsentKind, UnsentShape
 from driftpilot.llm_constants import DEFAULT_MAX_FULL_TEXT_CHARS
 
@@ -235,11 +243,22 @@ class _Sides:
             for position, start in index.items():
                 for texts in (self.source[side], self.lines[side]):
                     if position < len(texts):
-                        self.pem_text.setdefault(texts[position].strip(), (side, start))
+                        self.pem_text.setdefault(_block_text(texts[position]), (side, start))
 
     def ancestors_at(self, side: str, index: int) -> tuple[str, ...]:
         found = self.ancestors[side]
         return found[index] if index < len(found) else ()
+
+    def before_rules(self, side: str, index: int) -> str | None:
+        """ルールで直した行なら、直す前の行(同じ位置の正規化前の行)。直していない行・直す前の行が無い位置は None。
+
+        ルールは 1 行ずつ当てるので、直す前と後の行の数は同じ(core.compare._analysis_inputs。ADR-0281 決定2)。
+        """
+        source = self.source[side]
+        if index >= len(source):
+            return None
+        original = source[index]
+        return original if original != self.lines[side][index] else None
 
     def block_length(self, side: str, start: int) -> int:
         return sum(1 for s in self.blocks[side].values() if s == start)
@@ -267,6 +286,12 @@ def _dump(value: Any) -> str:
 # --- 構造化差分(基準1) ---
 
 
+def _block_text(text: str) -> str:
+    """ブロックの行を文字で引くときの鍵。空白の並びを 1 つに詰める(読み方が語の間の空白を詰めて持つ行も、表の行のように
+    空白を 2 つ以上並べた元の行に当てるため。伏せる側に倒れるだけ)。"""
+    return " ".join(text.split())
+
+
 def _block_hit(text: str, sides: _Sides, *, partial: bool = False) -> tuple[str, int] | None:
     """text がブロック(PEM・割れた秘密の行のかたまり)の中の行なら、そのブロックの (側, 開始位置)。
 
@@ -275,7 +300,7 @@ def _block_hit(text: str, sides: _Sides, *, partial: bool = False) -> tuple[str,
     ADR-0209、REQ-292)は、元の行と文字列が同じにならないため。伏せる側に倒れるだけなので、同じ語の並びが
     ブロックの行にあれば当てる。
     """
-    hit = sides.pem_text.get(text.strip())
+    hit = sides.pem_text.get(_block_text(text))
     if hit is not None or not partial:
         return hit
     words = " ".join(text.split())
@@ -330,8 +355,13 @@ def joined_line_unsent(
     judged = first_not_plain(masker, text, ancestors)
     if judged is None:
         return False
-    # 「伏せる」の判定には形が無い。空の形を記録しないよう、つないだ 1 行の判定の形、それも無ければ場所だけの形にする(値を含まない)
-    shape = judged.shape or masker.judge_alone(joined_line(ancestors, text), ()).shape or f"[{scope_label(ancestors)}] …"
+    if scope_side_not_plain(masker, ancestors):
+        # 秘密を示す語がスコープの名前の側にあるときは、残りのどの語が値か分からないので、場所だけの形にする
+        # (残りだけの判定の形は、残りの中の最初の秘密の語より前の語をそのまま持つ。`auth-pass-phrase <値> authentication-protocol …` の値が形に残る)
+        shape = f"[{scope_label(ancestors)}] …"
+    else:
+        # 「伏せる」の判定には形が無い。空の形を記録しないよう、つないだ 1 行の判定の形、それも無ければ場所だけの形にする(値を含まない)
+        shape = judged.shape or masker.judge_alone(joined_line(ancestors, text), ()).shape or f"[{scope_label(ancestors)}] …"
     rec.line(shape)
     return True
 
@@ -345,20 +375,32 @@ def _judge_line(
         return _DROP
     judged = masker.judge(text, ancestors)
     if judged.text is None:
-        rec.line(judged.shape or "")
+        rec.line(_shape_outside_blocks(judged.shape or "", ancestors, sides))
         return _DROP
     return judged.text
 
 
+def _shape_outside_blocks(shape: str, ancestors: Sequence[str], sides: _Sides) -> str:
+    """形の場所(一番外側の祖先の先頭の語)がブロックの中の行から来ているなら、場所を top にした形。
+
+    読み方が、秘密の列のある表の本体の行(先頭の語がコミュニティ名など)を、後ろの字下げした行の祖先にすることがある。
+    送らないと決めた行の語を、形の場所に出さない(2026-12-12 のコーパスの調べの J-2)。
+    """
+    if not ancestors or _block_text(ancestors[0]) not in sides.pem_text:
+        return shape
+    label = f"[{scope_label(ancestors)}] "
+    return f"[{scope_label(())}] {shape.removeprefix(label)}" if shape.startswith(label) else shape
+
+
 def _judge_parent(parent: str, ancestors: Sequence[str], masker: Masker, sides: _Sides, rec: _Recorder) -> str | None:
     """見出しに出す祖先の行の判定。ブロックの中の行は送らない(送らないと決めた行を見出しで送る側に戻さない)。"""
-    hit = sides.pem_text.get(parent.strip())
+    hit = sides.pem_text.get(_block_text(parent))
     if hit is not None:
         sides.record_block(hit, rec, context=True)
         return None
     judged = masker.judge(parent, ancestors)
     if judged.text is None:
-        rec.line(judged.shape or "", context=True)
+        rec.line(_shape_outside_blocks(judged.shape or "", ancestors, sides), context=True)
         return None
     return judged.text
 
@@ -377,9 +419,50 @@ def _judge_field(
     return _DROP
 
 
+_PATH_SEPARATOR = " > "  # 読み方(config_parser)が、ブロックの中の行を道すじ 1 つの文字列にするときの区切り
+
+
+def _hidden_head_secret(value: str, path: str, ancestors: tuple[str, ...], masker: Masker, rec: _Recorder) -> bool:
+    """値の全体は「そのまま送る」でも、元の行の頭から見れば秘密の行なら、記録して True(2026-12-11 の安全点検)。
+
+    行の頭の形(GATE_HEADS)・形の一覧(UNSENT_FORMS)は行の頭から当てる。読み方が値を道すじ(`<親> > <子> > <行>`)にしたり、
+    頭の語を外したりすると、秘密語の無い秘密の行(`authentication mode hmac-sha-256 <値>` など)が当たらなくなる。
+    そこで、道すじの最後の行を前の段を祖先にして判定し、頭の語を外す項目(fields.LINE_HEAD_CHECKS)は語を付けた行でも判定する。
+    どれかが「そのまま送る」「送る(pass)」でなければ送らない。送る側に戻すことはしない(一方通行)。
+    """
+    candidates: list[tuple[str, tuple[str, ...]]] = []
+    if _PATH_SEPARATOR in value:
+        *parents, leaf = value.split(_PATH_SEPARATOR)
+        candidates.append((leaf, ancestors + tuple(p.strip() for p in parents)))
+    body = value[3:] if value.startswith("no ") else value
+    candidates += [(head + body, ancestors) for head in fields.line_head_checks(path)]
+    for line, scope in candidates:
+        judged = masker.judge(line, scope)
+        if judged.decision not in ("plain", "pass"):
+            rec.line(judged.shape or f"[{scope_label(scope)}] …")
+            return True
+    return False
+
+
 # 行として判定しない(伏せる表を通さない)が、元の行がブロック(折り返した秘密の行のかたまりなど)の中なら送らない項目。
 # NEC IX の `ip filter <ACL 名> <番号> in|out` の行(ADR-0209 決定6、REQ-292)も、ここに入る
 _BLOCK_CHECKED_PATHS = frozenset({"interfaces.*.access_groups[]"})
+
+
+# 読み方が「型」として持つ項目(2026-12-12 のコーパスの調べ)。読み方は `username … password|secret` と `enable password|secret` の
+# 後ろが 2 語のとき、1 語目を型、2 語目を値にしていたため、ASA の `username <名前> password <値> encrypted|pbkdf2|nt-encrypted|mschap` と、
+# 空白のある平文のパスワード(`enable password <語1> <語2>`)は型の項目に値が入った。REQ-425 で読み方の側を直し、今は型の項目に
+# 型の語か None しか入らない(config_parser/type_words.py)。型は伏せない項目(fields.UNMASKED_FIELDS)なので、
+# 読み方の取りこぼしに備えた二重の守りとして、決まった型の語でない値は値の項目と同じ記号に伏せる。決まった型の語は今までどおり送る
+TYPE_WORD_FIELDS = frozenset({"global.users.*.secret_type", "global.enable_secret.type", "global.enable_password.type"})
+# REQ-425: 読み方の側(config_parser/global_.py)も、型の欄に型の語だけを入れるよう直した。ここの止めは二重の守りとして残す。
+# 型の語: 1〜2 桁の数字(IOS・NX-OS の 0・5・7・8・9 など)、方式の名前(Arista の sha512 など)、ASA の後ろの方式の語。
+# 語の一覧は config_parser.type_words が 1 か所で持つ
+
+
+def is_type_word(value: str) -> bool:
+    """型の項目の値が、決まった型の語か(1〜2 桁の数字か、方式の名前・ASA の後ろの方式の語。大文字・小文字は問わない)。"""
+    return is_sendable_type_word(value)
 
 
 def _key_in_block(key: str, sides: _Sides, rec: _Recorder) -> bool:
@@ -392,11 +475,48 @@ def _key_in_block(key: str, sides: _Sides, rec: _Recorder) -> bool:
     return True
 
 
+def _unseen(text: str) -> bool:
+    """見えない文字(ADR-0142 決定1)があるか。見分けは masking.has_unseen_char をそのまま使う。
+
+    ASCII の印字できる文字だけの値には見えない文字が無いので、文字の種類を 1 字ずつ見ずに偽を返す(速さのため。REQ-422 §2 の 6)。
+    """
+    return not (text.isascii() and text.isprintable()) and has_unseen_char(text)
+
+
+def _unseen_drop(rec: _Recorder) -> _Drop:
+    """見えない文字のある値・名前を送らないと記録する。形は `<見えない文字のある行>` だけで、値・項目の名前を残さない(ADR-0142 決定2)。"""
+    rec.line(f"[{scope_label(())}] {UNSEEN_SHAPE}")
+    return _DROP
+
+
+def unseen_target(diff: Diff, rec: _Recorder) -> bool:
+    """差分の対象の名前・項目の道すじ(見出しの `カテゴリ 対象 / 項目`)に見えない文字があれば、記録して True(REQ-422 §2 の 2)。
+
+    構造化比較の値・名前は行として判定しない所があるため、ここで見る(ADR-0142 の「どの入口から来ても止まる」。ADR-0281 追記の穴 7)。
+    """
+    texts = [str(diff["name"])] if diff["name"] else []
+    texts += [str(part) for part in diff["path"]]
+    if any(_unseen(text) for text in texts):
+        _unseen_drop(rec)
+        return True
+    return False
+
+
 def _mask_tree(value: Any, path: str, masker: Masker, sides: _Sides, rec: _Recorder) -> Any:
+    """構造化比較の値を送る形にする。送れない値は _DROP(辞書の中ならその辞書ごと、リストの要素ならその要素を外す)。
+
+    見えない文字(ADR-0142 決定1)のある文字列・辞書の鍵は送らない(REQ-422)。伏せずに送るとき(PlainMasker)も同じ。
+    行として判定する項目は判定(masker.judge)が見えない文字を見るので、ここでは重ねて見ない。
+    """
     if value is None:
         return None
     if path in fields.MASKED_FIELDS:
+        if isinstance(value, str) and _unseen(value):
+            return _unseen_drop(rec)
         return masker.mask_value(value)
+    if path in TYPE_WORD_FIELDS and isinstance(value, str) and not is_type_word(value):
+        # 型の語でない値(値が先に来る形・空白のある値の 1 語目)は、値の項目と同じに伏せる
+        return _unseen_drop(rec) if _unseen(value) else masker.mask_value(value)
     if path in _BLOCK_CHECKED_PATHS and isinstance(value, str):
         # ACL の名前を持つ行は行として判定しない(ADR-0018 決定2)ので、ブロックの行の中にあるかだけを見る
         hit = _block_hit(value, sides, partial=True)
@@ -405,10 +525,15 @@ def _mask_tree(value: Any, path: str, masker: Masker, sides: _Sides, rec: _Recor
             return _DROP
     ancestors = fields.line_ancestors(path)
     if ancestors is not None and isinstance(value, str):
-        return _judge_field(value, fields.line_prefix(path), ancestors, masker, sides, rec)
+        judged = _judge_field(value, fields.line_prefix(path), ancestors, masker, sides, rec)
+        if judged == value and _hidden_head_secret(value, path, ancestors, masker, rec):
+            return _DROP
+        return judged
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
+            if _unseen(str(key)):  # 鍵に見えない文字があれば、値が送れないときと同じく、その辞書ごと送らない
+                return _unseen_drop(rec)
             if path == "ipsec.blocks" and _key_in_block(str(key), sides, rec):
                 continue  # 塊の鍵の名前がブロックの行の中にあれば、その塊は送らない
             masked = _mask_tree(item, fields.child(path, str(key)), masker, sides, rec)
@@ -419,6 +544,8 @@ def _mask_tree(value: Any, path: str, masker: Masker, sides: _Sides, rec: _Recor
     if isinstance(value, (list, tuple)):
         items = [_mask_tree(item, f"{path}[]", masker, sides, rec) for item in value]
         return [item for item in items if item is not _DROP]
+    if isinstance(value, str) and _unseen(value):
+        return _unseen_drop(rec)
     return value
 
 
@@ -446,6 +573,8 @@ def _structured_line(diff: Diff, masker: Masker, sides: _Sides, rec: _Recorder, 
             judged = _judge_parent(parent, tuple(p.strip() for p in parents[:depth]), masker, sides, rec)
             shown.append(_M["omitted"] if judged is None else judged.strip())
         return f"[{op}] unparsed: {' > '.join([*shown, str(masked).strip()])}"
+    if unseen_target(diff, rec):
+        return None
     if diff["category"] == SECRET_VALUES:
         return _secret_value_line(diff, masker, sides, rec)
     if _name_in_block(diff, sides, rec):
@@ -600,12 +729,37 @@ def _runs(diffs: list[dict[str, Any]]) -> list[tuple[str, list[int]]]:
     return runs
 
 
+def _judge_rewritten(line: str, original: str, ancestors: tuple[str, ...], masker: Masker) -> LineJudgement:
+    """ルールで直した行(line)を、直す前の行(original)でも判定する(ADR-0281 決定2。REQ-417)。
+
+    直す前の行を同じ祖先で判定し(使い捨ての記号表)、「送らない」なら直した後の行も送らない(形は直す前の行の判定の形)。
+    それ以外は直した後の行を今までどおり判定し、rewrite_reveals_secret(REQ-419 の構造化比較の前の本文と同じ判定)が真なら
+    送らない(伏せた値が送る文か直した後の行に残る・値を取り出せない・伏せていた行が「そのまま送る」になる)。形は直す前の行の頭から秘密語までの形
+    (値を含めない)。偽なら今までどおりの判定を返す。
+    """
+    first = masker.judge_alone(original, ancestors)
+    if first.decision == "unsent":
+        return first
+    mark = len(masker.symbols)
+    judged = masker.judge(line, ancestors)
+    if not rewrite_reveals_secret(original, first, line, judged):
+        return judged
+    masker.symbols._truncate(mark)  # 送らない行の値で記号の番号を進めない(Masker の送らない行と同じ)
+    shape = f"[{scope_label(ancestors)}] {unsent_shape(' '.join(original.split()), frozenset(masker.secret_words))}"
+    return LineJudgement("unsent", None, first.pattern_id, shape)
+
+
 def _raw_line(side: str, index: int, masker: Masker, sides: _Sides, rec: _Recorder, *, context: bool) -> str | None:
     blocks = sides.blocks[side]
     if index in blocks:
         sides.record_block((side, blocks[index]), rec, context=context)
         return None
-    judged = masker.judge(sides.lines[side][index], sides.ancestors_at(side, index))
+    line, ancestors = sides.lines[side][index], sides.ancestors_at(side, index)
+    original = sides.before_rules(side, index)
+    if original is not None and not isinstance(masker, PlainMasker):  # 伏せずに送るときは今のまま(ADR-0270)
+        judged = _judge_rewritten(line, original, ancestors, masker)
+    else:
+        judged = masker.judge(line, ancestors)
     if judged.text is None:
         rec.line(judged.shape or "", context=context)
         return None
@@ -1199,6 +1353,13 @@ class FactMasker:
             dropped = len(value) - len(masked)
             return FactValue(bool(masked), masked if masked else None, dropped)
         return FactValue(True, masked, 0)
+
+    def path_unseen(self, parts: Sequence[Any]) -> bool:
+        """葉の道すじ(辞書の鍵・欄の名前)に見えない文字があれば、記録して True(unseen_target と同じ決まり。REQ-422)。"""
+        if any(isinstance(part, str) and _unseen(part) for part in parts):
+            _unseen_drop(self._rec)
+            return True
+        return False
 
     def name_in_block(self, name: str) -> bool:
         """名前(ACL の名前・ipsec の塊の鍵の最後の語)がブロックの行の中にあれば、記録して True(_name_in_block と同じ判定)。"""

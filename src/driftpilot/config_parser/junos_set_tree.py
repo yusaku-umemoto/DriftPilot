@@ -8,14 +8,17 @@
 - 空行と、最初の空白でない字が `#` の行は飛ばす。`set `・`deactivate `・`protect `・`annotate ` のどれでも始まらない行は、
   種類 `other`(テキストは行全体。写しで未解釈に残る)にする。後ろに語が無い `set`・`deactivate` も同じ
 - 後ろを語に分ける。引用符は `"` だけで、引用符の中は 1 語(引用符は語に残す)。`\\"` では閉じない。行の終わりまでに閉じなければ
-  JunosSetStructureError("quote")。引用符の外の ` ## …`(行末まで)は落とす。語が `[` か `]` だけなら JunosSetStructureError("list")
+  JunosSetStructureError("quote")。引用符の外の ` ## …`(行末まで)は落とす
+- 行の終わりの `[ a b ]`(語が `[` だけ・`]` だけ。機器に流し込む形。`display set` の出力には出ない)は、前の語と各要素の組にした行に展開する
+  (要素の昇順。行番号は元の行。brace の `[ a b ]` と同じ文になる)。`[` の前に語が無い・`]` が最後の語でない・要素が無い・
+  `[` か `]` が 2 つ以上ある行は JunosSetStructureError("list")
 - `protect`・`annotate` は木に入れない(語に分けて、閉じない引用符と `[ ]` だけを確かめる)
 """
 
 from driftpilot import i18n
 
 # 組み立ての規則の版。行の読み方を変えたら上げる
-TREE_VERSION = "junos-set-tree-v2"
+TREE_VERSION = "junos-set-tree-v3"
 
 KIND_SET = "set"
 KIND_DEACTIVATE = "deactivate"
@@ -42,12 +45,12 @@ class JunosSetStructureError(ValueError):
 _STRUCTURE_JA = {
     "head": "config の {line} 行目: ",
     "quote": "引用符が行の終わりまでに閉じていません",
-    "list": "set の行に [ や ] だけの語があります(set の形では [ ] は 1 つずつの set に展開されているはずです)",
+    "list": "set の行の [ ] を読めません([ a b ] は行の終わりに 1 つだけ書けます。前に語が要ります)",
 }
 _STRUCTURE_EN = {
     "head": "config, line {line}: ",
     "quote": "a quotation mark is not closed by the end of the line",
-    "list": "a set line has a word that is only [ or ] (in the set form, [ ] is expanded to one set per element)",
+    "list": "the [ ] in a set line cannot be read (one [ a b ] may be written at the end of the line, after at least one word)",
 }
 _STRUCTURE = i18n.choose(_STRUCTURE_JA, _STRUCTURE_EN)
 
@@ -86,9 +89,21 @@ def _split_words(text: str, line_no: int) -> list[str]:
     return words
 
 
+def _expand_list(words: list[str], line_no: int) -> list[list[str]]:
+    """行の終わりの `[ a b ]` を、前の語と各要素の組に展開する(要素の昇順)。`[`・`]` だけの語が無ければ、そのまま 1 つ。"""
+    if "[" not in words and "]" not in words:
+        return [words]
+    start = words.index("[") if "[" in words else -1
+    elements = words[start + 1 : -1]
+    if start < 1 or words[-1] != "]" or not elements or "[" in elements or "]" in elements:
+        raise JunosSetStructureError("list", line_no)
+    return [[*words[:start], element] for element in sorted(elements)]
+
+
 def read_set_lines(text: str) -> list[tuple[int, str, list[str], str]]:
     """set の形の config を行ごとに読む。(行番号, 種類, 語の並び, 行のテキスト)の並びを出た順に返す。木は組まない。
 
+    行の終わりの `[ a b ]` は要素ごとの行に展開して返す(同じ行番号が続く)。
     種類は `set`・`deactivate`・`other`(`set`・`deactivate`・`protect`・`annotate` のどれでも始まらない行と、後ろに語が無い行。
     語の並びは空で、テキストは行全体)。`protect`・`annotate` は返さない。空行と `#` で始まる行は飛ばす。
     """
@@ -103,10 +118,10 @@ def read_set_lines(text: str) -> list[tuple[int, str, list[str], str]]:
             continue
         keyword = parts[0]
         words = _split_words(parts[1], line_no)
-        if any(word in ("[", "]") for word in words):
-            raise JunosSetStructureError("list", line_no)
         if not words:
             found.append((line_no, KIND_OTHER, [], line))
-        elif keyword in (KIND_SET, KIND_DEACTIVATE):
-            found.append((line_no, keyword, words, line))
+            continue
+        for expanded in _expand_list(words, line_no):
+            if keyword in (KIND_SET, KIND_DEACTIVATE):
+                found.append((line_no, keyword, expanded, line))
     return found

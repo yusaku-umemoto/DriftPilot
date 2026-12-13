@@ -46,6 +46,15 @@ class AiPaneApi(Api):
         """「定型の質問で解析」(比較の窓の send_llm と同じ。確かめと送信前の確認も同じ。空でない文を渡すと送らない)。"""
         return self._with_form(self._compare._send_llm, instruction)
 
+    def prompt_text(self) -> dict[str, Any]:
+        """「定型の質問を入れる」(比較の窓の prompt_text と同じ。本文を返すだけで送らない。読むだけなので、もう一方の窓へ知らせない。REQ-410)。"""
+        compare = self._compare
+        return compare._call_as(PANE_AI, compare._prompt_text, compare._form_copy())
+
+    def send_prompt(self, text: Any) -> dict[str, Any]:
+        """欄の文に {{diff}} があるときの送信(比較の窓の send_prompt と同じ。確かめと送信前の確認も同じ。REQ-410)。"""
+        return self._with_form(self._compare._send_prompt, text)
+
     def ask_shown(self, question: Any) -> dict[str, Any]:
         """「表示中の差分に質問」(比較の窓の ask_shown と同じ。今表示している差分は比較の窓の画面が知らせた値を使う。REQ-312)。"""
         return self._with_form(self._compare._ask_shown, question)
@@ -69,6 +78,14 @@ class AiPaneApi(Api):
         number は答えた確認の番号(view.preview.id。比較の窓と同じく、待っている確認と違えば送らない)。
         """
         return self._with_form(self._compare._answer_preview, yes, instructions, number)
+
+    def attach_files(self) -> dict[str, Any]:
+        """「添付…」(比較の窓の attach_files と同じ。AI の窓のファイルのダイアログで複数を選ぶ。REQ-412)。一覧は比較の窓と同じ 1 つ。"""
+        return self._with_form(self._compare._attach_files)
+
+    def remove_attachment(self, attachment_id: Any) -> dict[str, Any]:
+        """添付の一覧の × で 1 件外す(比較の窓の remove_attachment と同じ。どちらの窓で外しても両方から消える。REQ-412)。"""
+        return self._with_form(self._compare._remove_attachment, attachment_id)
 
     def cancel(self) -> dict[str, Any]:
         """「中止」(比較の窓と同じ。送った要求は止められないので、届いた答えを捨てる)。"""

@@ -1835,6 +1835,13 @@ PATTERNS: tuple[Pattern, ...] = (
         "channel_group", "channel-group 1 mode active", _channel_group,
     ),
     Pattern(
+        "interfaces.bundle_id", "interface", r"bundle id (?P<id>\d+) mode (?P<mode>\S+)",
+        "channel_group", "bundle id 10 mode active", _channel_group,
+        note="IOS-XR の Bundle-Ether のメンバー。`channel-group <数> mode <語>` と同じく channel_group を "
+        "`{id: 数, mode: 語}` にする(mode は active・passive・on・inherit などの原文)。2回あれば後の行。"
+        "mode の無い `bundle id <数>` と、`bundle minimum-active …` などほかの bundle の行は未解釈",
+    ),
+    Pattern(
         "interfaces.channel_group_auto", "interface", r"channel-group auto", "channel_group_auto",
         "channel-group auto", _channel_group_auto,
         note="True にする(ADR-0111 決定4)。2回あれば後の行。後ろに語が続く形と、子を持つ行は未解釈",

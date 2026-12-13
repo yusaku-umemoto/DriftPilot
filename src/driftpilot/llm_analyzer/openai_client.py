@@ -22,11 +22,12 @@ wire(REQ-100 §4)の上限・thinking は extra_body、問い合わせの値は 
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from driftpilot import i18n
 from driftpilot.llm_analyzer import api_error
+from driftpilot.llm_analyzer.attachment_wire import chat_content, responses_input
 from driftpilot.llm_analyzer.client import LLMClientUnavailable, LLMConnectionError, LLMError, LLMResponseError
 from driftpilot.llm_analyzer.http_json import DeltaRecord, ask_stream_with_retries, ask_with_retries, is_allowed_url
 from driftpilot.llm_analyzer.wire import (
@@ -43,8 +44,14 @@ from driftpilot.llm_analyzer.wire import (
 )
 
 # 利用者に見える文(日本語・英語。REQ-258)
-_TEXTS_JA = {"not_installed": "openai が入っていません(pip install 'driftpilot[llm]')"}
-_TEXTS_EN = {"not_installed": "openai is not installed (pip install 'driftpilot[llm]')"}
+_TEXTS_JA = {
+    "not_installed": "openai が入っていません(pip install 'driftpilot[llm]')",
+    "no_redirect_guard": "入っている openai では、リダイレクトを断る設定ができないため送りません(pip install -U 'driftpilot[llm]')",
+}
+_TEXTS_EN = {
+    "not_installed": "openai is not installed (pip install 'driftpilot[llm]')",
+    "no_redirect_guard": "Not sending: the installed openai cannot be told to refuse redirects (pip install -U 'driftpilot[llm]')",
+}
 _T = i18n.choose(_TEXTS_JA, _TEXTS_EN)
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -130,11 +137,12 @@ class OpenAICompatibleClient:
         if http_client is None:
             # SDK の既定はリダイレクトについていく。キーを別の送り先に渡さないよう、ついていかないクライアントを渡す
             # (ほかの接続の http_json.NoRedirect と同じ。3xx は SDK の APIStatusError → LLMResponseError)
+            # 作る口が無い版では、黙って SDK の既定(ついていく)に落とさず、送らない(2026-12-11 の安全点検)
             default_client = getattr(openai, "DefaultHttpxClient", None)
-            if default_client is not None:
-                http_client = default_client(follow_redirects=False)
-        if http_client is not None:  # テストで通信を差し替えるときは、渡されたものを使う
-            kwargs["http_client"] = http_client
+            if default_client is None:
+                raise LLMClientUnavailable(_T["no_redirect_guard"])
+            http_client = default_client(follow_redirects=False)
+        kwargs["http_client"] = http_client  # テストで通信を差し替えるときは、渡されたものを使う
         self._client = openai.OpenAI(**kwargs)
 
     def _check(self) -> None:
@@ -149,10 +157,12 @@ class OpenAICompatibleClient:
     def __repr__(self) -> str:  # キーを表示しない
         return f"{type(self).__name__}(model={self._model!r})"
 
-    def _create(self, prompt: str, *, stream: bool = False) -> Any:
+    def _create(self, prompt: str, *, stream: bool = False, files: Sequence[Any] = ()) -> Any:
         more: dict[str, Any] = {"stream": True} if stream else {}
+        # 添付があるときだけ、content を image_url・file(PDF)+ テキストにする(無いときの本文は今のまま)
+        content: Any = chat_content(files, prompt) if files else prompt
         return self._client.chat.completions.create(
-            model=self._model, messages=[{"role": "user", "content": prompt}], **self._options, **more
+            model=self._model, messages=[{"role": "user", "content": content}], **self._options, **more
         )
 
     def _read_event(self, data: Any) -> tuple[str, str | None]:
@@ -172,7 +182,7 @@ class OpenAICompatibleClient:
             return LLMResponseError(status, api_error=api_error.from_json(body, headers, api_key=self._api_key))
         return LLMResponseError()
 
-    def _send_once(self, prompt: str) -> str | LLMError:
+    def _send_once(self, prompt: str, files: Sequence[Any] = ()) -> str | LLMError:
         """1回だけ送る。例外は送出せず返す(再試行は ask_with_retries が決める)。"""
         openai = self._openai
         kind: str | None = None
@@ -181,7 +191,7 @@ class OpenAICompatibleClient:
         headers: Any = None
         response: Any = None
         try:
-            response = self._create(prompt)
+            response = self._create(prompt, files=files) if files else self._create(prompt)
         except openai.APIConnectionError:  # タイムアウト(APITimeoutError)を含む
             kind = "connection"
         except openai.APIStatusError as exc:
@@ -198,7 +208,11 @@ class OpenAICompatibleClient:
             return exc.with_traceback(None)
 
     def _stream_once(
-        self, prompt: str, on_delta: Callable[[str], None], on_thinking: Callable[[str], None] | None = None
+        self,
+        prompt: str,
+        on_delta: Callable[[str], None],
+        on_thinking: Callable[[str], None] | None = None,
+        files: Sequence[Any] = (),
     ) -> str | LLMError:
         """stream=True で1回だけ送る。例外は送出せず返す(StreamStopped だけはそのまま外へ出す。with で接続を閉じる)。
 
@@ -213,7 +227,7 @@ class OpenAICompatibleClient:
         body: Any = None
         headers: Any = None
         try:
-            with self._create(prompt, stream=True) as stream:
+            with (self._create(prompt, stream=True, files=files) if files else self._create(prompt, stream=True)) as stream:
                 for chunk in stream:
                     data = _plain(chunk)
                     if on_thinking is not None:
@@ -250,7 +264,12 @@ class OpenAICompatibleClient:
         return answer
 
     def ask_stream(
-        self, prompt: str, on_delta: Callable[[str], None], *, on_thinking: Callable[[str], None] | None = None
+        self,
+        prompt: str,
+        on_delta: Callable[[str], None],
+        *,
+        on_thinking: Callable[[str], None] | None = None,
+        files: Sequence[Any] = (),
     ) -> str:
         """stream=True で呼び、届いた文字から on_delta に渡す(ADR-0157 決定3)。全部届いた印が無ければ例外。
 
@@ -258,13 +277,14 @@ class OpenAICompatibleClient:
         文字が届く前に STREAM_FALLBACK_STATUS_CODES が返ったら、流す指定が使えない接続先とみて ask を1回だけ呼ぶ。
         再試行は文字が届く前だけ、ask と同じ決まりで DriftPilot が繰り返す(ADR-0168 決定6)。
         考えの文字は on_thinking があるときだけ渡し、届いたら「届いた」に数える(ADR-0169 決定1・2)。送る値は変えない。
+        files(添付)があるときは、流すときも ask に戻すときも添付を持ったまま送る(ADR-0276 決定4)。
         """
         self._check()
         record = DeltaRecord(on_delta, on_thinking)
         thinking = record.think if on_thinking is not None else None
         return ask_stream_with_retries(
-            lambda: self._stream_once(prompt, record, thinking),
-            lambda: self.ask(prompt),
+            (lambda: self._stream_once(prompt, record, thinking, files)) if files else (lambda: self._stream_once(prompt, record, thinking)),
+            (lambda: self._ask(prompt, files)) if files else (lambda: self.ask(prompt)),
             self._max_retries,
             lambda seconds: _sleep(seconds),  # 呼ぶたびにモジュールから取る(テストが差し替える)
             lambda: record.received,
@@ -280,10 +300,20 @@ class OpenAICompatibleClient:
         return content
 
     def ask(self, prompt: str) -> str:
+        return self._ask(prompt, ())
+
+    # 添付(画像・PDF・responses は Word・Excel も)をファイルのまま渡せる(ADR-0276 決定4)。ask・ask_stream の呼び方は変えない
+    accepts_files = True
+
+    def ask_with_files(self, prompt: str, files: Sequence[Any]) -> str:
+        """添付と送る文を 1 つの user のメッセージにして送る。送れない種類は FilesNotAccepted。"""
+        return self._ask(prompt, files)
+
+    def _ask(self, prompt: str, files: Sequence[Any]) -> str:
         self._check()
         try:
             return ask_with_retries(
-                lambda: self._send_once(prompt),
+                (lambda: self._send_once(prompt, files)) if files else (lambda: self._send_once(prompt)),
                 self._max_retries,
                 lambda seconds: _sleep(seconds),  # 呼ぶたびにモジュールから取る(テストが差し替える)
             )
@@ -296,9 +326,11 @@ class OpenAIResponsesClient(OpenAICompatibleClient):
 
     _api_format = RESPONSES
 
-    def _create(self, prompt: str, *, stream: bool = False) -> Any:
+    def _create(self, prompt: str, *, stream: bool = False, files: Sequence[Any] = ()) -> Any:
         more: dict[str, Any] = {"stream": True} if stream else {}
-        return self._client.responses.create(model=self._model, input=prompt, **self._options, **more)
+        # 添付があるときだけ、input を input_image・input_file + input_text の 1 つの user のメッセージにする
+        value: Any = responses_input(files, prompt) if files else prompt
+        return self._client.responses.create(model=self._model, input=value, **self._options, **more)
 
     def _read_event(self, data: Any) -> tuple[str, str | None]:
         return responses_stream_event(data)

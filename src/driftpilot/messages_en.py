@@ -779,6 +779,8 @@ _LLM_REASON = {
     ),
     # Pair without an answer when all pairs were sent in one request in the compare window (ADR-0152 decision 7)
     "in_whole": "All pairs were sent together in one request. The answer is in the first pair's row",
+    # A send with attachments did not go through the confirmation before sending (ADR-0276 decision 5). Attachments are shown before they are sent
+    "attachments_unconfirmed": "Nothing was sent, because a send with attachments did not go through the confirmation before sending. Show the confirmation, then send",
 }
 # AI column of the pair list when all pairs were sent in one request (HTML, CSV, and the separate AI window; ADR-0152 decision 10)
 LLM_IN_WHOLE = "All pairs were sent together in one request"
@@ -2280,7 +2282,6 @@ COMPARE_FAILED_TITLE = "Compare failed"
 COMPARE_SAVE_FAILED_TITLE = "Cannot save"
 # Dropping files onto the pywebview compare window. The inputs are left unchanged and this notice is shown
 COMPARE_DROP_TITLE = "Cannot drop"
-COMPARE_DROP_TOO_MANY = "You can drop one or two files. The inputs were not changed."
 COMPARE_DROP_FOLDER = "A folder cannot be used as an input. Drop a file instead. The inputs were not changed."
 COMPARE_DROP_NO_PATH = 'The location of the dropped file is unknown. Choose it with "Browse…". The inputs were not changed.'
 # Paste dialog and pre-send preview dialog (wx PasteDialog and LlmPreviewDialog)
@@ -2293,8 +2294,10 @@ LLM_PREVIEW_DONT_SEND = "Don't send"
 LLM_PREVIEW_CHANGED = "The confirmation changed. Nothing was sent. Check the new confirmation and choose again."
 # The confirmation before sending lets the user edit the instructions (REQ-266 / ADR-0193 decision 4). pywebview compare window and AI window only
 LLM_PREVIEW_INSTRUCTIONS = "Instructions (editable)"
+LLM_PREVIEW_INSTRUCTIONS_AFTER = "Question and more instructions (editable)"
 LLM_PREVIEW_DIFF = "Differences (masked, read only)"
 LLM_PREVIEW_FULL = "Full text after the change (masked, read only)"
+LLM_PREVIEW_ATTACHMENT = "Text attachments (not masked, read only)"
 LLM_PREVIEW_RESET = "Reset"
 LLM_PREVIEW_EDIT_NOTE = "You can edit the instructions for this send only. The differences cannot be edited."
 # "Copy everything to be sent" in the confirmation before sending (ADR-0270 decision 3). Includes the answer-format rules not shown in the boxes
@@ -2643,15 +2646,33 @@ COMPARE_MULTI_SPLIT_LABEL = "Divider between the command pairs and the compare t
 # Note when the answer is stopped at what has arrived (ADR-0157 decision 7). Shown below the partial answer bubble
 COMPARE_PARTIAL_STOPPED = "Stopped. This is a partial answer. Not saved."
 COMPARE_AI_EMPTY = (
-    'After comparing, click "Analyze with preset question" and the AI explains the differences with the selected prompt (the preset question). '
-    "Type a question in the box below and send it, and the AI examines only the differences shown now."
+    'After comparing, click "Insert prompt" and the selected prompt (the preset question) is put in the box below. Read it, edit it if you like, then send it. '
+    "Type a question in the box and send it, and the AI examines only the differences shown now."
 )
 COMPARE_AI_INPUT = "Question for the AI (asks about the differences shown now)"
 COMPARE_AI_INPUT_HINT = "Shift+Enter to send, Enter for a new line"
 COMPARE_AI_SEND = "Send the question (Shift+Enter)"
 COMPARE_AI_PROFILE = "AI profile"
 COMPARE_AI_PROMPT = "Prompt"
-COMPARE_AI_ANALYZE = "Analyze with preset question"
+COMPARE_AI_ANALYZE = "Analyze with preset question"  # button of the batch compare window (the compare window and AI window use "Insert prompt" below. REQ-410)
+# Button when the box is empty (REQ-410 / ADR-0275). Pressing it puts the body of the selected prompt in the box (nothing is sent)
+COMPARE_AI_INSERT_PROMPT = "Insert prompt"
+# Why the text in the box is refused before it is sent as this one-time prompt, when it has {{diff}} (REQ-410 section 3). No text content
+_COMPARE_BOX_PROMPT_PROBLEM = {
+    "type": "must be a string",
+    "too_long": "must be 20,000 characters or fewer",
+    "unknown_mark": f"contains a mark that cannot be used (available marks: {', '.join(_mark(name) for name in PROMPT_MARKS)})",
+    "no_diff": "has no {{diff}} mark for inserting the differences",
+    "repeated_diff": "must use the {{diff}} mark for inserting the differences only once",
+}
+
+
+def compare_box_prompt_invalid(kind: str) -> str:
+    """Why the text in the box cannot be used as a prompt (REQ-410 section 3). kind is from check_prompt_template. Not sent. No text content."""
+    problem = _COMPARE_BOX_PROMPT_PROBLEM.get(kind, "cannot be used")
+    return f"The text in the box {problem}. Not sent."
+
+
 # Button names when a question is typed, and texts for when it cannot be pressed or the target differs (REQ-312 / ADR-0218 decision 3). No question content
 COMPARE_AI_ASK_SHOWN = "Ask about the shown differences"
 COMPARE_AI_ASK_FOLLOW_UP = "Ask a follow-up"
@@ -2743,9 +2764,10 @@ def compare_filtered_no_match(columns: Sequence[str]) -> str:
 CHARACTER_NAME = "Mirarin"
 CHARACTER_AVATAR_TITLE = "The answer is written by the model of the selected AI profile"
 COMPARE_AI_ANALYZE_CHARACTER = "Ask Mirarin the preset question"
+COMPARE_AI_INSERT_PROMPT_CHARACTER = "Insert Mirarin's prompt"  # REQ-410. "Insert prompt" when the character name is shown
 COMPARE_AI_EMPTY_CHARACTER = (
-    'After comparing, click "Ask Mirarin the preset question" and Mirarin explains the differences with the selected prompt (the preset question). '
-    "Type a question in the box below and send it, and Mirarin examines only the differences shown now."
+    'After comparing, click "Insert Mirarin\'s prompt" and the selected prompt (the preset question) is put in the box below. Read it, edit it if you like, then send it. '
+    "Type a question in the box and send it, and Mirarin examines only the differences shown now."
 )
 COMPARE_COPY = "Copy"
 COMPARE_AI_PROFILE_FAILED_TITLE = "Cannot switch the AI profile"
@@ -2779,6 +2801,10 @@ def follow_up_destination_changed(before: str, now: str) -> str:
 def COMPARE_FIRST_REQUEST_PROMPT(name: str) -> str:  # noqa: N802 (name as in REQ-242 section 2)
     """Text of the first request bubble when sent with "Analyze with preset question" without typing (decision 1). name is the prompt name used."""
     return f'Analyzed with prompt "{name}"'
+
+
+# Text of the first request bubble when the prompt edited in the box was sent as this one-time prompt (REQ-410 section 3. ADR-0179). No text content
+COMPARE_FIRST_REQUEST_BOX = "Analyzed with the prompt edited in the box"
 
 
 def COMPARE_FIRST_REQUEST_AUTO(name: str) -> str:  # noqa: N802 (name as in REQ-242 section 2)
@@ -2841,7 +2867,7 @@ def COMPARE_FULL_TEXT_PAIR(name: str) -> str:  # noqa: N802 (name fixed by REQ-2
 COMPARE_HANDED_ANSWER_TITLE = "Batch compare answer"
 # The re-compared differences differ from what batch compare sent, so the answer was not attached
 COMPARE_HANDED_ANSWER_UNUSED = (
-    "The differences are different from what batch compare sent, so the batch compare answer was not used. Send again with \"Analyze with preset question\"."
+    "The differences are different from what batch compare sent, so the batch compare answer was not used. Send again with \"Insert prompt\"."
 )
 
 
@@ -3586,6 +3612,11 @@ EXPORT_RAW = "Differences (Simple)"
 EXPORT_ANSWER = "AI answer"
 # Heading of the first request, shown after the AI answer heading and before the answer (ADR-0179 decision 1)
 EXPORT_FIRST_REQUEST = "First request"
+# In a masked export, the one line shown instead of the answer, first request and exchange of an analysis sent without
+# masking secret words (ADR-0281 decision 3)
+EXPORT_ANSWER_UNMASKED_WITHHELD = "Not included, because this answer came from a send without masking secret words."
+# The same line for the answer of an analysis sent with attachments that were not masked (ADR-0276 addendum 2026-12-12, REQ-423)
+EXPORT_ANSWER_ATTACHMENTS_WITHHELD = "Not included, because this answer came from a send with attachments that were not masked."
 EXPORT_NO_ROWS = "No differences"
 EXPORT_GAP = "…"
 # CSV columns (those not in BATCH_COL_* and COMPARE_COL_*)
@@ -4314,6 +4345,34 @@ GUI_WEB_TEXTS.update(
     }
 )
 
+# "List and details" in the Structured tab (REQ-409 / ADR-0274 decisions 1, 6, 7). The one-line sentence of each change and the chip texts are built in Python (structured_list_* below).
+# These are the fixed texts: the switch, headings and buttons. The window replaces {count} with the number of changes
+GUI_WEB_TEXTS.update(
+    {
+        "compare.structured.view.label": "View",
+        "compare.structured.view.list": "Summary",
+        "compare.structured.view.table": "Table",
+        "compare.structured.list.label": "List of changes",
+        "compare.structured.list.ops": "Filter by action",
+        "compare.structured.list.category": "Filter by category",
+        "compare.structured.list.empty": "No changes to show",
+        "compare.structured.list.pick": "Select a change in the list to see its details",
+        "compare.structured.detail.label": "Details of the selected change",
+        "compare.structured.split.label": "Divider between the change list and the details",
+        "compare.structured.detail.item": "Item",
+        "compare.structured.detail.unchanged": "Show unchanged items",
+        "compare.structured.detail.changed_only": "Show changed items only",
+        "compare.structured.detail.members": "Targets",
+        "compare.structured.detail.source": "Original lines",
+        "compare.structured.detail.source_open": "Open in raw compare",
+        "compare.structured.detail.hide_same": "Hide the same change ({count} changes)",
+        "compare.structured.detail.only_same": "Show only the same change ({count} changes)",
+        "compare.structured.op.added": OP_ADDED,
+        "compare.structured.op.changed": OP_CHANGED,
+        "compare.structured.op.removed": OP_REMOVED,
+    }
+)
+
 
 # --- Checking for a new version (ADR-0188 decision 2 / REQ-252) ---
 
@@ -4526,6 +4585,11 @@ def smb_unknown_key(allowed: str) -> str:
 
 CAPI_INPUT_FILE_TYPES = ("Text (*.txt;*.log;*.cfg;*.conf)", "All files (*.*)")
 CAPI_OPEN_RESULT_FILE_TYPES = ("Saved results (*.json;*.jsonl)",)
+# Files that can be chosen with "Attach…" in the AI pane (REQ-412)
+CAPI_ATTACH_FILE_TYPES = (
+    "Attachable files (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.pdf;*.docx;*.xlsx;*.txt;*.log;*.cfg;*.conf)",
+    "All files (*.*)",
+)
 
 # --- gui_web extras (gui_web/__init__.py, batch_api.py) ---
 GW_ERROR_PREFIX = "Error: "
@@ -5813,3 +5877,382 @@ GUI_WEB_TEXTS.update(
         "settings.voice.note": VOICE_SETTINGS_NOTE,
     }
 )
+
+
+# --- 構造化比較の一覧の文・名前の辞書(ADR-0274 決定3・決定4 / REQ-408)。日本語の版と同じ名前・同じ鍵 ---
+# 言語によらない一覧(区分の順・注意の区分・項目の順)は messages.py だけにある
+STRUCTURED_CATEGORY_NAMES = {
+    "global": "Global settings",
+    "vlans": "VLANs",
+    "interfaces": "Interfaces",
+    "acls": "ACLs",
+    "ospf": "OSPF",
+    "bgp": "BGP",
+    "spanning_tree": "Spanning tree",
+    "vrfs": "VRFs",
+    "static_routes": "Static routes",
+    "lines": "Lines (console, vty)",
+    "qos": "QoS",
+    "ipv6_acls": "IPv6 ACLs",
+    "mac_acls": "MAC ACLs",
+    "ospfv3": "OSPFv3",
+    "eigrp": "EIGRP",
+    "ipsec": "IPsec",
+    "route_maps": "Route maps",
+    "prefix_lists": "Prefix lists",
+    "ipv6_prefix_lists": "IPv6 prefix lists",
+    "vxlan": "VXLAN",
+    "mlag": "MLAG",
+    "isis": "IS-IS",
+    "bfd": "BFD",
+    "route_lists": "Community and AS path lists",
+    "traffic_monitoring": "Traffic monitoring",
+    "multicast": "Multicast",
+    "sdwan": "SD-WAN",
+    "mpls": "MPLS",
+    "ptp": "PTP",
+    "vendor_specific": "Vendor-specific",
+    "unparsed": "Unparsed lines",
+    "secret_values": "Secret values",
+    "show": "show table",
+}
+STRUCTURED_ITEM_NAMES = {
+    "mode": "mode",
+    "access_vlan": "access VLAN",
+    "native_vlan": "native VLAN",
+    "native_vlan_none": "no native VLAN",
+    "native_vlan_tagged": "native VLAN tagging",
+    "trunk_allowed_vlan": "trunk allowed VLANs",
+    "trunk_allowed_none": "trunk allows none",
+    "voice_vlan": "voice VLAN",
+    "trunk_groups": "trunk groups",
+    "phone": "phone",
+    "id": "ID",
+    "group": "group",
+    "priority": "priority",
+    "virtual_addresses": "virtual addresses",
+    "preempt": "preempt",
+    "options": "options",
+    "type": "type",
+    "parent_interface": "parent interface",
+    "description": "description",
+    "shutdown": "shutdown",
+    "vrf": "VRF",
+    "ip_address": "IP address",
+    "secondary_addresses": "secondary IP addresses",
+    "switchport": "switchport",
+    "poe": "PoE",
+    "speed": "speed",
+    "duplex": "duplex",
+    "channel_group": "channel group",
+    "vrrp": "VRRP group",
+    "mtu": "MTU",
+    "ipv6_addresses": "IPv6 addresses",
+    "ipv6_enabled": "IPv6 enabled",
+    "mlag_id": "MLAG ID",
+    "ospf": "OSPF settings",
+    "bfd": "BFD settings",
+    "encapsulation": "encapsulation",
+    "autostate": "autostate",
+    "isis": "IS-IS settings",
+    "spanning_tree": "spanning tree",
+    "qos": "QoS settings",
+    "access_groups": "access groups",
+    "dot1x": "802.1X settings",
+    "negotiation": "negotiation",
+    "bandwidth": "bandwidth",
+    "mac_address": "MAC address",
+    "media_type": "media type",
+    "hsrp": "HSRP settings",
+    "port_security": "port security",
+    "tunnel": "tunnel",
+    "dhcp_relay": "DHCP relay",
+    "address_mode": "address mode",
+    "ip_options": "IP options",
+    "port_options": "port options",
+    "poe_options": "PoE options",
+    "channel_group_auto": "channel group (auto)",
+    "traffic_monitoring": "traffic monitoring",
+    "multicast": "multicast",
+    "mpls": "MPLS settings",
+    "ptp": "PTP settings",
+    "evpn": "EVPN settings",
+    "first": "first number",
+    "last": "last number",
+    "login": "login method",
+    "login_list": "login authentication list",
+    "transport_input": "accepted connection types",
+    "exec_timeout_minutes": "idle timeout (minutes)",
+    "exec_timeout_seconds": "idle timeout (seconds)",
+    "privilege_level": "privilege level",
+    "has_password": "has password",
+    "access_class": "access class",
+    "name": "name",
+    "state": "state",
+    "vn_segment": "VN segment",
+    "seq": "sequence number",
+    "text": "text",
+    "numbered": "numbered",
+    "entries": "entry",
+    "address": "address",
+    "wildcard": "wildcard",
+    "area": "area",
+    "process_id": "process ID",
+    "router_id": "router ID",
+    "networks": "network",
+    "passive_interface_default": "passive interface default",
+    "passive_interfaces": "passive interfaces",
+    "non_passive_interfaces": "non-passive interfaces",
+    "settings": "settings",
+    "keys_configured": "keys configured",
+    "blocks": "block",
+    "action": "action",
+    "match": "match",
+    "set": "set",
+    "prefix": "prefix",
+    "ge": "minimum length (ge)",
+    "le": "maximum length (le)",
+    "eq": "exact length (eq)",
+    "source_interface": "source interface",
+    "udp_port": "UDP port",
+    "vlan_vnis": "VLAN-VNI mappings",
+    "vrf_vnis": "VRF-VNI mappings",
+    "members": "member",
+    "domain_id": "domain ID",
+    "local_interface": "local interface",
+    "peer_address": "peer address",
+    "peer_link": "peer link",
+    "net": "NET address",
+    "is_type": "IS type",
+    "address_families": "address families",
+    "community": "community",
+    "extcommunity": "extended community",
+    "large_community": "large community",
+    "as_path": "AS path",
+    "kind": "kind",
+    "remote_as": "remote AS",
+    "peer_group": "peer group",
+    "update_source": "update source",
+    "password_configured": "password configured",
+    "neighbors": "neighbor",
+    "rd": "route distinguisher (RD)",
+    "route_targets": "route targets",
+    "local_as": "local AS",
+    "vrfs": "VRF",
+    "evpn_instances": "EVPN instance",
+    "extend_system_id": "extend system ID",
+    "match_type": "match type",
+    "class_maps": "class map",
+    "policy_maps": "policy map",
+    "table_maps": "table map",
+    "control_plane": "control plane",
+    "vni": "VNI",
+    "destination": "destination",
+    "next_hop": "next hop",
+    "interface": "interface",
+    "distance": "distance",
+    "enabled": "enabled",
+    "access": "access",
+    "acl": "ACL",
+    "view": "view",
+    "host": "host",
+    "auth_configured": "authentication configured",
+    "priv_configured": "privacy configured",
+    "communities": "community",
+    "location": "location",
+    "contact": "contact",
+    "hosts": "host",
+    "users": "user",
+    "groups": "group",
+    "views": "view",
+    "new_model": "new model",
+    "lines": "line",
+    "privilege": "privilege",
+    "role": "role",
+    "credential": "credential",
+    "secret_type": "secret type",
+    "secret": "secret",
+    "value": "value",
+    "serial": "serial number",
+    "hash_algorithm": "hash algorithm",
+    "hash_input_version": "hash input version",
+    "hash": "hash",
+    "certificates": "certificate",
+    "servers": "server",
+    "key_configured": "key configured",
+    "hostname": "hostname",
+    "domain_name": "domain name",
+    "timezone": "time zone",
+    "ntp_servers": "NTP servers",
+    "logging_hosts": "logging hosts",
+    "snmp": "SNMP",
+    "aaa": "AAA",
+    "enable_secret": "enable secret",
+    "enable_password": "enable password",
+    "certificate_chains": "certificate chains",
+    "device_settings": "device settings",
+    "ntp_options": "NTP options",
+    "logging_options": "logging options",
+    "dns": "DNS",
+    "routing": "routing",
+    "default_gateway": "default gateway",
+    "management": "management",
+    "features": "features",
+    "trustpoints": "trustpoints",
+    "vtp": "VTP",
+    "system_mtu": "system MTU",
+    "services": "services",
+    "vlan_internal": "internal VLAN",
+    "virtual_router_mac": "virtual router MAC address",
+    "aaa_servers": "AAA servers",
+    "banners": "banner",
+    "vendor_specific": "vendor-specific",
+}
+STRUCTURED_VALUE_NAMES = {
+    "mode": {
+        "access": "Access",
+        "trunk": "Trunk",
+        "dot1q-tunnel": "dot1q tunnel",
+        "private-vlan host": "Private VLAN (host)",
+        "private-vlan promiscuous": "Private VLAN (promiscuous)",
+        "private-vlan trunk": "Private VLAN (trunk)",
+        "private-vlan trunk promiscuous": "Private VLAN (trunk, promiscuous)",
+        "private-vlan trunk secondary": "Private VLAN (trunk, secondary)",
+        "dynamic auto": "Dynamic (auto)",
+        "dynamic desirable": "Dynamic (desirable)",
+        "tap": "Tap",
+        "tap-tool": "Tap tool",
+    },
+    "type": {
+        "switchport": "Switchport",
+        "routed": "Routed (L3)",
+        "svi": "SVI (VLAN interface)",
+        "loopback": "Loopback",
+        "port_channel": "Port channel",
+        "con": "Console",
+        "vty": "VTY (remote access)",
+        "aux": "Auxiliary port (AUX)",
+        "standard": "Standard",
+        "extended": "Extended",
+        "role-based": "Role-based",
+    },
+    "login": {"none": "No authentication", "password": "Password", "local": "Local user", "list": "Authentication list"},
+    "action": {"permit": "Permit", "deny": "Deny"},
+    "kind": {"address": "Address", "peer_group": "Peer group", "self-signed": "Self-signed", "ca": "Issued by CA"},
+    "credential": {"none": "None", "password": "Password", "secret": "Secret"},
+    "hash_algorithm": {"sha256": "SHA-256"},
+    "hash_input_version": {"1": "Version 1"},
+}
+STRUCTURED_EMPTY_VALUE = "(none)"
+STRUCTURED_JOIN = ", "
+STRUCTURED_LINE_ITEM = "Line"
+STRUCTURED_GROUP_ATTENTION = "Needs attention"
+STRUCTURED_GROUP_CHANGES = "Added, changed, removed"
+STRUCTURED_GROUP_GROUPED = "Grouped changes"
+
+
+def structured_title_added(target: str, values: str) -> str:
+    head = f"Added {target}" if target else "Added"
+    return f"{head} ({values})" if values else head
+
+
+def structured_title_removed(target: str) -> str:
+    return f"Removed {target}" if target else "Removed"
+
+
+def structured_title_changed(target: str, item: str, before: str, after: str) -> str:
+    tail = f" of {target}" if target else ""
+    return f"Changed {item}{tail} from {before} to {after}"
+
+
+def structured_title_changed_more(target: str, item: str, more: int) -> str:
+    tail = f" of {target}" if target else ""
+    return f"Changed {item} and {more} more{tail}"
+
+
+def structured_title_replaced(target: str, before: str, after: str) -> str:
+    return f"Replaced {target}: {before} → {after}" if target else f"Replaced {before} → {after}"
+
+
+def structured_title_secret(target: str) -> str:
+    return f"Value of {target} changed" if target else "Value changed"
+
+
+def structured_title_secret_more(target: str, item: str, more: int) -> str:
+    tail = f" of {target}" if target else ""
+    return f"Values of {item} and {more} more{tail} changed"
+
+
+def structured_title_grouped(count: int, category: str, rest: str) -> str:
+    return f"Same change on {count} {category}: {rest}"
+
+
+# "List and details" chips and the count line (REQ-409). Built in Python so the window holds no sentence
+def structured_list_op_chip(op: str, count: int) -> str:
+    names = {"added": OP_ADDED, "changed": OP_CHANGED, "removed": OP_REMOVED}
+    return f"{names[op]} {count}"
+
+
+def structured_list_attention_chip(count: int) -> str:
+    return f"{STRUCTURED_GROUP_ATTENTION} {count}"
+
+
+def structured_list_category_chip(name: str, count: int) -> str:
+    return f"{name} {count}"
+
+
+def structured_list_shown(shown: int, total: int) -> str:
+    return f"Showing {shown} of {total} changes"
+
+
+# --- Attachments in the AI pane (REQ-412 / ADR-0276 decisions 1, 2, 5). The list shows name, size and kind, never the content ---
+ATTACH_BUTTON = "Attach…"
+ATTACH_LIST_TITLE = "Attachments"
+ATTACH_NOT_ADDED_TITLE = "Cannot attach"
+# Reasons a file was not added or will not be sent (all seven of attachments.REASONS)
+ATTACH_REASONS = {
+    "unsupported_kind": "This file type can't be attached",
+    "unreadable": "Could not be read",
+    "too_large": "Up to 20 MB each",
+    "total_too_large": "Up to 25 MB in total",
+    "too_many": "Up to 10 files",
+    "not_for_destination": "Can't be sent to this destination",
+    "next_new_question": "Will be sent from the next new question",
+}
+# A text attachment that went into the first prompt stays in the prompt for the whole conversation (never told by color alone)
+ATTACH_IN_PROMPT = "Included in the prompt for this conversation"
+# Kind names shown in the list and in the confirmation
+ATTACH_KIND_LABELS = {
+    "image": "Image",
+    "pdf": "PDF",
+    "word": "Word",
+    "excel": "Excel",
+    "text": "Text file",
+}
+ATTACH_SIZE_BYTES = "{n} bytes"
+# Confirmation before sending (ADR-0276 decision 5). Attachments, text files included, are sent without masking (decision of 2026-12-12)
+LLM_PREVIEW_ATTACH_BAND = "Attachments are sent as they are, without masking"
+LLM_PREVIEW_ATTACH_SENT = "Attachments to send"
+LLM_PREVIEW_ATTACH_NOT_SENT = "Attachments not sent"
+# A follow-up question whose attachments changed after the confirmation (not sent)
+FOLLOW_UP_ATTACH_CHANGED = "The attachments changed after the confirmation, so nothing was sent. Ask again"
+GUI_WEB_TEXTS.update({"compare.ai.attach": ATTACH_BUTTON, "compare.ai.attachments": ATTACH_LIST_TITLE})
+
+
+def attach_remove_label(name: str) -> str:
+    """Name (aria-label) of an attachment's remove button."""
+    return f"Remove {name}"
+
+
+def attach_size(size: int) -> str:
+    """Size text of an attachment (1 KB is 1024 bytes)."""
+    if size < 1024:
+        return ATTACH_SIZE_BYTES.format(n=size)
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def attach_refused_line(name: str, reason: str) -> str:
+    """One line of the notice for a file that was not added ("name: reason"). reason is a key of ATTACH_REASONS."""
+    return f"{name}: {ATTACH_REASONS[reason]}"

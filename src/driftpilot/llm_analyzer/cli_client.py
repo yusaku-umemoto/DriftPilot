@@ -14,6 +14,10 @@
   (Mac は新しいセッション、Windows は新しいプロセスグループで窓を出さない)、時間切れや途中の例外(Ctrl+C など)では
   まとまりごと止める(npm の入口が本体を別のプロセスで動かすため。判断の記録 2)
 - 動いている CLI と一時フォルダは覚えておき、kill_running() でまとめて止めて消す(窓を閉じた・取り消したとき。atexit でも呼ぶ)
+- 添付(ADR-0276 決定4。REQ-411)は ask_with_files・ask_stream(files=) だけが受ける。Claude Code は --input-format stream-json で
+  標準入力に user のメッセージ 1 行(image・document のブロック + 文)を書き、答えは stream-json の result から読む(流さなくても)。
+  Codex は画像を一時フォルダーに番号の名前で書いて -i で渡す(送り終えたら一時フォルダーごと消える)。
+  どちらも道具を止める指定は添付があっても外さない。添付が無いときの引数・標準入力は今のまま
 - モデルの名前は決まった文字だけ(is_cli_model。Windows の .cmd は cmd.exe を通るため)。CLI は PATH の絶対パスのフォルダーだけから探す
 """
 
@@ -30,12 +34,19 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 from pathlib import Path
 
 from driftpilot import i18n
-from driftpilot.llm_analyzer.client import LLMClientUnavailable, LLMConnectionError, LLMError, LLMResponseError
+from driftpilot.llm_analyzer.client import (
+    FilesNotAccepted,
+    LLMClientUnavailable,
+    LLMConnectionError,
+    LLMError,
+    LLMResponseError,
+)
 
 # 利用者に見える文(日本語・英語。REQ-258)。鍵の組は両方で同じ
 _TEXTS_JA = {
@@ -192,8 +203,13 @@ CODEX_TOOLS_OFF_ARGS: tuple[str, ...] = (
 )
 
 
-def _codex_args(work: Path, answer_file: Path, model: str | None, effort: str | None = None) -> list[str]:
+def _codex_args(
+    work: Path, answer_file: Path, model: str | None, effort: str | None = None, images: Sequence[Path] = ()
+) -> list[str]:
     # codex-cli 0.164.0 の exec の指定(--ignore-user-config と --disable shell_tool は判断の記録 5)
+    # 添付の画像(images)があるときだけ、1 つずつ -i <パス> を --disable shell_tool の後・道具を止める指定の前に入れる
+    # (次が -c なので、-i が後ろの値を読み込みすぎない。ADR-0276 決定4)。添付が無いときの引数は今のまま
+    image_args = [part for image in images for part in ("-i", str(image))]
     return [
         "exec",
         "-",
@@ -208,6 +224,7 @@ def _codex_args(work: Path, answer_file: Path, model: str | None, effort: str | 
         "--ignore-user-config",
         "--disable",
         "shell_tool",
+        *image_args,
         *CODEX_TOOLS_OFF_ARGS,  # モデル・深さの有無にかかわらず必ず付ける(この 2 つは最後に置く)
         *_model_args(model),
         *_effort_args(CODEX_CLI, effort),
@@ -215,10 +232,22 @@ def _codex_args(work: Path, answer_file: Path, model: str | None, effort: str | 
 
 
 def _claude_args(
-    work: Path, answer_file: Path, model: str | None, effort: str | None = None, *, stream: bool = False
+    work: Path,
+    answer_file: Path,
+    model: str | None,
+    effort: str | None = None,
+    *,
+    stream: bool = False,
+    files: bool = False,
 ) -> list[str]:
     # Claude Code 2.1.310 の指定(--safe-mode は判断の記録 4)。流すときも --tools "" と --safe-mode は必ず付ける(ADR-0157 決定8)
+    # 添付(files)があるときだけ、標準入力を stream-json の 1 行にし(--input-format)、答えも stream-json で読む(流さない ask でも。
+    # ADR-0276 決定4)。--tools ""・--safe-mode などの安全の指定は添付があっても外さない。添付が無いときの引数は今のまま
     output = ["--output-format", "stream-json", "--verbose", "--include-partial-messages"] if stream else ["--output-format", "text"]
+    if files:
+        output = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+        if stream:
+            output.append("--include-partial-messages")
     return [
         "-p",
         *output,
@@ -452,6 +481,14 @@ def _stream_line(line: bytes) -> tuple[str, str, dict | None]:
     return "", "", None
 
 
+def _ignore_delta(_text: str) -> None:
+    """流さない送信(ask_with_files)で、届いた文字を受け取らない on_delta。"""
+
+
+# Codex に -i で渡せる画像の種類と、一時フォルダーに書くときの拡張子(ADR-0276 決定3)
+_IMAGE_SUFFIX = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
+
+
 class _Seen:
     """on_delta を包み、文字が1つでも届いたかを覚える。考えの文字(think)も「届いた」に数える(ADR-0169 決定1)。"""
 
@@ -539,15 +576,88 @@ class CliClient:
         """流す引数のある CLI(Claude Code)だけ、考えの文字を on_thinking に渡せる(Codex は偽。ADR-0169 決定2)。"""
         return self._spec.stream_args is not None
 
+    # 添付(画像・PDF)をファイルのまま渡せる(ADR-0276 決定4)。Claude Code は stream-json の標準入力、Codex は -i(画像だけ)
+    accepts_files = True
+
+    def ask_with_files(self, prompt: str, files: Sequence[Any]) -> str:
+        """添付つきで送る。Claude Code は標準入力に user のメッセージ 1 行(image・document のブロック + 文)を書き、
+        答えは stream-json の result から読む(流さない ask でも)。Codex は画像を一時フォルダーに書いて -i で渡し、
+        送り終えたら(失敗・中止でも)一時フォルダーごと消す。送れない種類は FilesNotAccepted。
+        """
+        if not files:
+            return self.ask(prompt)  # 添付が無ければ今の送り方(引数も標準入力も変えない)
+        if self._kind == CODEX_CLI:
+            return self._ask_codex_images(prompt, files)
+        from driftpilot.llm_analyzer.attachment_wire import claude_cli_line  # attachments が cli_client を読むため、使うときに読む
+
+        data = claude_cli_line(prompt, files)  # 送れない種類はここで FilesNotAccepted(CLI を動かす前)
+        seen = _Seen(_ignore_delta)
+        with _work_dir() as work:
+            argv = [self._program, *_claude_args(work, work / ANSWER_FILE, self._model, self._effort, files=True)]
+            answer, failure = self._run_stream(argv, work, data, seen)
+        if failure is not None:
+            raise failure
+        assert answer is not None
+        return answer
+
+    def _ask_codex_images(self, prompt: str, files: Sequence[Any]) -> str:
+        if any(getattr(item, "kind", None) not in _IMAGE_SUFFIX for item in files):
+            raise FilesNotAccepted()  # Codex は画像だけ
+        data = prompt.encode("utf-8")
+        with _work_dir() as work:
+            # 利用者のファイル名は引数・プロセスの一覧に出さない(番号の名前で書く)。一時フォルダーごと後で消える
+            images = []
+            for number, item in enumerate(files, 1):
+                path = work / f"attachment-{number}{_IMAGE_SUFFIX[item.kind]}"
+                path.write_bytes(item.data)
+                images.append(path)
+            answer_file = work / ANSWER_FILE
+            argv = [self._program, *_codex_args(work, answer_file, self._model, self._effort, images)]
+            answer, failure = self._run(argv, work, data, answer_file)
+        if failure is not None:
+            raise failure
+        assert answer is not None
+        return answer
+
+    def _stream_with_files(
+        self, prompt: str, on_delta: Callable[[str], None], on_thinking: Callable[[str], None] | None, files: Sequence[Any]
+    ) -> str:
+        from driftpilot.llm_analyzer.attachment_wire import claude_cli_line
+
+        data = claude_cli_line(prompt, files)
+        seen = _Seen(on_delta, on_thinking)
+        with _work_dir() as work:
+            argv = [
+                self._program,
+                *_claude_args(work, work / ANSWER_FILE, self._model, self._effort, stream=True, files=True),
+            ]
+            answer, failure = self._run_stream(argv, work, data, seen)
+        if isinstance(failure, LLMResponseError) and not seen.received:
+            return self.ask_with_files(prompt, files)  # 文字が届く前の失敗は、流さない形で 1 回だけ呼び直す
+        if failure is not None:
+            raise failure
+        assert answer is not None
+        return answer
+
     def ask_stream(
-        self, prompt: str, on_delta: Callable[[str], None], *, on_thinking: Callable[[str], None] | None = None
+        self,
+        prompt: str,
+        on_delta: Callable[[str], None],
+        *,
+        on_thinking: Callable[[str], None] | None = None,
+        files: Sequence[Any] = (),
     ) -> str:
         """届いたところから文字を on_delta に渡す(ADR-0157 決定8)。流す引数の無い CLI(Codex)は今の ask。
 
         文字が1つも届く前に LLMResponseError になったら、ask で1回だけ呼び直す(--include-partial-messages が
         使えない古い版のため。安全の指定は外さない)。時間切れでは呼び直さない。StreamStopped はそのまま外へ出す。
         考えの文字(thinking_delta)は on_thinking があるときだけ渡し、届いたら「届いた」に数える(ADR-0169)。
+        files(添付)があるときは、同じ決まりで添付つきの引数・標準入力で送り、呼び直しも添付つき(ask_with_files)。
         """
+        if files:
+            if self._spec.stream_args is None:
+                return self.ask_with_files(prompt, files)
+            return self._stream_with_files(prompt, on_delta, on_thinking, files)
         stream_args = self._spec.stream_args
         if stream_args is None:
             return self.ask(prompt)

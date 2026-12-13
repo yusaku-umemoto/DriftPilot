@@ -14,6 +14,10 @@ signatures:
       - {pattern: '^end\s*$', weight: 0.3}
       - {pattern: '^Building configuration', weight: 0.3}
       - {pattern: '^Current configuration : \d+ bytes', weight: 0.3}
+      # IOS-XR の config の行(字下げの無い閉じの語と、先頭の注記)。1 つだけでは config と決めない
+      - {pattern: '^!! IOS XR Configuration', weight: 0.3}
+      - {pattern: '^end-policy\s*$', weight: 0.3}
+      - {pattern: '^end-set\s*$', weight: 0.3}
       # 弱い特徴
       - {pattern: '^router ospf \d+', weight: 0.1}
       - {pattern: '^ip access-list ', weight: 0.1}

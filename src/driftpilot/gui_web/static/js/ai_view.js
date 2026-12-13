@@ -18,6 +18,7 @@
 import { make, text } from "./dom.js";
 import { confirm, notice, panel } from "./dialog.js";
 import { renderAnswer } from "./answer_view.js";
+import { attachmentBand, attachmentBody, renderAttachmentList } from "./attachments_view.js"; // 添付の一覧と確認の添付（REQ-412）
 import { updateAnswer } from "./answer_view.js"; // 届くたびの描き直しは、変わった所だけ
 import { bubble, copyButton, copyIcon, copyText } from "./answer_copy.js";
 import { revealCharacters } from "./character.js"; // キャラクターの絵（ADR-0174 / REQ-236）
@@ -28,6 +29,10 @@ let call = null;
 let act = null;
 let afterPreview = null;
 let question = null;
+
+// 欄の文にこの印があれば、欄の文を「この 1 回のプロンプト」として送る（send_prompt。REQ-410 / ADR-0275 決定2）。
+// 印の数・知らない印の確かめと送るかどうかは Python が決める。ここで見るのは、印があるかどうかだけ
+const DIFF_MARK = "{{diff}}";
 
 let view = null; // いま描いている状態
 // 描いたやり取りの番号と数・欄を空にした番号・出した確認の番号・描いた結果の番号
@@ -518,7 +523,15 @@ function renderAi(ai) {
       question.focus();
     }
   }
+  renderAttachments(ai.attachments ?? null);
   renderAsk();
+}
+
+// 添付の一覧と「添付…」（REQ-412 / ADR-0276 決定1）。一覧は Python が渡した値（名前・大きさ・種類・状態の文・外すボタンの名前）を
+// textContent だけで描く。外すは id を Python に渡すだけ。外せるか・添付できるかは Python が決める（view.ai.attachments.can_change）
+function renderAttachments(attachments) {
+  renderAttachmentList($("ai-attachments"), attachments, (id) => act("remove_attachment", id));
+  $("ai-attach").disabled = attachments === null || attachments.can_change !== true;
 }
 
 // 「差分＋全文を送る」（ADR-0158 決定1・9・10）。チェック・押せるか・押せない理由（title）・案内は Python の値で描くだけ（判断はしない）。
@@ -544,15 +557,22 @@ function renderSendMasked(sendMasked) {
 }
 
 // 1つのボタンの名前と押せるか（ADR-0148 決定5・REQ-312 §4.1 / ADR-0218 決定3）。
-// 欄が空なら「定型の質問で解析」（send。can_send_llm が真のときだけ押せる）、
+// 欄が空なら「定型の質問を入れる」（send。can_send_llm が真のときだけ押せる。押すと本文が欄に入る。REQ-410）、
 // 文字があり can_follow_up が真なら「続けて質問」（ask。今の追加の質問）、そうでなければ「表示中の差分に質問」（shown。
 // can_ask_shown が真のときだけ押せ、押せないときは shown_reason を title に出す）。
-// 判定の材料は Python が渡し、ここでは欄の文字の有無だけを見る（ADR-0074 決定3）。
+// 欄の文に {{diff}} があるときは、どちらの名前のままでも、押せる条件だけを send と同じ（can_send_llm・send_reason）にする
+// （欄の文は send_prompt で「定型の質問で解析」と同じ条件で送るため。REQ-410）。
+// 判定の材料は Python が渡し、ここでは欄の文字の有無と {{diff}} の有無だけを見る（ADR-0074 決定3）。
 function askMode() {
   if (question.value.trim() === "") {
     return "send";
   }
   return view.ai.can_follow_up ? "ask" : "shown";
+}
+
+// 欄の文が「この 1 回のプロンプト」として送る文か（欄に文字があり、{{diff}} を含む）
+function isPromptText() {
+  return question.value.trim() !== "" && question.value.includes(DIFF_MARK);
 }
 
 function renderAsk() {
@@ -563,9 +583,14 @@ function renderAsk() {
   const labels = { send: view.ai.send_label, ask: view.ai.ask_label, shown: view.ai.shown_label };
   text($("ai-ask"), labels[mode]);
   const ready = { send: view.ai.can_send_llm, ask: true, shown: view.ai.can_ask_shown };
+  const reasons = { send: view.ai.send_reason ?? null, ask: null, shown: view.ai.shown_reason ?? null };
+  if (isPromptText()) {
+    // send_prompt は「定型の質問で解析」と同じ条件でしか始めないので、押せる条件と理由もそれに合わせる
+    ready[mode] = view.ai.can_send_llm;
+    reasons[mode] = view.ai.send_reason ?? null;
+  }
   $("ai-ask").disabled = aiPending || !ready[mode];
   // 押せない理由があるときだけ、ボタンの title にも出す（ADR-0175 の出し方と同じ）
-  const reasons = { send: view.ai.send_reason ?? null, ask: null, shown: view.ai.shown_reason ?? null };
   const reason = reasons[mode];
   $("ai-ask").title = !ready[mode] && reason !== null ? reason : "";
   // 入力欄の中の送信のボタン（REQ-364）。#ai-ask と同じ値（押せるか・押せない理由）から決める。送れるのは、
@@ -578,8 +603,9 @@ function renderAsk() {
   note("ai-target-note", question.value.trim() !== "" ? (view.ai.target_note ?? null) : null);
 }
 
-// ボタン（と Shift+Enter）の動き。「続けて質問」は ask_follow_up、「表示中の差分に質問」は ask_shown に欄の文を渡し、
-// 「定型の質問で解析」は文を渡さずに send_llm を呼ぶ（確かめと送るかは Python が決める）。
+// ボタン（と Shift+Enter）の動き。欄が空なら prompt_text で本文を取って欄に入れるだけ（送らない。REQ-410 §2）。
+// 欄の文に {{diff}} があれば send_prompt に欄の文を渡す（§3）。なければ「続けて質問」は ask_follow_up、
+// 「表示中の差分に質問」は ask_shown に欄の文を渡す（確かめと送るかは Python が決める）。
 async function aiAction() {
   if (view === null || $("ai-ask").disabled) {
     return;
@@ -589,17 +615,34 @@ async function aiAction() {
   renderAsk();
   try {
     const mode = askMode();
-    if (mode === "ask") {
+    if (mode === "send") {
+      await insertPrompt();
+    } else if (isPromptText()) {
+      await act("send_prompt", question.value);
+    } else if (mode === "ask") {
       await askFollowUp(question.value, null);
-    } else if (mode === "shown") {
-      await act("ask_shown", question.value);
     } else {
-      await act("send_llm", "");
+      await act("ask_shown", question.value);
     }
   } finally {
     aiPending = false;
     renderAsk();
   }
+}
+
+// 「定型の質問を入れる」。Python が選んでいるプロンプトの本文を返すので、欄に入れる（送らない）。
+// 欄にフォーカスを移し、カーソルを先頭に置いて、先頭を見せる。本文は view に入れず、ここにも残さない（欄の値だけ）
+async function insertPrompt() {
+  const result = await call("prompt_text");
+  await afterPreview(result);
+  if (!result.ok || typeof result.prompt_text !== "string") {
+    return;
+  }
+  question.value = result.prompt_text;
+  question.focus();
+  question.setSelectionRange(0, 0);
+  question.scrollTop = 0;
+  renderAsk();
 }
 
 // 追加の質問。送り先のプロファイルが変わっていれば Python が confirm を返すので、確かめて「はい」のときだけ番号を付けて呼び直す。
@@ -646,8 +689,9 @@ function area(value, className) {
 
 // 直せる指示の欄（REQ-266）。original は直す前の文（「元に戻す」で戻す）。edited は直したか（input の事象があったときだけ真。
 // 改行の違いだけでは直したことにしない）。
+// 指示は文章なので折り返す（横にスクロールさせない）
 function instructionArea(piece, state) {
-  const el = make("textarea", "pilot-input pilot-mono pilot-nowrap", null);
+  const el = make("textarea", "pilot-input pilot-mono pilot-preview-instruction", null);
   el.value = piece.text;
   el.spellcheck = false;
   const box = { el, original: piece.text };
@@ -662,18 +706,7 @@ function instructionArea(piece, state) {
 function partsBody(preview, state) {
   const body = [];
   const boxes = [];
-  body.push(make("p", "", preview.edit_note));
-  for (const piece of preview.parts) {
-    body.push(make("p", "", piece.title));
-    if (piece.editable) {
-      const box = instructionArea(piece, state);
-      boxes.push(box);
-      body.push(box.el);
-    } else {
-      body.push(area(piece.text, "pilot-input pilot-mono pilot-nowrap"));
-    }
-  }
-  // 「元に戻す」: 指示の欄をすべて直す前の文に戻し、直した印も消す
+  // 「元に戻す」: 指示の欄をすべて直す前の文に戻し、直した印も消す。説明の文の右に、文の幅のボタンで置く
   const reset = make("button", "pilot-button pilot-button--secondary", preview.reset);
   reset.type = "button";
   reset.addEventListener("click", () => {
@@ -682,7 +715,20 @@ function partsBody(preview, state) {
     }
     state.edited = false;
   });
-  body.push(reset);
+  const note = make("div", "pilot-preview-row", null);
+  note.append(make("p", "pilot-preview-note", preview.edit_note), reset);
+  body.push(note);
+  for (const piece of preview.parts) {
+    body.push(make("p", "pilot-preview-title", piece.title));
+    if (piece.editable) {
+      const box = instructionArea(piece, state);
+      boxes.push(box);
+      body.push(box.el);
+    } else {
+      // 差分と全文は config の行なので折り返さない。いちばん大きく取る
+      body.push(area(piece.text, "pilot-input pilot-mono pilot-nowrap pilot-preview-diff"));
+    }
+  }
   return { body, boxes };
 }
 
@@ -710,6 +756,11 @@ function previewCopyButton(preview, boxes) {
 // 指示の欄を直したときだけ、指示の欄の文の並びを渡す（直さなければ null。Python が確かめて送るかを決める）。
 async function showPreview(preview) {
   const parts = [];
+  const attachments = preview.attachments ?? null;
+  if (attachments !== null) {
+    // 添付があるときは、先頭に目立つ帯で出す（ADR-0276 決定5。文字の添付だけのときも出す）
+    parts.push(attachmentBand(attachments));
+  }
   if (preview.full_text !== null) {
     // 変更後の全文も送るときは、先頭に目立つ帯で出す（ADR-0158 決定6）
     parts.push(make("p", "pilot-band pilot-band--warning", preview.full_text));
@@ -722,6 +773,10 @@ async function showPreview(preview) {
   if (preview.notes.length > 0) {
     parts.push(make("p", "pilot-lines", preview.notes.join("\n")));
   }
+  if (attachments !== null) {
+    // 要約の後に、送る添付（名前・大きさ・種類）と送らない添付（名前と理由）を並べる
+    parts.push(...attachmentBody(attachments));
+  }
   const state = { edited: false };
   let boxes = [];
   if (preview.parts !== null) {
@@ -729,13 +784,17 @@ async function showPreview(preview) {
     boxes = built.boxes;
     parts.push(...built.body);
   } else {
-    parts.push(make("p", "", preview.payload_title), area(preview.payload, "pilot-input pilot-mono pilot-nowrap"));
+    parts.push(make("p", "pilot-preview-title", preview.payload_title), area(preview.payload, "pilot-input pilot-mono pilot-nowrap pilot-preview-diff"));
   }
   if (preview.unsent_shapes.length > 0) {
-    parts.push(area(preview.unsent_shapes.join("\n"), "pilot-input pilot-mono pilot-nowrap"));
+    parts.push(area(preview.unsent_shapes.join("\n"), "pilot-input pilot-mono pilot-nowrap pilot-preview-unsent"));
   }
-  parts.push(previewCopyButton(preview, boxes));
-  const yes = await panel(preview.title, parts, preview.send, preview.dont_send);
+  // 「送る文をすべてコピー」は文の幅のボタンで、左に置く
+  const copyRow = make("div", "pilot-preview-row", null);
+  copyRow.append(previewCopyButton(preview, boxes));
+  parts.push(copyRow);
+  // 窓の大きさを使う形（.pilot-dialog--preview）で開く
+  const yes = await panel(preview.title, parts, preview.send, preview.dont_send, null, "pilot-dialog--preview");
   const instructions = yes && state.edited ? boxes.map((box) => box.el.value) : null;
   // 答えた確認の番号も渡す（待っている確認と違えば Python は送らない。送り先の確認・伏せる語の確認と同じ照合）
   await afterPreview(await call("answer_preview", yes, instructions, preview.id));
@@ -760,6 +819,8 @@ export function createAiView(options) {
   // 「差分＋全文を送る」を変えたら Python に渡す（入れられるかは Python が決め、返した値で描き直す）
   $("send-full-text").addEventListener("change", () => act("set_full_text", $("send-full-text").checked));
   $("send-masked").addEventListener("change", () => act("set_send_masked", $("send-masked").checked));
+  // 「添付…」。窓のファイルのダイアログで選ぶのも、読むのも、入れるかどうかも Python（ここは呼ぶだけ。REQ-412）
+  $("ai-attach").addEventListener("click", () => act("attach_files"));
   question.addEventListener("input", () => renderAsk());
   // Shift+Enter（Ctrl・Alt・⌘ なし）は、ボタンが押せるときだけボタンと同じ動き。押せないときは何もしない（改行も入れない）。
   // Enter だけは改行（ブラウザーの既定）。日本語の変換を確定する Enter（isComposing・229）では、Shift を押していても送らない（ADR-0216 決定5）

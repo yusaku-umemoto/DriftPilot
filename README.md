@@ -72,7 +72,7 @@ Set the before and after files (**Browse…**, **Paste…**, or drag and drop) a
 - **Simple compare** — the familiar side-by-side line diff. The screenshot shows it with "Show differences only".
 - **Lines not structured** — lines DriftPilot could not read into its structure, so nothing is dropped silently.
 
-**Analyze with preset question** (optional) sends the differences, with secrets masked, to the AI you set up, and the answer appears next to the result. You can also type your own question about the differences shown.
+**Insert prompt** (optional) puts the preset question into the input box. When you send it, the differences go to the AI you set up, with secrets masked, and the answer appears next to the result. You can also type your own question about the differences shown.
 
 ### Batch compare
 
@@ -96,7 +96,7 @@ Open **Log viewer…** to read one terminal log split by device and by command. 
   - Indented, Cisco-style configs (Cisco IOS, IOS-XE, NX-OS, IOS-XR and ASA, Arista EOS, HPE Aruba, Huawei VRP, NEC IX, Allied Telesis AW+ and others)
   - FortiGate and FortiSwitch, Fujitsu Si-R, Yamaha RTX, Juniper Junos, Palo Alto PAN-OS, Check Point Gaia and F5 BIG-IP
   - How much can be read by meaning depends on the device. Other devices can still be compared line by line.
-- **show comparison:** Compares `show` command output as tables where possible.
+- **show comparison:** Choose the device type (for example `cisco_ios`), and `show` output that has a template (Cisco, Arista, Juniper, FortiGate, Si-R and others, via ntc-templates) is read as a table. Rows are matched by interface, neighbor or route, and only the changed columns are shown. If lines outside the table changed, the line comparison is shown as well. With the device type left on Auto, or when there is no template, `show` output is compared line by line.
 - **Logs with many commands:** If one file contains several configs and `show` outputs, they are split by command and compared one by one.
 - **Batch comparison:** Pick a "before" folder and an "after" folder; files are paired by file name or hostname and compared together.
 - **AI analysis (optional):** Ask an AI model for the key points and impact of the differences. Works with OpenAI-compatible and Anthropic APIs, and with local CLIs.
@@ -204,7 +204,7 @@ Run `driftpilot --help` to see all commands, or read the [command-line guide](do
 
 ## Status
 
-Version 0.2.15 (preview). The UI and output formats may still change. Bug reports and sample configs that DriftPilot reads badly are welcome in [Issues](https://github.com/yusaku-umemoto/DriftPilot/issues) — please replace real addresses, hostnames and secrets with example values first.
+Version 0.2.16 (preview). The UI and output formats may still change. Bug reports and sample configs that DriftPilot reads badly are welcome in [Issues](https://github.com/yusaku-umemoto/DriftPilot/issues) — please replace real addresses, hostnames and secrets with example values first.
 
 ## License
 

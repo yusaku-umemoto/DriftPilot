@@ -60,7 +60,7 @@ __all__ = [
 ]
 
 # 見分けの規則・木の作り方と、brace_tree の版をまとめた版
-TREE_VERSION = "panos-tree-v4"
+TREE_VERSION = "panos-tree-v5"
 # まとめた元の版(テストが固定して、変えたときに気づけるようにする)
 COMPOSED_OF = (BRACE_TREE_VERSION,)
 

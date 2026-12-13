@@ -77,6 +77,11 @@
             </button>
           </div>
         </div>
+        <!-- 添付の一覧と「添付…」（REQ-412 / ADR-0276）。一覧の 1 件は名前・大きさ・種類・状態・外すボタン。文は Python が渡す（textContent だけで描く） -->
+        <div class="pilot-attach">
+          <button type="button" class="pilot-button pilot-button--secondary" id="ai-attach" data-text="compare.ai.attach"></button>
+          <ul class="pilot-attach-list" id="ai-attachments" data-label="compare.ai.attachments" hidden></ul>
+        </div>
         <div class="pilot-voice-status" id="voice-status" hidden>
           <span class="pilot-voice-level" aria-hidden="true"><span class="pilot-voice-level-bar" id="voice-level-bar"></span></span>
           <span id="voice-elapsed" aria-hidden="true"></span>

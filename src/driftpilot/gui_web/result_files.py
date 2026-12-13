@@ -26,6 +26,8 @@ from driftpilot.screen_model.model import (
     RedactError,
     Report,
     ScreenInput,
+    attachments_sent_multi,
+    attachments_sent_outcome,
     compare_report,
     export_bytes,
     export_words,
@@ -80,6 +82,7 @@ def report_plan(
     first_request: str | None,
     held: int | None,
     masked: bool,
+    attachments_sent: bool = False,
 ) -> ReportPlan:
     """1 組の結果(outcome)か、まとめての結果(multi)かで、報告書の作り手と AI の解析の一覧を決める。
 
@@ -87,12 +90,18 @@ def report_plan(
     まとめてのとき、やり取りは全体で 1 つ。全体の答えを入れた組(whole_holder)の行に付け、無ければ
     held(組を選んで聞いた答えの組。REQ-312 §4.3)の行に付ける。どちらも無ければ付けない(ADR-0152 決定7・決定10)。
     どちらの結果も無いときは ValueError(窓は出力してよいか確かめてから呼ぶ)。
+    attachments_sent が真(続けての質問でファイルのままの添付を渡した会話。REQ-423)なら、やり取りを付ける組の解析に
+    伏せていない添付の印を付けてから作る(伏せる出力はその答えとやり取りを入れない)。
     """
     if outcome is not None:
+        if attachments_sent:
+            outcome = attachments_sent_outcome(outcome)
         build = partial(compare_report, inp, outcome, turns=turns, first_request=first_request, masked=masked)
         return ReportPlan(build=build, analyses=[outcome.llm])
     if multi is None:
         raise ValueError("no result to report")
+    if attachments_sent:
+        multi = attachments_sent_multi(multi, held)
     analyses = [*(pair.outcome.llm for pair in multi.pairs), multi.llm]
     holder = whole_holder(multi)
     if holder is None:

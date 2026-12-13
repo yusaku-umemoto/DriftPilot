@@ -70,7 +70,10 @@ MaskKind = Literal["mask", "pass"]
 
 # 秘密の一覧のコマンド。打ったコマンド(`|` の前)か組のキーが、語の数が同じで語ごとに一覧の語の頭の部分なら当たり、
 # 行の比較の本文・全文を除外する(ADR-0199 決定5、ADR-0202 決定3。`sh snmp comm` のような略した形も当たる)。
-SECRET_SHOW_COMMANDS: tuple[str, ...] = ("show crypto isakmp key", "show snmp community")
+# `show snmp-server` は 2026-12-12 に足した(コーパスの調べの J-2。Aruba AOS-Switch。コミュニティ名の表と、trap の送り先のコミュニティ名の
+# 表が出る)。一覧の語に `-` があるときは、打った語が最初の `-` より後ろまであるときだけ当たる(`snmp-s`・`snmp-server` は当たり、
+# `snmp`・`sn` は当たらない。`show snmp` は別のコマンドで、今までどおり送る。`-` の無い今までの語の照らし方は変えない)
+SECRET_SHOW_COMMANDS: tuple[str, ...] = ("show crypto isakmp key", "show snmp community", "show snmp-server")
 # 秘密の一覧の照らし方の名前。照らし方を変えたことが指紋に出るよう、指紋の元に入れる(ADR-0202 決定3)
 SECRET_SHOW_MATCH = "word-prefix"
 
@@ -80,7 +83,8 @@ def _matches_secret_words(command: str) -> str | None:
     for secret in SECRET_SHOW_COMMANDS:
         secret_words = secret.split()
         if len(words) == len(secret_words) and all(
-            word and secret_word.startswith(word) for word, secret_word in zip(words, secret_words, strict=True)
+            word and secret_word.startswith(word) and ("-" not in secret_word or len(word) > secret_word.index("-"))
+            for word, secret_word in zip(words, secret_words, strict=True)
         ):
             return secret
     return None
@@ -280,6 +284,9 @@ class MaskPattern:
 # 暗号化の型を表す語(Cisco / Arista の 0・5・7・8・9 など、Arista の 8a、sha512)。値の前に任意で入る
 _T = r"(?: (?:\d+|8a|sha512))?"
 _V = r"(?P<secret>\S+)"
+# REQ-427。HSRP・VRRP の認証の値の前に置ける語(`text `・`md5 key-chain `。どちらも無くてもよい)。表の MSK-179・180・183 と、
+# 形の一覧(UNS-10・12・21)が「伏せて送る形を除く」先読みで、同じ定数を使う(除く集まりと伏せる集まりを一致させる)
+_HSRP_AUTH_KIND = r"(?:text |md5 key-chain )?"
 _LEVEL = r"(?: level-[12])?"
 # 値の後ろに許す形。列挙した語だけで、列挙に無い語(大文字・小文字や秘密語の有無によらない)が続く行は表に当たらず送らない
 # (書式を確かめていない形は足さない。未知の後続の値を送らないため)。
@@ -368,6 +375,29 @@ def _guarded(head: str) -> str:
     return rf"(?={head}){_NO_GATE}{head}"
 
 
+# REQ-429(ADR-0282 追記。AAA のブロックの行は、伏せる表で伏せる)。`radius server`・`tacacs server`・`aaa group server`・
+# `aaa server radius dynamic-author` の下の行で、秘密らしい部分を含む最初の語より後ろを伏せる(MSK-184〜187。入口は GH-57〜60)。
+# 語の一覧は config_parser/global_.py の SECRETISH_PARTS と同じ 11 語。config_parser を import しない(CommandPilot が写す
+# 伏せる 2 ファイルの外への依存を増やさないため)ので写して持ち、同じことを tests/test_req429_aaa_block_secretish_mask.py が確かめる
+SECRETISH_PARTS = ("pass", "phrase", "hash", "crypt", "secret", "cipher", "token", "cred", "pwd", "psk", "digest")
+_SECRETISH = "|".join(SECRETISH_PARTS)
+# 前の語(秘密らしい最初の語より前の語)。次のどれも含まない語だけ。含む行は当てず、今の判定のまま残す
+#   - 秘密らしい部分(最初の語を 1 つに決めるため。記号の付いた `hashed=<値>` の形も外れ、表に当たらず送らない側に落ちる)
+#   - 秘密語のかたまり(ゲートと同じ数え方。`key 7 <値> hashed <値>` のように、前の語が値を持つ形を伏せる行に当てない)
+#   - 値の頭(`$M$`・`$9$`・`%^%#`)・`value` のタグ・`key-string`(秘密語の判定の例外と同じ)
+# 語の一覧は読み込み時の SECRET_WORDS で、設定で足した利用者の語は含まない(`_ALGO` と同じ限界)
+_AAA_BEFORE_WORD = (
+    rf"(?!\S*(?i:{_SECRETISH}))"
+    rf"(?!\S*(?<![A-Za-z0-9_-])(?i:{_ALL_SECRET_PIECES})(?![A-Za-z0-9_-]))"
+    + "(?!\\S*(?:" + "|".join(re.escape(prefix) for prefix in SECRET_VALUE_PREFIXES) + "))"
+    + r"(?!</?value)(?!key-string(?: |$))\S+ "
+)
+# 秘密らしい最初の語(英数字・`_`・`-` だけの語)と、その後ろの行の終わりまで(1 つの伏せる位置)
+_AAA_SECRETISH = rf"(?:{_AAA_BEFORE_WORD})*[A-Za-z0-9_-]*(?i:{_SECRETISH})[A-Za-z0-9_-]* (?P<secret>\S+(?: \S+)*)"
+# 行の頭の形の、頭の後ろの条件: 後ろのどこかに秘密らしい部分を含む語があり、その後ろに語がある
+_AAA_TAIL = rf"(?=(?:\S+ )*\S*(?i:{_SECRETISH})\S* \S)"
+
+
 MASK_PATTERNS: tuple[MaskPattern, ...] = (
     # --- 利用者・特権(Cisco / Arista / NX-OS) ---
     MaskPattern(
@@ -425,11 +455,17 @@ MASK_PATTERNS: tuple[MaskPattern, ...] = (
         "MSK-16", "top", r"snmp-server engineID (?:local|remote \S+(?: udp-port \d+)?) (?P<secret>\S+)", "mask",
         "snmp-server engineID local <値>", "Cisco / Arista",
     ),
+    # MSK-17 は 2026-12-12 に pass から mask に変えた(決定者の決定。構造化比較は同じ語を `global.snmp.hosts[].community` として
+    # 伏せるので、行の判定も伏せる側にそろえる)。v1・v2c のコミュニティ名(MSK-101)と同じ書き方で、利用者の名前だけを伏せ、後ろは
+    # `udp-port <番号>` と確かめた通知の種類だけを送る。後ろにほかの語が続く行・名前が `"` で始まる行は当たらず、送らない(GH-51)。
+    # IOS-XR の `snmp-server vrf <名前>` の塊の中の同じ形(`host <アドレス> … version 3 <水準> <利用者>`)は、表の行を足さず送らない(GH-52)
     MaskPattern(
         "MSK-17", "top",
-        r"snmp-server host \S+(?: vrf \S+)?(?: (?:traps|informs))? version 3 (?:auth|noauth|priv) \S+(?: \S+)*", "pass",
-        "snmp-server host 192.0.2.30 vrf MGMT version 3 auth USER-WRITE", "Arista",
-        note="version 3 の auth / priv はセキュリティの水準で、後ろは利用者名",
+        r"snmp-server host \S+(?: vrf \S+)?(?: (?:traps|informs))? version 3 (?:auth|noauth|priv)"
+        rf" {_KW}(?P<secret>[^\"\s]\S*){_TAIL}",
+        "mask", "snmp-server host 192.0.2.30 vrf MGMT version 3 auth <値> udp-port 162",
+        "Cisco IOS / IOS-XE / NX-OS / Arista / Allied Telesis AW+",
+        note="version 3 の auth / noauth / priv はセキュリティの水準で、後ろは利用者の名前。名前だけを伏せる(構造化比較と同じ)",
     ),
     # --- 秘密語の無い SNMP の通知先(ADR-0198 決定2・4。GATE_HEADS の GH-01〜03 の頭に当たって表を引く) ---
     MaskPattern(
@@ -1098,6 +1134,70 @@ MASK_PATTERNS: tuple[MaskPattern, ...] = (
         "pass", "Accepted publickey for labuser from 192.0.2.11 port 50001 ssh2: ED25519 SHA256:EXAMPLEfingerprint0123",
         "Linux (sshd)", note="sshd の認証の成功のログ。鍵の指紋は公開鍵の要約で秘密ではない。後ろに語が付く行は当てない",
     ),
+    # REQ-420(ADR-0281 追記。穴 5)。Junos の trap-group の名前は SNMP v1・v2c の trap のコミュニティ名として送られる
+    MaskPattern(
+        "MSK-176", "top", r'set snmp trap-group (?P<secret>"[^"]*"|[^"\s]+)(?: \S+)*', "mask",
+        "set snmp trap-group <値> targets 192.0.2.1", "Junos",
+    ),
+    MaskPattern(
+        "MSK-177", "snmp", r'trap-group (?P<secret>"[^"]*"|[^"\s;{]+)(?: \S+)*(?: \{|;)?', "mask",
+        "trap-group <値> {", "Junos",
+    ),
+    # REQ-421(ADR-0281 追記。穴 6)。FortiGate の読み方(config_parser)が秘密の欄としている名前のうち、MSK-74 に無い物の平文の `set <欄> <値>`。
+    # 名前は表にそのまま書く(config_parser は読み込まない。対応は tests/test_req421_fortigate_secret_fields_line.py が結ぶ)。
+    # ENC の形は MSK-73 が先に当たる。値の後ろに語が続く ENC の行は、ここでは当てず今までどおり送らない側に落とす(後ろの語に値が残らないように)
+    MaskPattern(
+        "MSK-178", "*", r'set (?:auth-password-l1|auth-password-l2|auth-token|authpasswd|inter-controller-key|n-mhae-key|passwd1|passwd2|passwd3|password2|priv-key|psksecret-remote|sso-credential|hostkey-[^\s"]+) (?!ENC(?: |$))(?P<secret>"[^"]*"|[^"\s]+)(?: \S+)*', "mask",
+        "set sso-credential <値>", "FortiGate",
+    ),
+    # REQ-427(ADR-0282 追記。HSRP・VRRP の認証は伏せて送る)。値は 1 語で、値の後ろに語が続く行は当てず、今までどおり形の一覧(UNS-10〜12・21・22)が
+    # 送らない。`md5 key-chain <名前>` は名前を伏せる。`key-string` の行(MSK-24)・AOS-CX の `authentication text plaintext|ciphertext <値>`(MSK-106)・
+    # `vrrp <番号> authentication <値>`(MSK-105)は先に当たる今の行のまま。キーワードは大文字・小文字を問わない。形の一覧が除く形は、同じ定数から作る
+    MaskPattern(
+        "MSK-179", "*", rf"(?i:standby (?:\d+ )?authentication {_HSRP_AUTH_KIND})(?P<secret>\S+)", "mask",
+        "standby 1 authentication text <値>", "Cisco IOS (HSRP)",
+    ),
+    MaskPattern(
+        "MSK-180", "hsrp", rf"(?i:authentication {_HSRP_AUTH_KIND})(?P<secret>\S+)", "mask",
+        "authentication md5 key-chain <値>", "Cisco NX-OS (HSRP)",
+    ),
+    MaskPattern(
+        "MSK-181", "*", r"(?i:vrrp \d+ (?:peer )?authentication text )(?P<secret>\S+)", "mask",
+        "vrrp 1 authentication text <値>", "Cisco IOS / Arista (VRRP)",
+    ),
+    MaskPattern(
+        "MSK-182", "*", r"(?i:vrrp \d+ peer authentication )(?P<secret>\S+)", "mask",
+        "vrrp 1 peer authentication <値>", "Arista (VRRP)",
+    ),
+    MaskPattern(
+        "MSK-183", "vrrp", rf"(?i:authentication {_HSRP_AUTH_KIND})(?P<secret>\S+)", "mask",
+        "authentication text <値>", "Cisco NX-OS / IOS / IOS-XR (VRRP)",
+    ),
+    # REQ-429(ADR-0282 追記。AAA のブロックの行は、伏せる表で伏せる)。4 つの場所の下の行で、秘密らしい部分(SECRETISH_PARTS)を含む
+    # 最初の語より後ろを 1 つの記号にする。当たった語と、その前は送る。式は 4 つとも同じで、場所だけが違う。
+    # 入口は GH-57〜60(頭の語は address・client・server・server-private に絞る。ほかの頭の語で、秘密語も無い行は今までどおり送る)。
+    # `key …`・`pac key …`・`server-key …` の行は秘密語で今までも表を引くので、今の行(MSK-165 など)のまま。
+    # 秘密らしい語より前に秘密語・値の頭がある行(`key 7 <値> hashed <値>`)・記号の付いた語(`hashed=<値>`)は当てず、今の判定のまま
+    MaskPattern(
+        "MSK-184", "radius server", _AAA_SECRETISH, "mask",
+        "address ipv4 192.0.2.30 auth-port 1812 hashed <値>", "Cisco IOS-XE (radius server)",
+        note="`radius server <名前>` の下の行。秘密らしい語(hash・crypt・cipher など)より後ろを 1 つ伏せる。その語と前は送る",
+    ),
+    MaskPattern(
+        "MSK-185", "tacacs server", _AAA_SECRETISH, "mask",
+        "address ipv4 192.0.2.31 encrypted <値>", "Cisco IOS-XE (tacacs server)",
+        note="`tacacs server <名前>` の下の行。MSK-184 と同じ",
+    ),
+    MaskPattern(
+        "MSK-186", "aaa group server", _AAA_SECRETISH, "mask",
+        "server-private 192.0.2.32 hashed <値>", "Cisco IOS / Arista (aaa group server)",
+        note="`aaa group server …` の下の行。MSK-184 と同じ",
+    ),
+    MaskPattern(
+        "MSK-187", "aaa server radius dynamic-author", _AAA_SECRETISH, "mask",
+        "client 192.0.2.33 hashed <値>", "Cisco IOS (dynamic-author)",
+        note="`aaa server radius dynamic-author` の下の行。MSK-184 と同じ(後ろに `server-key …` が続けば、それも含めて伏せる)",
+    ),
 )
 
 # --- 利用者に見える説明の英語の版(REQ-259 / ADR-0190 決定3) ---
@@ -1112,7 +1212,7 @@ MASK_NOTES_EN: dict[str, str] = {
     "MSK-13": "The body of the key is in the profile",
     "MSK-14": "What follows the community name (RO / RW / view / group / ACL name) is sent",
     "MSK-15": "Masks the auth and priv keys and the localized / engineID values",
-    "MSK-17": "For version 3, auth / priv is the security level, and what follows is the user name",
+    "MSK-17": "For version 3, auth / noauth / priv is the security level, and what follows is the user name. Only the name is masked (the same as the structured comparison)",
     "MSK-92": "Enabling traps on an interface",
     "MSK-99": "Only what is inside the double quotes is masked",
     "MSK-100": "`clear` and `encrypted` are words for the type of the value",
@@ -1187,6 +1287,10 @@ MASK_NOTES_EN: dict[str, str] = {
     "MSK-173": "The process name of sshd. Only the columns of ps aux or ps -ef may come before it",
     "MSK-174": "The log of a failed sshd authentication. A line with more words after it is not matched",
     "MSK-175": "The log of a successful sshd authentication. The key fingerprint is a digest of the public key, not a secret. A line with more words after it is not matched",
+    "MSK-184": "A line under `radius server <name>`. What follows the first word that contains a secret-like part (hash, crypt, cipher, ...) is masked as one value. That word and what is before it are sent",
+    "MSK-185": "A line under `tacacs server <name>`. The same as MSK-184",
+    "MSK-186": "A line under `aaa group server ...`. The same as MSK-184",
+    "MSK-187": "A line under `aaa server radius dynamic-author`. The same as MSK-184 (a following `server-key ...` is masked with it)",
 }
 # 出どころの英語の版(日本語の出どころだけ。ほかはもともと英語)
 _SOURCES_EN: dict[str, str] = {
@@ -1227,7 +1331,7 @@ _ID = re.compile(r"MSK-\d{2,}")
 # 秘密語は無いが、値に秘密か認証の ID が入る行の形(ADR-0137 決定3)。行(語を1つの空白で区切ったもの)に fullmatch すれば、
 # 表を引かずに送らない。新しい形が分かったら足す。UNS-06〜09 は ADR-0140 決定4(ASA)。
 # UNS-09 は URL の中のパスワード(`<英字>://<語>:<語>@`)を行のどこかで探すため、前後を `.*` にする(行は改行を含まない)
-# UNS-10〜14 は ADR-0141(HSRP・VRRP の認証とセルラーのモデム)。key-string の行は表の MSK-24 で伏せるため除く
+# UNS-10〜14 は ADR-0141(HSRP・VRRP の認証とセルラーのモデム)。key-string の行は表の MSK-24 で伏せるため除く(UNS-21・22 も同じ)
 # UNS-15 は ADR-0161(FortiGate の SNMP コミュニティ名。v1・v2c では実質のパスワード)。語 name を秘密語にすると
 # ほとんどの名前の行が送れなくなるため、場所を `config system snmp community` に限る(場所が分からない入力では当たらない)
 # UNS-16 は ADR-0191(富士通 Si-R の BGP の認証の鍵。`bgp neighbor <n> authentication <値> [encrypted]`)。語が authentication で
@@ -1243,9 +1347,11 @@ UNSENT_FORMS: tuple[tuple[str, str], ...] = (
     ("UNS-08", r"ssh authentication publickey .+"),
     # 頭の `.*` は英小文字でない文字で終わる形にする(不具合の調べ 2026-12-09 の A8。長い 1 行で 2 乗にならないよう。当たる行は同じ)
     ("UNS-09", r"(?:.*[^a-z])?[a-z]+://[^/\s:@]+:[^/\s@]+@.*"),
-    ("UNS-10", r"standby (?:\d+ )?authentication (?!.*\bkey-string\b).+"),
-    ("UNS-11", r"vrrp \d+ (?:peer )?authentication text (?!.*\bkey-string\b).+"),
-    ("UNS-12", r"authentication (?!.*\bkey-string\b).+"),
+    # UNS-10〜12・21・22 は REQ-427(2026-12-12)で、伏せて送る形(表の MSK-179〜183。値が 1 語の行)を先読みで除く形に狭めた。
+    # 値の後ろに語が続く行など、除かれない形は今までどおり送らない。除く先読みは大文字・小文字を問わない(`(?i:…)`。形の一覧は元の行にも当てるため)
+    ("UNS-10", rf"standby (?:\d+ )?authentication (?!.*\bkey-string\b)(?!(?i:{_HSRP_AUTH_KIND})\S+$).+"),
+    ("UNS-11", r"vrrp \d+ (?:peer )?authentication text (?!.*\bkey-string\b)(?!\S+$).+"),
+    ("UNS-12", rf"authentication (?!.*\bkey-string\b)(?!(?i:{_HSRP_AUTH_KIND})\S+$).+"),
     ("UNS-13", r"(?:no )?(?:lte|gsm|cdma) .+"),
     ("UNS-14", r"profile id \d+ apn .+"),
     ("UNS-15", r"set name .+"),
@@ -1254,6 +1360,36 @@ UNSENT_FORMS: tuple[tuple[str, str], ...] = (
     ("UNS-18", r"set name .+"),
     ("UNS-19", r"data .+"),  # ADR-0199 決定4 (F5)
     ("UNS-20", r"\u9375\s*[:\uff1a]\s*.+"),  # ADR-0199 決定5 (ヤマハ)
+    # UNS-21・22 は 2026-12-12 の決定(ADR-0141 決定2 の見直し。VRRP の認証の値を送らない)。
+    # UNS-21 は祖先が `vrrp` で始まるときの `authentication …`(NX-OS の `vrrp 1` の下・IOS の `vrrp 1 address-family ipv4|ipv6` の下。
+    # hsrp の UNS-12 と同じ扱い)。AOS-CX の `authentication text plaintext|ciphertext <値>` は今までどおり GH-05 と表の MSK-106 で伏せる
+    ("UNS-21", rf"authentication (?!.*\bkey-string\b)(?!text (?:plaintext|ciphertext) )(?!(?i:{_HSRP_AUTH_KIND})\S+$).+"),
+    # UNS-22 は `text` の語が無い `vrrp <番号> peer authentication <値>`(Arista)。peer の無い `vrrp <番号> authentication <値>` は
+    # GH-04 と表の MSK-105 が値を伏せる(ADR-0198 決定2・3)ので、ここには入れない
+    ("UNS-22", r"vrrp \d+ peer authentication (?!.*\bkey-string\b)(?!(?i:text )?\S+$).+"),
+    # UNS-23〜28 は 2026-12-12。CommandPilot の安全点検が見つけた、秘密語の無い秘密の行(機器の上の Linux のコマンド・ログ・設定ファイルの行)。
+    # 値の形は見ない。値を伏せる行は足さず、当たった行は行ごと送らない。行のどこにあっても当てる(頭の `.*` は UNS-09 と同じ考え方で、
+    # 決まった文字の前で終わる形にする)。大文字のキーワードは masking.py の大文字・小文字を問わない当て方が拾う
+    # UNS-23 は SQL の `IDENTIFIED BY <値>`・`IDENTIFIED WITH <方式> BY|AS <値>`(`IDENTIFIED BY PASSWORD …` は秘密語で今までも送らない)
+    ("UNS-23", r"(?:.*[^a-z])?identified (?:by|with \S+ (?:by|as)) .+"),
+    # UNS-24 は http・https の URL の、`:` の無い利用者の部分(`https://<トークン>@<ホスト>`)。`:` のある形は UNS-09。
+    # 利用者の名前かトークンかは値の形でしか分からないので、長さを見ずに送らない。ほかの方式(scp・ssh・ftp など)の `<利用者>@` は今までどおり送る
+    ("UNS-24", r"(?:.*[^a-z])?https?://[^/\s:@]+@.*"),
+    # UNS-25 は npm の `//<ホスト>/:_authToken`・`:_auth` の値(`npm config set <名前> <値>` と、.npmrc の `<名前>=<値>`)
+    ("UNS-25", r".*:_auth(?:Token)?(?: ?= ?| )\S.*"),
+    # UNS-26 は Oracle の道具の `<利用者>/<値>[@<接続先>]`(利用者は英字か `_` で始まる語。`sqlplus / as sysdba`・`sqlplus /nolog`・`control=/…`・`exp 5/3` は当たらない)
+    ("UNS-26", r"(?:.*[^\w.-])?(?:sqlplus|sqlldr|rman|expdp|impdp|exp|imp) (?:-\S+ |(?:target|catalog|auxiliary) )*[\"']?[a-z_][\w$#.]*/[^\s@/]+(?:[@ ].*)?"),
+    # UNS-27 は `lftp -u <利用者>,<値>`(`,` の無い `-u <利用者>` は当たらない)。`lftp` と `-u` の間の語は 8 つまで
+    # (間を `.*` にすると、長い 1 行で 2 乗になる)
+    ("UNS-27", r"(?:.*[^\w.-])?lftp (?:\S+ ){0,8}?(?:-u |--user[ =])[\"']?[^\s,]+,\S.*"),
+    # UNS-28 は `vault login <値>`。値の前に置けるのは `-<名前>=<値>` の指定と、値を取らない -no-print・-no-store・-token-only だけ
+    # (`--token <値>` のように次の語を値に取る指定は、今までどおり行の途中のコマンドの秘密の引数が伏せる。ADR-0219 決定3)。
+    # `-method=…`・`<名前>=<値>`・`-` だけの行は当たらない。`token=<値>` などは行の途中の `<名前>=<値>` が見る
+    ("UNS-28", r"(?:.*[^\w.-])?vault login (?:--?[\w-]+=\S+ |--?(?:no-print|no-store|token-only) )*[^\s=-][^\s=]*(?: .*)?"),
+    # UNS-29 は 2026-12-12(コーパスの全件を出口に通した調べ)。`community "<語> <語>"` のように、コミュニティ名が二重引用符で始まり、
+    # 引用符の中に空白がある行(Junos の `set snmp community "<値>" …`、`snmp-server community "<値>" …`)。表の MSK-14・MSK-79 は
+    # 空白までの 1 語だけを伏せるので、2 語目から後ろが残っていた。引用符の中に空白の無い行は当たらず、今までどおり表で伏せる
+    ("UNS-29", r'(?:.* )?community "[^" ]* .*'),
 )
 # 形の一覧の場所の条件(書き方は表の scope と同じ)。ここに無い形はどこでも当てる
 UNSENT_FORM_SCOPES: dict[str, str] = {
@@ -1264,6 +1400,7 @@ UNSENT_FORM_SCOPES: dict[str, str] = {
     "UNS-17": "config switch-controller snmp-community",
     "UNS-18": "config snmp-community",
     "UNS-19": "ltm data-group internal",
+    "UNS-21": "vrrp",
 }
 # 形の一覧の頭(REQ-198)。割れた秘密の行のかたまりの判定にだけ使い、値が次の行にある「頭だけの行」を見つける。
 # 形の一覧の全部の ID に1つずつ置く。UNS-09 は行が URL の途中(`<英字>://` の後ろに `/` が無い)で終わる形
@@ -1288,6 +1425,15 @@ UNSENT_FORM_HEADS: tuple[tuple[str, str], ...] = (
     ("UNS-18", r"set name"),
     ("UNS-19", r"data"),
     ("UNS-20", r"\u9375\s*[:\uff1a]"),
+    ("UNS-21", r"authentication"),
+    ("UNS-22", r"vrrp \d+ peer authentication"),
+    ("UNS-23", r"(?:.*[^a-z])?identified (?:by|with \S+ (?:by|as))"),
+    ("UNS-24", r"(?:.*[^a-z])?https?://[^/\s@]*"),
+    ("UNS-25", r".*:_auth(?:Token)?(?: ?=)?"),
+    ("UNS-26", r"(?:.*[^\w.-])?(?:sqlplus|sqlldr|rman|expdp|impdp|exp|imp) (?:-\S+ |(?:target|catalog|auxiliary) )*[\"']?[a-z_][\w$#.]*/"),
+    ("UNS-27", r"(?:.*[^\w.-])?lftp (?:\S+ ){0,8}?(?:-u|--user)(?: [\"']?[^\s,]+,)?"),
+    ("UNS-28", r"(?:.*[^\w.-])?vault login"),
+    ("UNS-29", r'(?:.* )?community "[^" ]*'),
 )
 
 # 行の頭の形の入口(ADR-0198 決定2。REQ-277)。秘密語が無くても、行(字下げを除き、語を1つの空白で区切ったもの)の頭から
@@ -1370,11 +1516,72 @@ GATE_HEADS: tuple[tuple[str, str], ...] = (
     ("GH-34", r"username \S+ (?:\S+ )*?(?:pass|passw|passwo|passwor|sec|secr|secre)(?: \d+)? \S"),
     ("GH-35", r"ena(?:b|bl|ble)? (?:pass|passw|passwo|passwor|sec|secr|secre)(?: |$)"),
     ("GH-36", r"snmp-server comm(?:u|un|uni|unit)? \S"),
+    # REQ-420(ADR-0281 追記。穴 5)。Junos の `snmp` の下の `trap-group <名前> …`(波括弧の形と、構造化比較が分けた葉)。場所の条件は snmp
+    ("GH-37", r"trap-group \S"),
+    # REQ-421(ADR-0281 追記。穴 6)。FortiGate の秘密の欄の `set <欄> <値>`(MSK-178)。名前は MSK-178 と同じ。場所を問わない
+    ("GH-38", r'set (?:auth-password-l1|auth-password-l2|auth-token|authpasswd|inter-controller-key|n-mhae-key|passwd1|passwd2|passwd3|password2|priv-key|psksecret-remote|sso-credential|hostkey-[^\s"]+) \S'),
+    # 2026-12-11 の安全点検。秘密語の無い秘密の行。表の行は足さず、送らない側に落とす(ADR-0198 決定3 と同じ扱い)。場所の条件は付けない。
+    # GH-39 は IOS・IOS-XE の EIGRP の名前つきの形の `authentication mode hmac-sha-256 [0|7] <値>`(`authentication mode md5` は当たらない)
+    # GH-40 は IOS の手で入れる IPsec の鍵 `set session-key inbound|outbound …`(`cipher` の語がある esp の形は今までも表を引く)
+    # GH-41 は NX-OS の BFD の認証の 16 進の鍵(`key <値>` の形は秘密語 key で今までも表を引く)
+    # GH-42〜45 は Huawei VRP。GH-42 は方式が hmac-…・keyed-…・sha…・sm3 の `authentication-mode <方式> … <値>`
+    # (`cipher`・`plain` を書かない入力の形。md5 は秘密語、simple は GH-14・27 で今までも表を引く。`authentication-mode aaa` は当たらない)
+    # GH-43 は NTP の鍵、GH-44 は手で入れる IPsec の SA の 16 進の鍵、GH-45 は NHRP の認証の文字列
+    # GH-46〜49 はヤマハ。GH-46 は SNMPv2c の trap・inform の送り先のコミュニティ名(`snmpv2c host <アドレス>` だけの行は当たらない)
+    # GH-47 は SIM の PIN、GH-48 は外部メモリのファイル名の後ろに語が続く行(暗号のパスワード。`limit=` などの決まった指定は当たらない)
+    # GH-49 は YNO のアクセスコード
+    ("GH-39", r"authentication mode hmac-sha-256 \S"),
+    ("GH-40", r"set session-key (?:inbound|outbound) "),
+    ("GH-41", r"bfd authentication \S+ key-id \d+ hex-key "),
+    ("GH-42", r"(?:ospf |isis |rip )?(?:area-|domain-)?authentication-mode (?:hmac-|keyed-|sha|sm3)\S* \S"),
+    ("GH-43", r"ntp-service authentication-keyid \d+ authentication-mode "),
+    ("GH-44", r"sa (?:authentication-hex|encryption-hex) "),
+    ("GH-45", r"nhrp authentication "),
+    ("GH-46", r"snmpv2c (?:trap )?host \S+ \S"),
+    ("GH-47", r"mobile pin code "),
+    ("GH-48", r"external-memory \S+ filename (?:prefix \S+|(?!prefix )\S+) (?!(?:limit|backup|interval|line|term)=)\S"),
+    ("GH-49", r"yno access code "),
+    # GH-50 は 2026-12-12(CommandPilot の安全点検から)。FortiGate の `set <欄> <値>` で、欄の名前が秘密の語の後ろに番号・段を付けた形
+    # (`password3`・`group-secret2`・`passwd-l1` など。語が秘密語と一致しないのでゲートに当たらなかった)。表の MSK-178 にある名前
+    # (password2・passwd1〜3・auth-password-l1・l2)は GH-38 と表で今までどおり値を伏せ、それ以外は表に行が無いので送らない。場所を問わない
+    ("GH-50", r"set (?:[a-z0-9]+-)*(?:password|passwd|secret|passphrase)(?:-l\d|\d+) \S"),
+    # GH-51・52 は 2026-12-12(コーパスの調べの J-1。決定者の決定)。SNMPv3 の通知先の行(GH-01・GH-22 が外している本当の v3 の構文)。
+    # 水準の語のうち noauth は秘密語でないので、今までは表を引かずにそのまま送っていた(auth・priv は秘密語で、MSK-17 の pass で送っていた)。
+    # GH-51 は利用者の名前を伏せる表の行(MSK-17)を引き、当たらない形(後ろに確かめていない語が続く行など)は送らない。
+    # GH-52 は GH-22 と同じ場所(`snmp-server vrf <名前>` の塊の中)。表の行は無く、送らない側に落とす(auth・priv の行は今までも
+    # 送らなかった。noauth の行をそろえる)。かたまりの判定は場所を見ないので、`version 3 <水準>` まで書いて絞る
+    ("GH-51", r"snmp-server host \S+(?: vrf \S+)?(?: (?:traps|informs))? version 3 (?:auth|noauth|priv) "),
+    ("GH-52", r"host \S+(?: (?:clear|encrypted))?(?: (?:traps|informs))? version 3 (?:auth|noauth|priv) "),
+    # GH-53〜56 は REQ-427(2026-12-12。HSRP・VRRP の認証を伏せて送る)。表の MSK-179〜183 を引く入口。
+    # `vrrp <番号> authentication text …` は GH-04、`md5` の語がある行は秘密語で、今までも表に届く。足すのは届かない形:
+    # GH-53 は IOS の `standby [<番号>] authentication `、GH-54 は `vrrp <番号> peer authentication `、
+    # GH-55・56 は NX-OS などの `hsrp`・`vrrp` の下の `authentication `(場所の条件は GATE_HEAD_SCOPES。かたまりの判定は場所を見ない)
+    ("GH-53", r"standby (?:\d+ )?authentication "),
+    ("GH-54", r"vrrp \d+ peer authentication "),
+    ("GH-55", r"authentication "),
+    ("GH-56", r"authentication "),
+    # GH-57〜60 は REQ-429(2026-12-13。AAA のブロックの行を伏せる表で伏せる)。表の MSK-184〜187 を引く入口。頭の語は絞る
+    # (設計側の決定。広い入口にすると、かたまりの判定が場所を見ないため、場所の外の行まで送らなくなる)。頭の後ろに、秘密らしい部分を含む語と
+    # その後ろの語がある行だけ。秘密語のある行は今のゲートで表に届くので、_guarded で外す(今の判定と記録の形のまま)。
+    # GH-57 は `radius server` の下の `address `、GH-58 は `tacacs server` の下の `address `、
+    # GH-59 は `aaa group server` の下の `server `・`server-private `、GH-60 は `aaa server radius dynamic-author` の下の `client `
+    ("GH-57", _guarded(rf"address {_AAA_TAIL}")),
+    ("GH-58", _guarded(rf"address {_AAA_TAIL}")),
+    ("GH-59", _guarded(rf"(?:server|server-private) {_AAA_TAIL}")),
+    ("GH-60", _guarded(rf"client {_AAA_TAIL}")),
 )
 # 行の頭の形の場所の条件(書き方は UNSENT_FORM_SCOPES と同じ)。ここに無い形はどこでも当てる
 GATE_HEAD_SCOPES: dict[str, str] = {
     "GH-05": "vrrp",
     "GH-22": "snmp-server vrf",
+    "GH-52": "snmp-server vrf",
+    "GH-37": "snmp",
+    "GH-55": "hsrp",
+    "GH-56": "vrrp",
+    "GH-57": "radius server",
+    "GH-58": "tacacs server",
+    "GH-59": "aaa group server",
+    "GH-60": "aaa server radius dynamic-author",
 }
 
 # ログの行の頭の形(ADR-0215 決定2。REQ-306)。(ID, 正規表現, 種類)。masking.py が「そのまま送る」になった行の頭(字下げの後ろ)から、

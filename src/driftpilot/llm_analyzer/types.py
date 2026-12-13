@@ -14,6 +14,7 @@ from driftpilot.llm_analyzer.prompt_parts import InstructionEdit, PromptParts
 
 if TYPE_CHECKING:  # api_error は redact → payload → types を読む(循環を避けて型の注記だけ)
     from driftpilot.llm_analyzer.api_error import ApiErrorText
+    from driftpilot.llm_analyzer.attachments import Attachment, AttachmentPlan
 
 # 値の元は driftpilot.llm_constants(画面のラベル「1 組あたり（既定 100 件）」も同じ値から作る。ADR-0167)
 from driftpilot.llm_constants import DEFAULT_MAX_DIFFS, DEFAULT_MAX_PROMPT_CHARS, is_prompt_chars
@@ -55,6 +56,9 @@ LlmReason = Literal[
     "premise_refused",
     # 比較の窓で全部の組をまとめて1回で送った。答えは本文の最初の組の行にある(ADR-0152 決定7。保存と出力の形だけで使う)
     "in_whole",
+    # 添付のある送信が、承認の照合(ApprovedPromptClient の approved_attachments)を通っていなかった。送っていない
+    # (添付は確認で見せてから送る。ADR-0276 決定5。REQ-411)
+    "attachments_unconfirmed",
 ]
 # client を作れない・渡さないときの理由(LlmRequest.unavailable)。not_approved と gave_up は一括比較が組ごとに入れ、
 # compare_failed は skip_failed の要求で比較が失敗したときに core が入れる。
@@ -95,6 +99,9 @@ _TEXTS_JA = {
     "raw_lines_invalid": "raw_lines は question があるときに、1 以上の整数か None の 2 つ組(少なくとも 1 つは整数)にしてください",
     "skip_structured_invalid": "skip_structured は question があるときに、0 以上の整数の空でない tuple にしてください",
     "skip_raw_invalid": "skip_raw は question があるときに、0 以上の整数の空でない tuple にしてください",
+    "attachments_invalid": "attachments は Attachment の tuple にしてください",
+    "attachment_target_invalid": "attachment_target は送り先の形の名前（空でない文字列）か None にしてください",
+    "on_attachments_invalid": "on_attachments は呼び出せる物にしてください",
 }
 _TEXTS_EN = {
     "max_diffs_invalid": "max_diffs must be an integer of 1 or more: {value!r}",
@@ -114,6 +121,9 @@ _TEXTS_EN = {
     ),
     "skip_structured_invalid": "skip_structured must be given with question, as a non-empty tuple of integers (0 or more)",
     "skip_raw_invalid": "skip_raw must be given with question, as a non-empty tuple of integers (0 or more)",
+    "attachments_invalid": "attachments must be a tuple of Attachment",
+    "attachment_target_invalid": "attachment_target must be the name of a destination format (a non-empty string) or None",
+    "on_attachments_invalid": "on_attachments must be callable",
 }
 _T = i18n.choose(_TEXTS_JA, _TEXTS_EN)
 
@@ -182,8 +192,26 @@ class LlmRequest:
     # 表示中の差分への質問で送らない行の差分の位置(REQ-391。単純比較の表で印の列の絞り込みで隠した行)。raw.diffs の番号
     # (show の結果なら show.raw.diffs の番号。0 から数える)。question があるときだけ使える。None なら今と同じ(送らないものは無い)
     skip_raw: tuple[int, ...] | None = field(default=None, repr=False)
+    # 参考のファイルの添付(比較の窓の AI の面。ADR-0276 / REQ-411)。名前・中身を repr に出さない。空なら今と同じ。
+    # 送り先に送れる物だけをファイルのまま接続の口に渡し、文字の添付も伏せずに送る文に入れる(analyze。見えない文字の行と PEM の塊だけは送らない)。
+    # 添付があるときは、承認の照合(ApprovedPromptClient の approved_attachments)を通らない送信はしない(attachments_unconfirmed)
+    attachments: tuple["Attachment", ...] = field(default=(), repr=False)
+    # 添付の送り先の形(wire・cli_client の定数。llm_settings.build_request が settings.api_format から入れる)。
+    # None(外の実装・client_factory を渡したとき)は、文字の添付だけ送れる扱い
+    attachment_target: str | None = None
+    # 送る前の確認に出す材料(AttachmentPlan: 送るファイル・文字の添付・送らない添付の名前と理由の種類)を受け取る。
+    # 添付があるときだけ、on_prompt_parts と同じ所で呼ぶ。比べるとき・表示するときには使わない。受け取り口の失敗は握りつぶす
+    on_attachments: "Callable[[AttachmentPlan], None] | None" = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
+        from driftpilot.llm_analyzer.attachments import Attachment  # attachments が client を読むため、使うときに読む
+
+        if not isinstance(self.attachments, tuple) or any(not isinstance(item, Attachment) for item in self.attachments):
+            raise ValueError(_T["attachments_invalid"])  # 文に中身を入れない
+        if self.attachment_target is not None and (not isinstance(self.attachment_target, str) or not self.attachment_target):
+            raise ValueError(_T["attachment_target_invalid"])
+        if self.on_attachments is not None and not callable(self.on_attachments):
+            raise ValueError(_T["on_attachments_invalid"])
         if self.skip_raw is not None:
             skip = self.skip_raw
             ok = (
@@ -316,6 +344,13 @@ class LlmAnalysis:
     masking_fingerprint: str | None = None
     secret_words: list[str] | None = None
     prompt_version: str | None = None
+    # 秘密語を伏せて送る文を作ったか(ADR-0281 決定3)。伏せずに送る選択(LlmRequest.mask_secrets が偽。ADR-0270 決定2)で
+    # 作った解析だけ偽。偽の答え・最初の依頼・やり取りは伏せる HTML の出力に入れない。保存には偽のときだけ書く(無ければ真)
+    mask_secrets: bool = True
+    # 伏せていない添付を付けて送ったか(REQ-423。ADR-0276 の追記 2026-12-12)。文字の添付の節を送る文に入れた・ファイルのままの
+    # 添付を渡す形を作った解析だけ真(送らなかった結果も真。伏せる側に寄せる)。真の答え・最初の依頼・やり取りは伏せる HTML の出力に
+    # 入れない。真偽だけで、添付の名前・数・SHA-256 は持たない。保存には真のときだけ書く(無ければ偽)
+    attachments_sent: bool = False
 
 
 DISABLED = LlmAnalysis(status="skipped", reason="disabled")

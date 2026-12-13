@@ -5,7 +5,7 @@ from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_add
 from typing import Any
 import re
 
-from hier_config import HConfig
+from hier_config import HConfig, HConfigChild
 
 from driftpilot.config_parser.ir import StaticRoute
 from driftpilot.config_parser.patterns import Pattern, apply_first
@@ -24,6 +24,8 @@ class _Ctx:
     scope_vrf: str | None = None
     asa: bool = False
     huawei: bool = False
+    # IOS-XR の `router static` の中で読んでいる address-family の版(4・6)
+    xr_version: int = 4
 
 
 def _address(token: str, version: int) -> IPv4Address | IPv6Address | None:
@@ -281,6 +283,20 @@ def _ipv6(m: re.Match[str], ctx: _Ctx) -> bool:
     return _route(m, ctx, 6)
 
 
+def _xr_heading(m: re.Match[str], ctx: _Ctx) -> bool:
+    """IOS-XR の `router static`・その中の `vrf <名前>`。見出しを解釈済みにするだけ(中の行は呼び出し側が読む)。"""
+    return True
+
+
+def _xr_address_family(m: re.Match[str], ctx: _Ctx) -> bool:
+    ctx.xr_version = 4 if m["family"] == "ipv4" else 6
+    return True
+
+
+def _xr_route(m: re.Match[str], ctx: _Ctx) -> bool:
+    return _route(m, ctx, ctx.xr_version)
+
+
 # 出口IFの名前の決まり（ADR-0127 決定2）。表の note にも同じ決まりを書く
 def _is_interface(token: str) -> bool:
     letters = token.rstrip("0123456789/.:")
@@ -342,7 +358,46 @@ PATTERNS: tuple[Pattern, ...] = (
     Pattern("static_routes.huawei_ipv6", "top", r"ipv6 route-static (?P<body>\S.*)",
             "static_routes[]", "ipv6 route-static 2001:db8:1:: 64 2001:db8::1", _huawei_ipv6,
             note=_HUAWEI_NOTE + "。宛先は IPv6 のアドレスと長さ 0〜128、next_hop は IPv6 のアドレス"),
+    # IOS-XR の `router static` の塊(その中の `vrf <名前>` も)。経路の行は今の `ip route`・`ipv6 route` と同じ手続きで読む
+    Pattern("static_routes.xr_router_static", "top", r"router static", "static_routes[]", "router static", _xr_heading,
+            note="手続き。IOS-XR の見出し。解釈済みにするだけで、中の `address-family ipv4|ipv6 unicast` と `vrf <名前>` を読む。"
+                 "子を持たない見出しも解釈済みにする"),
+    Pattern("static_routes.xr_vrf", "router static", r"vrf (?P<name>\S+)", "static_routes[].vrf", "vrf MGMT", _xr_heading,
+            note="手続き。IOS-XR の `router static` の中の VRF の見出し。中の address-family の経路の vrf を、この名前にする"),
+    Pattern("static_routes.xr_address_family", "router static", r"address-family (?P<family>ipv4|ipv6) unicast",
+            "static_routes[]", "address-family ipv4 unicast", _xr_address_family,
+            note="手続き。IOS-XR の `router static`(その中の `vrf <名前>` も)の中の見出し。中の行を経路として読む。"
+                 "unicast 以外(multicast など)の見出しは、中の行も含めて未解釈"),
+    Pattern("static_routes.xr_route", "router static af", r"(?P<body>[0-9a-fA-F:.]+(?:/[0-9]+)?(?: .+)?)",
+            "static_routes[]", "0.0.0.0/0 192.0.2.1", _xr_route,
+            note="IOS-XR の経路の行(`<宛先>/<長さ> [<出口IF>] [<次ホップ>] [<距離>] …`)。`ip route`・`ipv6 route` の後ろと同じ"
+                 "手続きで読む(版は見出しの address-family で決まる)。" + _ROUTE_NOTE +
+                 "。`description`・`bfd fast-detect`・名前の `track`・`vrflabel` などの語がある行、"
+                 "出口IFの決まりに合わない名前(`MgmtEth0/RP0/CPU0/0` など)の行は行ごと未解釈"),
 )
+
+
+def _read_xr_static(node: HConfigChild, ctx: _Ctx, interpreted: InterpretedLines) -> None:
+    """IOS-XR の `router static` の中(`vrf <名前>` の中も)を読む。読めなかった行の子孫は読まない(未解釈に残す)。"""
+    for line in node.children:
+        pattern = apply_first(PATTERNS, "router static", line.text, ctx)
+        if pattern is None:
+            continue
+        if pattern.id == "static_routes.xr_vrf":
+            # `vrf` の中の `vrf` は読まない(見出しも中も未解釈)
+            if ctx.scope_vrf is not None:
+                continue
+            interpreted.mark(line, pattern.id)
+            ctx.scope_vrf = line.text.split()[1]
+            _read_xr_static(line, ctx, interpreted)
+            ctx.scope_vrf = None
+            continue
+        interpreted.mark(line, pattern.id)
+        for route in line.children:
+            if route.children:
+                continue
+            if (found := apply_first(PATTERNS, "router static af", route.text, ctx)) is not None:
+                interpreted.mark(route, found.id)
 
 
 def extract_static_routes(
@@ -353,6 +408,8 @@ def extract_static_routes(
         ctx.scope_vrf = None
         if (pattern := apply_first(PATTERNS, "top", block.text, ctx)) is not None:
             interpreted.mark(block, pattern.id)
+            if pattern.id == "static_routes.xr_router_static":
+                _read_xr_static(block, ctx, interpreted)
         if block.text.startswith("vrf context "):
             name = block.text.removeprefix("vrf context ")
             if not name or " " in name:

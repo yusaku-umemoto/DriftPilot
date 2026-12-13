@@ -67,6 +67,12 @@ SHOW_REPLACED_SAME_KEY = "replaced_same"
 # REQ-367 で足した result.show の項目。比べない列(この窓だけの設定)のうち表に出てきた列の名前。空のときは書かない
 # (空の保存は今と 1 文字も変えない)。版を据え置いたため、無い保存も空として読む
 SHOW_SKIPPED_COLUMNS_KEY = "skipped_columns"
+# REQ-418 で足した result.llm の項目(ADR-0281 決定3)。秘密語を伏せずに送った解析(偽)のときだけ書く
+# (伏せて送った保存・解析しない保存は今と 1 文字も変えない)。版を据え置いたため、無い保存も真(伏せて送った)として読む
+LLM_MASK_SECRETS_KEY = "mask_secrets"
+# REQ-423 で足した result.llm の項目(ADR-0276 の追記 2026-12-12)。伏せていない添付を付けて送った解析(真)のときだけ書く
+# (添付なしの保存は今と 1 文字も変えない)。版を据え置いたため、無い保存も偽として読む。真偽だけで、添付の名前・数・SHA-256 は書かない
+LLM_ATTACHMENTS_SENT_KEY = "attachments_sent"
 RULE_HITS_KEY = "rule_hits"  # result.raw.options.rule_hits(ルールごとの当たった行の数。REQ-359。ルールが 0 個なら書かない)
 LINE_HITS_KEY = "line_hits"  # result.raw.options.line_hits(行ごとに当たったルールの番号。REQ-366。ルールが 0 個なら書かない)
 DEFAULT_LABEL = "compare"
@@ -352,6 +358,10 @@ def build_record(
         show.pop(SHOW_REPLACED_SAME_KEY, None)  # 0 のときは書かない(今と 1 文字も変えない。REQ-358)
     if isinstance(show := result.get("show"), dict) and not show.get(SHOW_SKIPPED_COLUMNS_KEY):
         show.pop(SHOW_SKIPPED_COLUMNS_KEY, None)  # 空のときは書かない(今と 1 文字も変えない。REQ-367)
+    if isinstance(llm := result.get(LLM_KEY), dict) and llm.get(LLM_MASK_SECRETS_KEY) is True:
+        del llm[LLM_MASK_SECRETS_KEY]  # 伏せて送ったときは書かない(今と 1 文字も変えない。REQ-418)
+    if isinstance(llm := result.get(LLM_KEY), dict) and llm.get(LLM_ATTACHMENTS_SENT_KEY) is False:
+        del llm[LLM_ATTACHMENTS_SENT_KEY]  # 伏せていない添付を付けていないときは書かない(今と 1 文字も変えない。REQ-423)
     conversation = conversation_plain(outcome)
     if conversation is None:
         del result[CONVERSATION_KEY]  # 答えが無い・やり取りの無い保存は今と1文字も変えない(auto_platform と同じ)
@@ -398,11 +408,15 @@ def _plain_conversation(conversation: Conversation | None, answered: bool) -> di
     }
 
 
-def resaved_record(record: Mapping[str, Any], conversation: Conversation | None, saved_at: datetime) -> dict[str, Any]:
+def resaved_record(
+    record: Mapping[str, Any], conversation: Conversation | None, saved_at: datetime, *, attachments_sent: bool = False
+) -> dict[str, Any]:
     """開いた保存(読み込んだ dict)を保存し直す中身(REQ-242 §4)。元の dict は変えずに写しを返す。
 
     替えるのは最上位の saved_at(同じ場所に入れる)と result.conversation(conversation_plain と同じ決まりで、置き換えるか、
     足すか、消す)だけ。ほかのキー・値・並びはそのまま残す。答えがあるかは保存の result.llm で決める。
+    attachments_sent が真(開いた後の続けての質問でファイルのままの添付を渡した。REQ-423)なら、result.llm に
+    attachments_sent: true を足す(真偽だけ。偽のときは足さず、開いた保存の印はそのまま残る)。
     """
     if saved_at.tzinfo is None or saved_at.utcoffset() is None:
         raise ValueError(_T["saved_at_timezone"])
@@ -411,6 +425,8 @@ def resaved_record(record: Mapping[str, Any], conversation: Conversation | None,
     result = copied["result"]
     llm = result.get(LLM_KEY)
     answered = isinstance(llm, dict) and llm.get("status") == "done" and isinstance(llm.get("answer"), str)
+    if attachments_sent and isinstance(llm, dict):
+        llm[LLM_ATTACHMENTS_SENT_KEY] = True
     plain = _plain_conversation(conversation, answered)
     if plain is None:
         result.pop(CONVERSATION_KEY, None)
@@ -510,6 +526,8 @@ def from_record(record: Any) -> StoredRecord:
         # 機種が自動でない保存と REQ-209 より前の保存には result.auto_platform が無い。None(自動でない)として読む
         result = {**result, AUTO_PLATFORM_KEY: None}
     if isinstance(result, dict):
+        result = _fill_llm_mask_secrets(result)
+        result = _fill_llm_attachments_sent(result)
         result = _fill_pager_marks(result)
         result = _fill_raw_options(result)
         result = _fill_show_unexplained(result)
@@ -581,6 +599,26 @@ def _read_conversation(value: Any) -> Any:
             raise _fail(f"{where}.turns[{index}]", _T["missing_items"].format(names=", ".join(absent)))
         pairs.append([turn["question"], turn["answer"]])
     return {**value, "turns": pairs}
+
+
+def _fill_llm_mask_secrets(result: dict[str, Any]) -> dict[str, Any]:
+    """伏せて送った保存と REQ-418 より前の保存には result.llm.mask_secrets が無い。真(伏せて送った)として読む。
+    元の dict は変えずに写しを返す。llm が辞書でなければ何もしない(形の違いは組み立てで断る)。
+    """
+    llm = result.get(LLM_KEY)
+    if isinstance(llm, dict) and LLM_MASK_SECRETS_KEY not in llm:
+        return {**result, LLM_KEY: {**llm, LLM_MASK_SECRETS_KEY: True}}
+    return result
+
+
+def _fill_llm_attachments_sent(result: dict[str, Any]) -> dict[str, Any]:
+    """添付なしの保存と REQ-423 より前の保存には result.llm.attachments_sent が無い。偽(添付を付けていない)として読む。
+    元の dict は変えずに写しを返す。llm が辞書でなければ何もしない(形の違いは組み立てで断る)。
+    """
+    llm = result.get(LLM_KEY)
+    if isinstance(llm, dict) and LLM_ATTACHMENTS_SENT_KEY not in llm:
+        return {**result, LLM_KEY: {**llm, LLM_ATTACHMENTS_SENT_KEY: False}}
+    return result
 
 
 def _fill_pager_marks(result: dict[str, Any]) -> dict[str, Any]:

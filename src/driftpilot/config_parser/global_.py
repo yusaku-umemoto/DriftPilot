@@ -10,7 +10,7 @@
 
 import re
 from bisect import insort
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from ipaddress import IPv4Address, ip_address
 from typing import Literal
@@ -23,6 +23,7 @@ from driftpilot.config_parser.ir import AaaServer, AaaServerGroup, Global, new_g
 from driftpilot.config_parser.management import extract_management
 from driftpilot.config_parser.patterns import Pattern, apply_first
 from driftpilot.config_parser.tracking import InterpretedLines
+from driftpilot.config_parser.type_words import split_type_and_value
 from driftpilot.config_parser.trustpoints import extract_trustpoints
 
 # 語のどれかがこれらの vtp の行は入れない(未解釈に残す。REQ-63 §3-2)。大文字小文字は区別しない
@@ -457,8 +458,25 @@ def _aaa_server_key(m: re.Match[str], ctx: _AaaBlock) -> bool:
     return True
 
 
+# 秘密らしい語の部分(ADR-0282 決定6。REQ-424・REQ-428)。`tacacs-server host`・`radius-server host` の行で、key の語より前の語のどれかが
+# この部分を(大文字・小文字を問わず)含めば、行を読まない。`hashed <値>` のように has_secret の語に無い語の後ろの値を、
+# settings に入れないため。REQ-428 で、認証サーバーのブロックとグループのブロックの中の行(語のどれか)と、dynamic-author の行
+# (server-key の語より前の語のどれか)にも同じ判定を当てた。
+# llm_analyzer.masking の `_SHAPE_KEY_PARTS` から `key`(key の後ろは外すので)と `community`(AAA の行に来ない)を
+# 除いた語と同じ(テストで確かめる)。masking を import しない: CommandPilot が写す 2 ファイルの外への依存を増やさないため
+SECRETISH_PARTS = ("pass", "phrase", "hash", "crypt", "secret", "cipher", "token", "cred", "pwd", "psk", "digest")
+
+
+def _has_secretish(words: Iterable[str]) -> bool:
+    """語のどれかが SECRETISH_PARTS の部分を(大文字・小文字を問わず)含むか。"""
+    return any(part in word.lower() for word in words for part in SECRETISH_PARTS)
+
+
 def _aaa_setting(m: re.Match[str], ctx: _AaaBlock) -> bool:
     if ctx.has_children or has_secret(m.string):
+        return False
+    # 語のどれかに秘密らしい部分があれば読まない(未解釈。REQ-428)
+    if _has_secretish(m.string.split(" ")):
         return False
     _add(ctx.item["settings"], m.string)
     return True
@@ -470,6 +488,9 @@ def _aaa_server_host(m: re.Match[str], result: Global) -> bool:
     at = next((i for i, word in enumerate(words) if word.lower() == "key"), len(words))
     rest = " ".join(words[:at])
     if has_secret(m["name"], rest):
+        return False
+    # key より前(名前の欄を含む)に秘密らしい語があれば読まない(未解釈)
+    if _has_secretish((m["name"], *words[:at])):
         return False
     server = _new_aaa_server(result, m["kind"], m["name"])
     if rest:
@@ -492,6 +513,11 @@ def _aaa_dynamic_author_setting(m: re.Match[str], ctx: _AaaBlock) -> bool:
     at = next((i for i, word in enumerate(words) if word.lower() == "server-key"), len(words) - 1)
     rest = " ".join(words[: at + 1])
     if has_secret(rest):
+        return False
+    # server-key の語より前に秘密らしい語があれば読まない(未解釈。key_configured も変えない。REQ-428)。
+    # server-key の語そのものと後ろは見ない。server-key の無い行は、すべての語が対象
+    has_server_key = words[at].lower() == "server-key"
+    if _has_secretish(words[:at] if has_server_key else words):
         return False
     if at + 1 < len(words):
         ctx.item["key_configured"] = True
@@ -522,7 +548,8 @@ def _username(m: re.Match[str], result: Global) -> bool:
     elif m["b"] is None:  # 型の無い `secret <値>`
         credential, secret_type, secret = m["kind"], None, m["a"]
     else:
-        credential, secret_type, secret = m["kind"], m["a"], m["b"]
+        secret_type, secret = split_type_and_value(m["a"], m["b"])
+        credential = m["kind"]
     result["users"][m["name"]] = {
         "name": m["name"],
         "privilege": int(privilege) if privilege is not None else None,
@@ -534,11 +561,22 @@ def _username(m: re.Match[str], result: Global) -> bool:
     return True
 
 
-def _enable(key: Literal["enable_secret", "enable_password"]) -> Callable[[re.Match[str], Global], bool]:
-    """enable secret / enable password の行を写す関数。二度目の行は後の行の値で上書きする(前の行は extract_global が未解釈に戻す)。"""
+def _enable(
+    key: Literal["enable_secret", "enable_password"], *, value_first: bool = False,
+) -> Callable[[re.Match[str], Global], bool]:
+    """enable secret / enable password の行を写す関数。二度目の行は後の行の値で上書きする(前の行は extract_global が未解釈に戻す)。
+
+    後ろが 2 語のときの型と値の分け方は username と同じ決まり(type_words.split_type_and_value)。
+    value_first は ASA の形(正規表現の value が 1 語目、type が 2 語目)。
+    """
 
     def apply(m: re.Match[str], result: Global) -> bool:
-        result[key] = {"type": m["type"], "value": m["value"]}
+        if m["type"] is None:
+            result[key] = {"type": None, "value": m["value"]}
+        else:
+            first, second = (m["value"], m["type"]) if value_first else (m["type"], m["value"])
+            enable_type, enable_value = split_type_and_value(first, second)
+            result[key] = {"type": enable_type, "value": enable_value}
         return True
 
     return apply
@@ -836,7 +874,7 @@ PATTERNS: tuple[Pattern, ...] = (
     Pattern(
         "global.aaa_server_setting", _AAA_SERVER_SCOPE, r".+", "aaa_servers.servers.*.settings",
         "address ipv4 192.0.2.10", _aaa_setting,
-        note=f"手続き。子を持たない行の原文を settings の集合に足す(重ねない。昇順)。子を持つ行と、{_SECRET_NOTE}行は未解釈",
+        note=f"手続き。子を持たない行の原文を settings の集合に足す(重ねない。昇順)。子を持つ行と、{_SECRET_NOTE}行は未解釈。語のどれかが pass・phrase・hash・crypt・secret・cipher・token・cred・pwd・psk・digest を(大文字小文字を問わず)含む行も未解釈(ADR-0282 決定6)",
     ),
     Pattern(
         "global.aaa_server_host", "top", r"(?P<kind>tacacs|radius)-server host (?P<name>\S+)(?: (?P<rest>\S.*))?",
@@ -844,7 +882,9 @@ PATTERNS: tuple[Pattern, ...] = (
         note=(
             "手続き。servers[\"<種類> <名前またはアドレス>\"] に写す(ブロックの書き方と同じ項目にまとめる)。"
             "残りに key の語(大文字小文字は区別しない)があれば、key から行の終わりまでを外して key_configured を True にする。"
-            f"外した後の残り(空でなければ)を settings の集合に1つの文字列で足す。それでも{_SECRET_NOTE}行は未解釈"
+            f"外した後の残り(空でなければ)を settings の集合に1つの文字列で足す。それでも{_SECRET_NOTE}行は未解釈。"
+            "key より前の語(名前の欄を含む)のどれかが pass・phrase・hash・crypt・secret・cipher・token・cred・pwd・psk・digest を"
+            "(大文字小文字を問わず)含む行も未解釈(ADR-0282 決定6)"
         ),
     ),
     Pattern(
@@ -858,7 +898,7 @@ PATTERNS: tuple[Pattern, ...] = (
     Pattern(
         "global.aaa_group_setting", _AAA_GROUP_SCOPE, r".+", "aaa_servers.groups.*.settings", "server name TAC-1",
         _aaa_setting,
-        note=f"手続き。子を持たない行の原文を settings の集合に足す(重ねない。昇順)。子を持つ行と、{_SECRET_NOTE}行は未解釈",
+        note=f"手続き。子を持たない行の原文を settings の集合に足す(重ねない。昇順)。子を持つ行と、{_SECRET_NOTE}行は未解釈。語のどれかが pass・phrase・hash・crypt・secret・cipher・token・cred・pwd・psk・digest を(大文字小文字を問わず)含む行も未解釈(ADR-0282 決定6)",
     ),
     Pattern(
         "global.aaa_dynamic_author", "top", r"aaa server radius dynamic-author", "aaa_servers.servers",
@@ -877,6 +917,7 @@ PATTERNS: tuple[Pattern, ...] = (
             "最初の server-key の語までを残して後ろの語(鍵の種類と値)を捨て、捨てた語が1つ以上あれば key_configured を "
             f"True にする(`ignore server-key` のように後ろの語が無ければ変えない)。残りに{_SECRET_NOTE}語があれば、"
             "行は未解釈(key_configured も変えない)。残り(空白は1つ)を settings の集合に足す(重ねない。昇順)。"
+            "server-key より前の語のどれかが同じ部分(pass・phrase・hash・crypt・secret・cipher・token・cred・pwd・psk・digest。大文字小文字を問わない)を含む行も未解釈(key_configured も変えない。ADR-0282 決定6)。"
             "鍵の値は IR のどこにも入れない。XR の入れ子の `client … vrf …` > `server-key …` は読まない"
             "(ADR-0217 決定3、REQ-310)"
         ),
@@ -902,7 +943,9 @@ PATTERNS: tuple[Pattern, ...] = (
         r"(?: role (?P<role2>\S+))?",
         "users", "username admin privilege 15 secret 9 $9$EXAMPLE", _username,
         note=(
-            "手続き。secret / password の後ろが2語なら型と値、1語なら値だけ(型は None)。"
+            "手続き。secret / password の後ろが1語なら値だけ(型は None)。2語なら、1語目が型の語(数字・sha512 など)なら型と値、"
+            "2語目が ASA の後ろの方式の語(encrypted・pbkdf2・nt-encrypted・mschap)なら値と型、"
+            "どちらでもなければ空白のある平文として2語をつないだ値(型は None)。型の語は type_words が1か所で持つ。"
             "nopassword は credential を none にし、型と値は None。"
             "role は資格の前か後ろの1回だけ読み、両方にある行と同じ名前の二度目は読まない(未解釈)。"
             "値は読み取ったまま持つ"
@@ -911,18 +954,22 @@ PATTERNS: tuple[Pattern, ...] = (
     Pattern(
         "global.enable_secret", "top", r"enable secret (?!level )(?:(?P<type>\S+) )?(?P<value>\S+)",
         "enable_secret", "enable secret 9 $9$EXAMPLE", _enable("enable_secret"),
-        note=_ONCE + "。level を含む行は読まない",
+        note=_ONCE + "。後ろが2語のときの型と値の分け方は username と同じ。level を含む行は読まない",
     ),
     # ASA の形(`enable password <値> encrypted|pbkdf2`。値が先で方式が後)。IOS の形のパターンより前に置く(REQ-307)
     Pattern(
         "global.enable_password_asa", "top", r"enable password (?P<value>\S+) (?P<type>encrypted|pbkdf2)",
-        "enable_password", "enable password EXAMPLE encrypted", _enable("enable_password"),
-        note=_ONCE + "。ASA の形で、値・方式の順(type は encrypted か pbkdf2)。level を含む行は読まない(未解釈)",
+        "enable_password", "enable password EXAMPLE encrypted", _enable("enable_password", value_first=True),
+        note=(
+            _ONCE + "。ASA の形で、値・方式の順(type は encrypted か pbkdf2)。"
+            "1 語目が型の語(数字・sha512 など)なら、IOS の形と同じく 1 語目を型、2 語目を値にする(型の語を先に当てる)。"
+            "level を含む行は読まない(未解釈)"
+        ),
     ),
     Pattern(
         "global.enable_password", "top", r"enable password (?!level )(?:(?P<type>\S+) )?(?P<value>\S+)",
         "enable_password", "enable password 7 EXAMPLE", _enable("enable_password"),
-        note=_ONCE + "。level を含む行は読まない",
+        note=_ONCE + "。後ろが2語のときの型と値の分け方は username と同じ(値が先の nt-encrypted・mschap の形も読む)。level を含む行は読まない",
     ),
     Pattern(
         "global.no_enable", "top", r"no enable (?:secret|password)", "enable_secret / enable_password",

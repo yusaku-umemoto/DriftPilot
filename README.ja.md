@@ -72,7 +72,7 @@ FortiGate と Si-R の例と、短い試し方は [`examples/`](examples/README.
 - **単純比較** — おなじみの左右に並べた行の差分です。写真は「差分のみ表示」にしたところです
 - **構造化不可の行** — 構造として読めなかった行です。黙って捨てる行はありません
 
-「**定型の質問で解析**」（任意）を押すと、秘密を伏せた差分を設定した AI に送り、答えを結果の横に出します。今表示している差分について、自分の質問を打って聞くこともできます。
+「**定型の質問を入れる**」（任意）を押すと、定型の質問が入力欄に入ります。送ると、秘密を伏せた差分を設定した AI に送り、答えを結果の横に出します。今表示している差分について、自分の質問を打って聞くこともできます。
 
 ### 一括比較
 
@@ -96,7 +96,7 @@ FortiGate と Si-R の例と、短い試し方は [`examples/`](examples/README.
   - Cisco 系などの字下げの config（Cisco IOS・IOS-XE・NX-OS・IOS-XR・ASA、Arista EOS、HPE Aruba、Huawei VRP、NEC IX、アライドテレシス AW+ など）
   - FortiGate・FortiSwitch、富士通 Si-R、ヤマハ RTX、Juniper Junos、Palo Alto PAN-OS、Check Point Gaia、F5 BIG-IP
   - 読める量は機種で違います。ここに無い機種も、行の比較はできます
-- **show の比較:** show コマンドの出力を、表として読める範囲で比べます
+- **show の比較:** 機種（例: `cisco_ios`）を選ぶと、テンプレートがある show の出力（Cisco・Arista・Juniper・FortiGate・Si-R など。ntc-templates を使います）を表に読みます。インターフェース・隣接・経路などの行ごとに、変わった列だけを出します。表に出ない行が変わったときは、行の比較も出します。機種が「自動」のときと、テンプレートが無いときは、行で比べます
 - **複数のコマンドが入ったログ:** 1 つのファイルに config と show がまとめて入っていても、コマンドごとに分けて比べます
 - **一括比較:** 変更前と変更後のフォルダーを選ぶと、ファイル名や hostname で組にして、まとめて比べます
 - **AI での解析（任意）:** 差分の要点と影響を AI に答えさせます。OpenAI 互換・Anthropic などの API、手元の CLI を使えます
@@ -204,7 +204,7 @@ driftpilot batch --pair-by-name before_dir after_dir --confirm
 
 ## 状態
 
-0.2.15（試用版）です。画面と出力の形は、これから変わることがあります。不具合や、うまく読めない config の例は [Issues](https://github.com/yusaku-umemoto/DriftPilot/issues) へどうぞ。実在のアドレス・ホスト名・秘密は、例の値に置き換えてから貼ってください。
+0.2.16（試用版）です。画面と出力の形は、これから変わることがあります。不具合や、うまく読めない config の例は [Issues](https://github.com/yusaku-umemoto/DriftPilot/issues) へどうぞ。実在のアドレス・ホスト名・秘密は、例の値に置き換えてから貼ってください。
 
 ## ライセンス
 

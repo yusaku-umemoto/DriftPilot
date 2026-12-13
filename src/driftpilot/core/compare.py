@@ -89,6 +89,7 @@ from driftpilot.format_detect import AmbiguousFormatError, detect_format, sniff
 from driftpilot.llm_analyzer import DISABLED, LlmAnalysis, LlmRequest, analyze
 from driftpilot.llm_analyzer.mask_patterns import secret_show_command
 from driftpilot.llm_analyzer.payload import LlmInputs
+from driftpilot.llm_analyzer.rewrite_check import secret_line_guard
 from driftpilot.raw_keys import RawOptionsError
 from driftpilot.segmentation import (
     Candidates,
@@ -293,7 +294,8 @@ def run_compare(
         if platform_rules:
             counts: dict[SideName, dict[str, int]] = {}
             for side, text in (("before", before), ("after", after)):
-                structured_texts[side], counts[side] = normalize_text(text, platform_rules)
+                # 同梱でないルールが秘密の行の伏せを外す直しは、その行に当てない(ADR-0281 決定2 の追記。REQ-419)
+                structured_texts[side], counts[side] = normalize_text(text, platform_rules, secret_line_guard(text))
             exclusions = [
                 ComparisonExclusion(r.exclusion_reason, r.id, {side: counts[side][r.id] for side in SIDES})
                 for r in platform_rules

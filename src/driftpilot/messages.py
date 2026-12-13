@@ -764,6 +764,8 @@ _LLM_REASON = {
     ),
     # 比較の窓で全部の組をまとめて1回で送ったときの、答えの無い組(ADR-0152 決定7)
     "in_whole": "全部の組をまとめて1回で送りました。答えは最初の組の行にあります",
+    # 添付のある送信が、送る前の確認を通っていなかった(ADR-0276 決定5)。添付は確認で見せてから送る
+    "attachments_unconfirmed": "添付のある送信は、送る前の確認を通っていないので送りませんでした。確認を出してから送ってください",
 }
 # 全部の組をまとめて1回で送ったときの、組の一覧の AI の列(HTML と CSV・AI の別の窓。ADR-0152 決定10)
 LLM_IN_WHOLE = "全部の組をまとめて1回で送りました"
@@ -2255,7 +2257,6 @@ COMPARE_FAILED_TITLE = "比較に失敗しました"
 COMPARE_SAVE_FAILED_TITLE = "保存できません"
 # pywebview の比較の窓へのファイルのドロップ(REQ-110 / ADR-0076 決定1)。入力は変えずに、この知らせを出す
 COMPARE_DROP_TITLE = "ドロップできません"
-COMPARE_DROP_TOO_MANY = "ドロップできるファイルは1つか2つです。入力は変えていません"
 COMPARE_DROP_FOLDER = "フォルダは入力にできません。ファイルをドロップしてください。入力は変えていません"
 COMPARE_DROP_NO_PATH = "ドロップしたファイルの場所が分かりません。「参照…」で選んでください。入力は変えていません"
 # 貼り付けと送信前のプレビューのダイアログ(wx の PasteDialog・LlmPreviewDialog)
@@ -2268,8 +2269,11 @@ LLM_PREVIEW_DONT_SEND = "送信しない"
 LLM_PREVIEW_CHANGED = "確認が変わりました。送っていません。新しい確認を見て、もう一度選んでください"
 # 送る前の確認で指示を直せる形(REQ-266 / ADR-0193 決定4。pywebview の比較の窓と AI の窓だけ)
 LLM_PREVIEW_INSTRUCTIONS = "指示（直せます）"
+# 差分・全文の後ろに続く指示の欄の題(質問の文と、答えの決まりの続きが入る。確認の窓で題が 2 つ同じにならないように)
+LLM_PREVIEW_INSTRUCTIONS_AFTER = "質問と指示の続き（直せます）"
 LLM_PREVIEW_DIFF = "差分（伏せた後。直せません）"
 LLM_PREVIEW_FULL = "変更後の全文（伏せた後。直せません）"
+LLM_PREVIEW_ATTACHMENT = "文字の添付（伏せていません。直せません）"
 LLM_PREVIEW_RESET = "元に戻す"
 LLM_PREVIEW_EDIT_NOTE = "指示の欄は、この1回だけ直して送れます。差分の欄は直せません。"
 # 送る前の確認の「送る文をすべてコピー」(ADR-0270 決定3)。欄に出していない答えの書き方の決まりも含めてコピーする
@@ -2610,15 +2614,33 @@ COMPARE_MULTI_SPLIT_LABEL = "コマンドの組と比較の表の境目"
 # 届いたところまでの答えを中止したときの注記(ADR-0157 決定7)。途中の答えの吹き出しの下に出す
 COMPARE_PARTIAL_STOPPED = "中止しました。途中までの答えです。保存しません"
 COMPARE_AI_EMPTY = (
-    "比較した後に「定型の質問で解析」を押すと、選んだプロンプト（定型の質問）で AI が差分を説明します。"
-    "下の欄に質問を打って送ると、今表示している差分だけを AI が調べます"
+    "比較した後に「定型の質問を入れる」を押すと、選んだプロンプト（定型の質問）が下の欄に入ります。読んで直してから、送ってください。"
+    "欄に質問を打って送ると、今表示している差分だけを AI が調べます"
 )
 COMPARE_AI_INPUT = "AI への質問（今表示している差分について聞きます）"
 COMPARE_AI_INPUT_HINT = "Shift+Enter で送信、Enter で改行"
 COMPARE_AI_SEND = "質問を送る（Shift+Enter）"
 COMPARE_AI_PROFILE = "AI プロファイル"
 COMPARE_AI_PROMPT = "プロンプト"
-COMPARE_AI_ANALYZE = "定型の質問で解析"
+COMPARE_AI_ANALYZE = "定型の質問で解析"  # 一括比較の窓のボタン(比較の窓・AI の窓は下の「定型の質問を入れる」。REQ-410)
+# 欄が空のときのボタン(REQ-410 / ADR-0275)。押すと選んでいるプロンプトの本文が欄に入る(送らない)
+COMPARE_AI_INSERT_PROMPT = "定型の質問を入れる"
+# 欄の文に {{diff}} があるとき、欄の文をこの 1 回のプロンプトとして送る前に断る理由(REQ-410 §3)。文の中身は入れない
+_COMPARE_BOX_PROMPT_PROBLEM = {
+    "type": "は文字列にしてください",
+    "too_long": "は 20,000 文字以内にしてください",
+    "unknown_mark": f"に使えない印があります（使える印: {'・'.join(_mark(name) for name in PROMPT_MARKS)}）",
+    "no_diff": "に差分を入れる印 {{diff}} がありません",
+    "repeated_diff": "の差分を入れる印 {{diff}} は 1 回だけにしてください",
+}
+
+
+def compare_box_prompt_invalid(kind: str) -> str:
+    """欄の文をプロンプトとして使えない理由の文(REQ-410 §3)。kind は check_prompt_template の種類。送っていない。文の中身は入れない。"""
+    problem = _COMPARE_BOX_PROMPT_PROBLEM.get(kind, "は使えません")
+    return f"欄の文{problem}。送っていません"
+
+
 # 欄に質問を打ったときのボタンの名前と、押せない・対象が違うときの文(REQ-312 / ADR-0218 決定3)。質問の中身は入れない
 COMPARE_AI_ASK_SHOWN = "表示中の差分に質問"
 COMPARE_AI_ASK_FOLLOW_UP = "続けて質問"
@@ -2710,9 +2732,10 @@ def compare_filtered_no_match(columns: Sequence[str]) -> str:
 CHARACTER_NAME = "Mirarin"
 CHARACTER_AVATAR_TITLE = "答えは選んだ AI プロファイルのモデルが書いています"
 COMPARE_AI_ANALYZE_CHARACTER = "AI（Mirarin）に定型の質問"
+COMPARE_AI_INSERT_PROMPT_CHARACTER = "AI（Mirarin）の定型の質問を入れる"  # REQ-410。キャラクターの名前のときの「定型の質問を入れる」
 COMPARE_AI_EMPTY_CHARACTER = (
-    "比較した後に「AI（Mirarin）に定型の質問」を押すと、選んだプロンプト（定型の質問）で Mirarin が差分を説明します。"
-    "下の欄に質問を打って送ると、今表示している差分だけを Mirarin が調べます"
+    "比較した後に「AI（Mirarin）の定型の質問を入れる」を押すと、選んだプロンプト（定型の質問）が下の欄に入ります。読んで直してから、送ってください。"
+    "欄に質問を打って送ると、今表示している差分だけを Mirarin が調べます"
 )
 COMPARE_COPY = "コピー"
 COMPARE_AI_PROFILE_FAILED_TITLE = "AI プロファイルを切り替えられません"
@@ -2746,6 +2769,10 @@ def follow_up_destination_changed(before: str, now: str) -> str:
 def COMPARE_FIRST_REQUEST_PROMPT(name: str) -> str:  # noqa: N802 (名前は REQ-242 §2 のとおり)
     """打たずに「定型の質問で解析」で送ったときの最初の依頼の吹き出しの文(決定1)。name は送ったときのプロンプトの名前。"""
     return f"プロンプト『{name}』で解析"
+
+
+# 欄で直したプロンプトを、この 1 回のプロンプトとして送ったときの最初の依頼の吹き出しの文(REQ-410 §3。ADR-0179)。文の中身は入れない
+COMPARE_FIRST_REQUEST_BOX = "欄で直したプロンプトで解析"
 
 
 def COMPARE_FIRST_REQUEST_AUTO(name: str) -> str:  # noqa: N802 (名前は REQ-242 §2 のとおり)
@@ -2808,7 +2835,7 @@ def COMPARE_FULL_TEXT_PAIR(name: str) -> str:  # noqa: N802 (名前は REQ-237 �
 COMPARE_HANDED_ANSWER_TITLE = "一括比較の答え"
 # 比べ直した差分が一括比較で送ったときと違い、答えを付けなかった(決定3)
 COMPARE_HANDED_ANSWER_UNUSED = (
-    "一括比較で送ったときと差分が違うため、一括比較の答えは使いませんでした。「定型の質問で解析」から送ってください"
+    "一括比較で送ったときと差分が違うため、一括比較の答えは使いませんでした。「定型の質問を入れる」から送ってください"
 )
 
 
@@ -3548,6 +3575,10 @@ EXPORT_RAW = "単純比較の差分"
 EXPORT_ANSWER = "AI の答え"
 # AI の答えの見出しの後、答えの前に出す最初の依頼の見出し(ADR-0179 決定1)
 EXPORT_FIRST_REQUEST = "最初の依頼"
+# 伏せる出力で、秘密語を伏せずに送った解析の答え・最初の依頼・やり取りの代わりに出す 1 行(ADR-0281 決定3)
+EXPORT_ANSWER_UNMASKED_WITHHELD = "秘密語を伏せずに送った答えのため、出力していません。"
+# 同じ場所に、伏せていない添付を付けて送った解析の答えの代わりに出す 1 行(ADR-0276 の追記 2026-12-12・REQ-423)
+EXPORT_ANSWER_ATTACHMENTS_WITHHELD = "添付を伏せずに送った答えのため、出力していません。"
 EXPORT_NO_ROWS = "差分はありません"
 EXPORT_GAP = "…"
 # CSV の列(BATCH_COL_* と COMPARE_COL_* に無いもの)
@@ -4250,6 +4281,34 @@ GUI_WEB_TEXTS.update(
     }
 )
 
+# 構造化比較のタブの「一覧と詳細」(REQ-409 / ADR-0274 決定1・6・7)。一覧の 1 件の文・チップの文は Python が作る(下の structured_list_*)。
+# ここは、切り替え・見出し・ボタンなど決まった文。{count} は画面が件の数に直す
+GUI_WEB_TEXTS.update(
+    {
+        "compare.structured.view.label": "見せ方",
+        "compare.structured.view.list": "要約",
+        "compare.structured.view.table": "表",
+        "compare.structured.list.label": "変更の一覧",
+        "compare.structured.list.ops": "操作で絞る",
+        "compare.structured.list.category": "区分で絞る",
+        "compare.structured.list.empty": "表示する変更がありません",
+        "compare.structured.list.pick": "一覧から変更を選ぶと、詳細を表示します",
+        "compare.structured.detail.label": "選んだ変更の詳細",
+        "compare.structured.split.label": "変更の一覧と詳細の境目",
+        "compare.structured.detail.item": "項目",
+        "compare.structured.detail.unchanged": "変わらない項目も見る",
+        "compare.structured.detail.changed_only": "変わった項目だけ見る",
+        "compare.structured.detail.members": "対象の一覧",
+        "compare.structured.detail.source": "元の設定の行",
+        "compare.structured.detail.source_open": "単純比較で開く",
+        "compare.structured.detail.hide_same": "同じ変更を隠す（{count} 件）",
+        "compare.structured.detail.only_same": "同じ変更だけ表示（{count} 件）",
+        "compare.structured.op.added": OP_ADDED,
+        "compare.structured.op.changed": OP_CHANGED,
+        "compare.structured.op.removed": OP_REMOVED,
+    }
+)
+
 
 # --- 新しい版の確かめ(ADR-0188 決定2 / REQ-252) ---
 
@@ -4458,6 +4517,11 @@ def smb_unknown_key(allowed: str) -> str:
 
 CAPI_INPUT_FILE_TYPES = ("テキスト (*.txt;*.log;*.cfg;*.conf)", "すべてのファイル (*.*)")
 CAPI_OPEN_RESULT_FILE_TYPES = ("保存した結果 (*.json;*.jsonl)",)
+# AI の面の「添付…」で選べるファイル(REQ-412)
+CAPI_ATTACH_FILE_TYPES = (
+    "添付できるファイル (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.pdf;*.docx;*.xlsx;*.txt;*.log;*.cfg;*.conf)",
+    "すべてのファイル (*.*)",
+)
 
 # --- gui_web の補い(gui_web/__init__.py・batch_api.py) ---
 GW_ERROR_PREFIX = "エラー: "
@@ -5720,6 +5784,471 @@ GUI_WEB_TEXTS.update(
         "settings.voice.note": VOICE_SETTINGS_NOTE,
     }
 )
+
+
+# --- 構造化比較の一覧の文・名前の辞書(ADR-0274 決定3・決定4・決定5 / REQ-408) ---
+# 言語によらない一覧(区分の順・注意の区分・項目の順)はこのファイルだけに持つ(英語の版は持たない)。言い方は設計側が後で見直す。
+# 辞書に無い名前は、部品(screen_model/structured_list.py)が元の名前のまま出す。機種固有(vendor_specific)・未解釈の行は訳さない。
+# 区分の名前(ir.py の固定スキーマの鍵 + secret_values・show)
+STRUCTURED_CATEGORY_NAMES = {
+    "global": "全体の設定",
+    "vlans": "VLAN",
+    "interfaces": "インターフェース",
+    "acls": "ACL",
+    "ospf": "OSPF",
+    "bgp": "BGP",
+    "spanning_tree": "スパニングツリー",
+    "vrfs": "VRF",
+    "static_routes": "スタティックルート",
+    "lines": "ライン（console・vty）",
+    "qos": "QoS",
+    "ipv6_acls": "IPv6 ACL",
+    "mac_acls": "MAC ACL",
+    "ospfv3": "OSPFv3",
+    "eigrp": "EIGRP",
+    "ipsec": "IPsec",
+    "route_maps": "ルートマップ",
+    "prefix_lists": "プレフィックスリスト",
+    "ipv6_prefix_lists": "IPv6 プレフィックスリスト",
+    "vxlan": "VXLAN",
+    "mlag": "MLAG",
+    "isis": "IS-IS",
+    "bfd": "BFD",
+    "route_lists": "コミュニティ・AS パスのリスト",
+    "traffic_monitoring": "トラフィック監視",
+    "multicast": "マルチキャスト",
+    "sdwan": "SD-WAN",
+    "mpls": "MPLS",
+    "ptp": "PTP",
+    "vendor_specific": "機種固有",
+    "unparsed": "構造化不可の行",
+    "secret_values": "秘密の値",
+    "show": "show の表",
+}
+# 項目名(ir.py の TypedDict の鍵。入れ子は部品が › でつなぐ)
+STRUCTURED_ITEM_NAMES = {
+    "mode": "モード",
+    "access_vlan": "アクセス VLAN",
+    "native_vlan": "ネイティブ VLAN",
+    "native_vlan_none": "ネイティブ VLAN なし",
+    "native_vlan_tagged": "ネイティブ VLAN のタグ付け",
+    "trunk_allowed_vlan": "トランクで通す VLAN",
+    "trunk_allowed_none": "トランクで何も通さない設定",
+    "voice_vlan": "音声 VLAN",
+    "trunk_groups": "トランクグループ",
+    "phone": "フォン",
+    "id": "番号",
+    "group": "グループ",
+    "priority": "優先度",
+    "virtual_addresses": "仮想アドレス",
+    "preempt": "プリエンプト",
+    "options": "オプション",
+    "type": "種類",
+    "parent_interface": "親のインターフェース",
+    "description": "説明",
+    "shutdown": "シャットダウン",
+    "vrf": "VRF",
+    "ip_address": "IP アドレス",
+    "secondary_addresses": "セカンダリの IP アドレス",
+    "switchport": "スイッチポート",
+    "poe": "PoE 給電",
+    "speed": "速度",
+    "duplex": "デュプレックス",
+    "channel_group": "チャネルグループ",
+    "vrrp": "VRRP グループ",
+    "mtu": "MTU",
+    "ipv6_addresses": "IPv6 アドレス",
+    "ipv6_enabled": "IPv6 の有効化",
+    "mlag_id": "MLAG の番号",
+    "ospf": "OSPF の設定",
+    "bfd": "BFD の設定",
+    "encapsulation": "カプセル化",
+    "autostate": "オートステート",
+    "isis": "IS-IS の設定",
+    "spanning_tree": "スパニングツリー",
+    "qos": "QoS の設定",
+    "access_groups": "アクセスグループ",
+    "dot1x": "802.1X の設定",
+    "negotiation": "ネゴシエーション",
+    "bandwidth": "帯域",
+    "mac_address": "MAC アドレス",
+    "media_type": "メディアの種類",
+    "hsrp": "HSRP の設定",
+    "port_security": "ポートセキュリティ",
+    "tunnel": "トンネル",
+    "dhcp_relay": "DHCP リレー",
+    "address_mode": "アドレスの方式",
+    "ip_options": "IP のオプション",
+    "port_options": "ポートのオプション",
+    "poe_options": "PoE のオプション",
+    "channel_group_auto": "チャネルグループ（自動）",
+    "traffic_monitoring": "トラフィック監視",
+    "multicast": "マルチキャスト",
+    "mpls": "MPLS の設定",
+    "ptp": "PTP の設定",
+    "evpn": "EVPN の設定",
+    "first": "先頭の番号",
+    "last": "末尾の番号",
+    "login": "ログインの方式",
+    "login_list": "ログインの認証リスト",
+    "transport_input": "受け付ける接続の種類",
+    "exec_timeout_minutes": "無操作で切るまでの時間（分）",
+    "exec_timeout_seconds": "無操作で切るまでの時間（秒）",
+    "privilege_level": "権限レベル",
+    "has_password": "パスワードの有無",
+    "access_class": "アクセスクラス",
+    "name": "名前",
+    "state": "状態",
+    "vn_segment": "VN セグメント",
+    "seq": "シーケンス番号",
+    "text": "内容",
+    "numbered": "番号つき",
+    "entries": "エントリ",
+    "address": "アドレス",
+    "wildcard": "ワイルドカード",
+    "area": "エリア",
+    "process_id": "プロセス番号",
+    "router_id": "ルーター ID",
+    "networks": "ネットワーク",
+    "passive_interface_default": "パッシブインターフェースの既定",
+    "passive_interfaces": "パッシブインターフェース",
+    "non_passive_interfaces": "パッシブにしないインターフェース",
+    "settings": "設定",
+    "keys_configured": "鍵の設定",
+    "blocks": "ブロック",
+    "action": "動作",
+    "match": "条件",
+    "set": "設定する値",
+    "prefix": "プレフィックス",
+    "ge": "長さの下限（ge）",
+    "le": "長さの上限（le）",
+    "eq": "長さ（eq）",
+    "source_interface": "送信元のインターフェース",
+    "udp_port": "UDP ポート",
+    "vlan_vnis": "VLAN と VNI の対応",
+    "vrf_vnis": "VRF と VNI の対応",
+    "members": "メンバー",
+    "domain_id": "ドメイン ID",
+    "local_interface": "自側のインターフェース",
+    "peer_address": "相手のアドレス",
+    "peer_link": "ピアリンク",
+    "net": "NET アドレス",
+    "is_type": "IS の種類",
+    "address_families": "アドレスファミリー",
+    "community": "コミュニティ",
+    "extcommunity": "拡張コミュニティ",
+    "large_community": "ラージコミュニティ",
+    "as_path": "AS パス",
+    "kind": "種別",
+    "remote_as": "相手の AS",
+    "peer_group": "ピアグループ",
+    "update_source": "送信元",
+    "password_configured": "パスワード設定",
+    "neighbors": "ネイバー",
+    "rd": "ルート識別子（RD）",
+    "route_targets": "ルートターゲット",
+    "local_as": "自側の AS",
+    "vrfs": "VRF",
+    "evpn_instances": "EVPN インスタンス",
+    "extend_system_id": "システム ID の拡張",
+    "match_type": "条件の組み合わせ",
+    "class_maps": "クラスマップ",
+    "policy_maps": "ポリシーマップ",
+    "table_maps": "テーブルマップ",
+    "control_plane": "コントロールプレーン",
+    "vni": "VNI",
+    "destination": "宛先",
+    "next_hop": "ネクストホップ",
+    "interface": "インターフェース",
+    "distance": "距離",
+    "enabled": "有効",
+    "access": "アクセス権",
+    "acl": "ACL",
+    "view": "ビュー",
+    "host": "ホスト",
+    "auth_configured": "認証の設定",
+    "priv_configured": "暗号化の設定",
+    "communities": "コミュニティ",
+    "location": "設置場所",
+    "contact": "連絡先",
+    "hosts": "ホスト",
+    "users": "ユーザー",
+    "groups": "グループ",
+    "views": "ビュー",
+    "new_model": "新しい方式（new-model）",
+    "lines": "ライン",
+    "privilege": "権限",
+    "role": "ロール",
+    "credential": "認証情報",
+    "secret_type": "シークレットの種類",
+    "secret": "シークレット",
+    "value": "値",
+    "serial": "シリアル番号",
+    "hash_algorithm": "ハッシュの方式",
+    "hash_input_version": "ハッシュ入力の版",
+    "hash": "ハッシュ",
+    "certificates": "証明書",
+    "servers": "サーバー",
+    "key_configured": "鍵の設定",
+    "hostname": "ホスト名",
+    "domain_name": "ドメイン名",
+    "timezone": "タイムゾーン",
+    "ntp_servers": "NTP サーバー",
+    "logging_hosts": "ログの送信先",
+    "snmp": "SNMP",
+    "aaa": "AAA",
+    "enable_secret": "enable のシークレット",
+    "enable_password": "enable のパスワード",
+    "certificate_chains": "証明書チェーン",
+    "device_settings": "機器の設定",
+    "ntp_options": "NTP のオプション",
+    "logging_options": "ログのオプション",
+    "dns": "DNS",
+    "routing": "ルーティング",
+    "default_gateway": "デフォルトゲートウェイ",
+    "management": "管理",
+    "features": "機能",
+    "trustpoints": "トラストポイント",
+    "vtp": "VTP",
+    "system_mtu": "システム MTU",
+    "services": "サービス",
+    "vlan_internal": "内部用 VLAN",
+    "virtual_router_mac": "仮想ルーターの MAC アドレス",
+    "aaa_servers": "AAA サーバー",
+    "banners": "バナー",
+    "vendor_specific": "機種固有",
+}
+# 決まった値の名前(項目名 → {値 → 名前})。値の鍵は文字(整数の 1 は "1")。同じ値でも項目が違えば別の名前
+STRUCTURED_VALUE_NAMES = {
+    "mode": {
+        "access": "アクセス",
+        "trunk": "トランク",
+        "dot1q-tunnel": "dot1q トンネル",
+        "private-vlan host": "プライベート VLAN（ホスト）",
+        "private-vlan promiscuous": "プライベート VLAN（プロミスキャス）",
+        "private-vlan trunk": "プライベート VLAN（トランク）",
+        "private-vlan trunk promiscuous": "プライベート VLAN（トランク・プロミスキャス）",
+        "private-vlan trunk secondary": "プライベート VLAN（トランク・セカンダリ）",
+        "dynamic auto": "ダイナミック（auto）",
+        "dynamic desirable": "ダイナミック（desirable）",
+        "tap": "タップ",
+        "tap-tool": "タップツール",
+    },
+    "type": {
+        "switchport": "スイッチポート",
+        "routed": "ルーテッド（L3）",
+        "svi": "SVI（VLAN インターフェース）",
+        "loopback": "ループバック",
+        "port_channel": "ポートチャネル",
+        "con": "コンソール",
+        "vty": "VTY（リモート接続）",
+        "aux": "補助ポート（AUX）",
+        "standard": "標準",
+        "extended": "拡張",
+        "role-based": "ロールベース",
+    },
+    "login": {"none": "認証なし", "password": "パスワード", "local": "ローカルユーザー", "list": "認証リスト"},
+    "action": {"permit": "許可", "deny": "拒否"},
+    "kind": {"address": "アドレス", "peer_group": "ピアグループ", "self-signed": "自己署名", "ca": "CA 発行"},
+    "credential": {"none": "なし", "password": "パスワード", "secret": "シークレット"},
+    "hash_algorithm": {"sha256": "SHA-256"},
+    "hash_input_version": {"1": "版 1"},
+}
+# 区分の並び(言語によらない。IR の順のあとに秘密の値・機種固有・未解釈の行・show)。区分の鍵が無いものは最後
+STRUCTURED_CATEGORY_ORDER = (
+    "global",
+    "vlans",
+    "interfaces",
+    "acls",
+    "ospf",
+    "bgp",
+    "spanning_tree",
+    "vrfs",
+    "static_routes",
+    "lines",
+    "qos",
+    "ipv6_acls",
+    "mac_acls",
+    "ospfv3",
+    "eigrp",
+    "ipsec",
+    "route_maps",
+    "prefix_lists",
+    "ipv6_prefix_lists",
+    "vxlan",
+    "mlag",
+    "isis",
+    "bfd",
+    "route_lists",
+    "traffic_monitoring",
+    "multicast",
+    "sdwan",
+    "mpls",
+    "ptp",
+    "secret_values",
+    "vendor_specific",
+    "unparsed",
+    "show",
+)
+# 「注意して見る」に入る区分と、global で path の最初がこの名前のもの(ADR-0274 決定5。区分と path の最初の名前だけで決める)
+STRUCTURED_ATTENTION_CATEGORIES = ("secret_values", "acls", "ipv6_acls", "mac_acls", "lines")
+STRUCTURED_ATTENTION_GLOBAL = ("users", "aaa", "aaa_servers", "snmp", "enable_password", "enable_secret")
+# 項目の並びの順(追加の文の括弧で 3 つを選ぶ順と、詳細の表の順)。鍵は区分、または「区分/一覧の項目名」。ここに無い項目は出てきた順で後ろ
+STRUCTURED_ITEM_ORDER = {
+    "vlans": ("id", "name", "state"),
+    "interfaces": ("description", "ip_address", "type", "vrf", "shutdown", "switchport"),
+    "acls/entries": ("seq", "text"),
+    "bgp/neighbors": ("remote_as", "description", "password_configured", "kind", "peer_group", "update_source"),
+    "ospf/networks": ("address", "wildcard", "area"),
+    "static_routes": ("destination", "next_hop", "interface", "distance", "vrf", "enabled"),
+    "vrfs": ("name", "description", "rd"),
+    "lines": ("type", "first", "last", "login"),
+    "global/communities": ("name", "access", "acl", "view"),
+    "global/users": ("name", "privilege", "role", "credential"),
+    "route_maps/entries": ("action", "match", "set"),
+    "prefix_lists/entries": ("action", "prefix", "ge", "le"),
+}
+# 名前で引く一覧の項目名(ir.py の dict[str, …] の項目)。この項目名のすぐ後ろの path の段は、辞書にある綴りでも利用者が付けた名前(鍵)として
+# 訳さず、前の段と 1 段にする(例「バナー login」「VRF management」)。漏れが無いことは tests/test_req408_structured_list.py が ir.py を読んで確かめる
+STRUCTURED_KEYED_ITEMS = (
+    "banners",
+    "users",
+    "vrfs",
+    "neighbors",
+    "address_families",
+    "entries",
+    "blocks",
+    "servers",
+    "groups",
+    "class_maps",
+    "policy_maps",
+    "table_maps",
+    "trustpoints",
+    "certificate_chains",
+    "evpn_instances",
+    "community",
+    "extcommunity",
+    "large_community",
+    "as_path",
+    "members",
+    "vlan_vnis",
+    "vrf_vnis",
+)
+STRUCTURED_EMPTY_VALUE = "（なし）"
+STRUCTURED_JOIN = "、"
+STRUCTURED_LINE_ITEM = "行"
+STRUCTURED_GROUP_ATTENTION = "注意して見る"
+STRUCTURED_GROUP_CHANGES = "追加・変更・削除"
+STRUCTURED_GROUP_GROUPED = "まとめた変更"
+
+
+# 一覧の 1 件の文。target が空なら対象を除いた形(まとめた件の文に使う)
+def structured_title_added(target: str, values: str) -> str:
+    head = f"{target} を追加" if target else "追加"
+    return f"{head}（{values}）" if values else head
+
+
+def structured_title_removed(target: str) -> str:
+    return f"{target} を削除" if target else "削除"
+
+
+def structured_title_changed(target: str, item: str, before: str, after: str) -> str:
+    head = f"{target} の " if target else ""
+    return f"{head}{item} を {before} から {after} へ変更"
+
+
+def structured_title_changed_more(target: str, item: str, more: int) -> str:
+    head = f"{target} の " if target else ""
+    return f"{head}{item} ほか {more} 項目を変更"
+
+
+def structured_title_replaced(target: str, before: str, after: str) -> str:
+    head = f"{target} を " if target else ""
+    return f"{head}{before} から {after} へ入れ替え"
+
+
+def structured_title_secret(target: str) -> str:
+    return f"{target} の値が変わった" if target else "値が変わった"
+
+
+def structured_title_secret_more(target: str, item: str, more: int) -> str:
+    head = f"{target} の " if target else ""
+    return f"{head}{item} ほか {more} 項目の値が変わった"
+
+
+def structured_title_grouped(count: int, category: str, rest: str) -> str:
+    return f"{count} 個の{category}に同じ変更：{rest}"
+
+
+# 「一覧と詳細」のチップと件数の文(REQ-409)。Python が作り、画面には文を持たせない
+def structured_list_op_chip(op: str, count: int) -> str:
+    names = {"added": OP_ADDED, "changed": OP_CHANGED, "removed": OP_REMOVED}
+    return f"{names[op]} {count}"
+
+
+def structured_list_attention_chip(count: int) -> str:
+    return f"{STRUCTURED_GROUP_ATTENTION} {count}"
+
+
+def structured_list_category_chip(name: str, count: int) -> str:
+    return f"{name} {count}"
+
+
+def structured_list_shown(shown: int, total: int) -> str:
+    return f"{total} 件中 {shown} 件を表示"
+
+
+# --- AI の面の添付(REQ-412 / ADR-0276 決定1・2・5)。名前・大きさ・種類は一覧に出す。中身は出さない ---
+ATTACH_BUTTON = "添付…"
+ATTACH_LIST_TITLE = "添付"
+ATTACH_NOT_ADDED_TITLE = "添付できません"
+# 入れなかった・送らない理由の文(attachments.REASONS の 7 つすべて)
+ATTACH_REASONS = {
+    "unsupported_kind": "添付できない種類です",
+    "unreadable": "読めませんでした",
+    "too_large": "1 つ 20MB まで",
+    "total_too_large": "合わせて 25MB まで",
+    "too_many": "10 個まで",
+    "not_for_destination": "この送り先には送れません",
+    "next_new_question": "次の新しい質問から送ります",
+}
+# 文字の添付が、最初の文に入って会話の間ずっと送る文に入っているとき(色だけで分けない)
+ATTACH_IN_PROMPT = "この会話の間は送る文に入っています"
+# 種類の名前(一覧と確認に出す)
+ATTACH_KIND_LABELS = {
+    "image": "画像",
+    "pdf": "PDF",
+    "word": "Word",
+    "excel": "Excel",
+    "text": "文字のファイル",
+}
+ATTACH_SIZE_BYTES = "{n} バイト"
+# 送る前の確認(ADR-0276 決定5)。添付は文字のファイルも含めて伏せずに送る(2026-12-12 の決定者の決定)
+LLM_PREVIEW_ATTACH_BAND = "添付は、伏せずにそのまま送ります"
+LLM_PREVIEW_ATTACH_SENT = "送る添付"
+LLM_PREVIEW_ATTACH_NOT_SENT = "送らない添付"
+# 続けての質問で、確認の後に添付が変わっていたとき(送らない)
+FOLLOW_UP_ATTACH_CHANGED = "添付が確認のときと変わったので、送っていません。もう一度質問してください"
+GUI_WEB_TEXTS.update({"compare.ai.attach": ATTACH_BUTTON, "compare.ai.attachments": ATTACH_LIST_TITLE})
+
+
+def attach_remove_label(name: str) -> str:
+    """添付の外すボタンの名前(aria-label)。"""
+    return f"{name} を外す"
+
+
+def attach_size(size: int) -> str:
+    """添付の大きさの文(1 KB は 1024 バイト)。"""
+    if size < 1024:
+        return ATTACH_SIZE_BYTES.format(n=size)
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def attach_refused_line(name: str, reason: str) -> str:
+    """入れなかった添付の知らせの 1 行(「名前: 理由」)。reason は ATTACH_REASONS の鍵。"""
+    return f"{name}: {ATTACH_REASONS[reason]}"
 
 
 # --- 英語の版(ADR-0190 決定2)。言語が "en" のとき、messages_en.py の同じ名前の値でこのモジュールの名前を置き換える ---

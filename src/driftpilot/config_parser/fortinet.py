@@ -193,6 +193,12 @@ vendor_specific["fortinet"]["config"][ブロックの名前] に写す(値を解
 - 秘密の欄(値の最初の語が ENC、名前が SECRET_FIELDS か `hostkey-` で始まる、SNMP のコミュニティの edit の `set name`)は
   値をどこにも入れず、名前だけを secrets に置く。同じ段の set の同じ欄は消す。
   語の区切りは、値を語に分けるときと同じく空白の並び(空白2つ・タブを含む)。ENC は引用符を外して比べる
+- 伏せる判定(REQ-416。ADR-0281 決定1): 値を持つ前に、元の 1 行(`set <欄> <値>`)を祖先の行(`config …`・`edit …`)と
+  一緒に伏せる判定(Masker。同梱の秘密語と表)にかけて mask か unsent になり、しかも値だけの文(引用符つきと外した形)を
+  祖先なしで判定するとどちらも plain か pass になる(送る側が値だけを判定して、そのまま送ってしまう)行は、上の秘密の欄と
+  同じく値を持たない。値だけの判定で mask・unsent になる行は、送る側が値で止めるので値を持つ。
+  汎用の形・BGP・OSPF・IPsec・SD-WAN・prefix-list・route-map・DNS・NTP・FortiSwitch の道すじ、BGP の相手の description・
+  update-source、OSPF の passive-interface、hostname の全部で同じ(上の見分け方は外さず、判定を足すだけ)。判定器は 1 つを使い回す
 - 同じ名前のブロック・入れ子の config、同じキーの edit はまとめる(同じ欄の set は後の行の値。order は最初の出現だけ)
 - `config vdom`・`config global` の中も同じ形で読む(中のファイアウォール・経路は専用の形には写さない)。
   `set` でも `unset <1語>` でもない行は未解釈のまま
@@ -202,6 +208,7 @@ vendor_specific["fortinet"]["config"][ブロックの名前] に写す(値を解
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cache
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from itertools import combinations
 from typing import Any
@@ -646,11 +653,14 @@ _GEN_ID = "vendor_specific.fgt_generic."
 _GEN_BLOCK = f"{_GEN_ID}block"
 _GEN_SCOPE = "fgt_generic"
 _GEN_SNMP_SCOPE = "fgt_generic_snmp"
-# 値を持たず、名前だけを secrets に置く欄(完全一致)。ほかに hostkey- で始まる名前と、値の最初の語が ENC の行
+# 値を持たず、名前だけを secrets に置く欄(完全一致)。ほかに hostkey- で始まる名前と、値の最初の語が ENC の行、
+# 元の 1 行が伏せる判定でそのまま送れない行(_not_plain。ADR-0281 決定1)。n-mhae-key 以降は、名前から秘密と分かり、
+# 伏せる判定が平文の行をそのまま送る名前(REQ-416 §3 とレビュー)
 SECRET_FIELDS = (
     "password", "passwd", "passwd1", "passwd2", "passwd3", "proxy-password", "auth-password-l1", "auth-password-l2",
     "sae-password", "psksecret", "ppk-secret", "secret", "client-secret", "passphrase", "private-key", "api-key",
-    "key-string", "inter-controller-key", "auth-pwd", "priv-pwd",
+    "key-string", "inter-controller-key", "auth-pwd", "priv-pwd", "n-mhae-key", "sso-credential", "password2",
+    "psksecret-remote", "authpasswd", "auth-token", "priv-key",
 )
 _SECRET_PREFIX = "hostkey-"
 # この名前の config の段の直下の edit では、set name がコミュニティ名(v1/v2c の認証の秘密)。深さは問わない
@@ -669,6 +679,7 @@ class _GenCtx:
     opened: dict[str, Any] | None = None
     name: str = ""
     reserved: frozenset[str] = frozenset()
+    line: FlatNode | None = None  # 読んでいる行(伏せる判定に祖先と一緒に渡す。_not_plain)
 
 
 def _config_stage() -> dict[str, Any]:
@@ -709,6 +720,56 @@ def _is_secret(field: str, words: list[str]) -> bool:
     return field in SECRET_FIELDS or field.startswith(_SECRET_PREFIX) or (bool(words) and unquote(words[0]) == "ENC")
 
 
+@cache
+def _masker() -> Any:
+    """伏せる判定の判定器(同梱の秘密語と表。1 つだけ作って使い回す。judge_alone は判定器の記号表を変えない)。"""
+    # llm_analyzer.masking は config_parser を読み込むため、輪を避けて呼ぶときに読む(f5._judge_function と同じ)
+    from driftpilot.llm_analyzer.masking import Masker
+
+    return Masker()
+
+
+_SENDABLE = frozenset({"plain", "pass"})  # 伏せる判定で「そのまま送る」決定
+_SET_VALUE = re.compile(r"set\s+\S+(?:\s+(?P<value>.*))?", re.DOTALL)
+
+
+def _not_plain(line: FlatNode | None) -> bool:
+    """値を持たない行か(ADR-0281 決定1)。真なら値を持たない(今の秘密の欄と同じ扱い)。行が分からなければ偽。
+
+    次の 2 つが両方成り立つときだけ真:
+    (a) 元の 1 行(`set <欄> <値>`)を祖先の行(`config …`・`edit …`)と一緒に伏せる判定にかけると、mask か unsent
+        (plain・pass は「そのまま送る」)
+    (b) 値だけの文(引用符つきと、引用符を外した形の両方)を祖先なしで判定すると、どちらも plain か pass
+        (送る側は値だけを判定するので、そのまま送ってしまう)。値の無い行は (b) が成り立つとみなす
+    (a) が成り立っても値だけの判定で mask・unsent になる行(`set authmethod psk` など)は、送る側が値だけで止めるので値を持つ。
+    """
+    if line is None:
+        return False
+    key = (line.text, line.path()[:-1])
+    if key in _PLAIN_SEEN:
+        return False
+    masker = _masker()
+    if masker.judge_alone(*key).decision in _SENDABLE:
+        if len(_PLAIN_SEEN) >= _PLAIN_SEEN_MAX:
+            _PLAIN_SEEN.clear()
+        _PLAIN_SEEN.add(key)
+        return False
+    m = _SET_VALUE.fullmatch(line.text)
+    raw = (m["value"] or "").strip() if m is not None else ""
+    if not raw:
+        return True
+    unquoted = " ".join(unquote(word) for word in _VALUE_WORD.findall(raw))
+    # 値だけの判定のどちらかが送らない側なら、送る側が値で止めるので値を持つ(この組は覚えない。値が秘密を持ち得るため)
+    return all(masker.judge_alone(text, ()).decision in _SENDABLE for text in {raw, unquoted})
+
+
+# 「そのまま送る」(plain・pass)と判定した (行, 祖先) の組。1 回の比較は前と後の 2 つの config を読み、ほとんどの行が同じ
+# なので、判定の結果を使い回す(判定は同梱の秘密語と表だけで決まり、同じ組なら同じ結果)。秘密の値を持ち得る「そのまま
+# 送らない」行は覚えない(毎回判定する)。数が上限に届いたら空にする
+_PLAIN_SEEN: set[tuple[str, tuple[str, ...]]] = set()
+_PLAIN_SEEN_MAX = 1 << 16
+
+
 def _keep_secret(field: str, stage: dict[str, Any]) -> None:
     _add_sorted(stage["secrets"], field)
     stage["set"].pop(field, None)  # 前の行の平文の値を残さない
@@ -733,7 +794,8 @@ def _gen_set(m: re.Match[str], ctx: _GenCtx) -> bool:
         return False
     value = m["value"]
     words = _VALUE_WORD.findall(value) if value is not None else []
-    if _is_secret(m["field"], words):  # 秘密の行の書式が上の行に当たらなくても、値は入れない
+    # 秘密の行の書式が上の行に当たらなくても、値は入れない。伏せる判定でそのまま送れない行も同じ(ADR-0281 決定1)
+    if _is_secret(m["field"], words) or _not_plain(ctx.line):
         _keep_secret(m["field"], ctx.stage)
         return True
     ctx.stage["set"][m["field"]] = " ".join(unquote(word) for word in words) or None
@@ -770,6 +832,11 @@ _GEN_NOTE = (
 )
 # 語の区切りは、値を語に分けるとき(_VALUE_WORD)と同じく空白の並び(空白2つ・タブを含む)
 _GEN_SPACE_NOTE = "行の中の語の区切りは、空白2つ・タブも1つの区切りとして読む(値を語に分けるときと同じ)"
+# 値を持つ行に足した判定(ADR-0281 決定1・REQ-416)
+_PLAIN_NOTE = (
+    "元の 1 行を祖先の行(config・edit)と一緒に伏せる判定(Masker)にかけて mask か unsent になり、値だけの文(引用符つきと"
+    "外した形)を祖先なしで判定するとどちらも plain か pass になる行は、秘密の行と同じく値を持たない(ADR-0281 決定1)"
+)
 _GEN_PATTERNS: tuple[Pattern, ...] = (
     Pattern(
         _GEN_BLOCK, "top", r"config\s+(?P<name>.+)", f"{_GEN_VS}[name]", "config system global", _gen_config,
@@ -806,7 +873,8 @@ _GEN_PATTERNS: tuple[Pattern, ...] = (
         f"{_GEN_ID}set", _GEN_SCOPE, r"set\s+(?P<field>\S+)(?:\s+(?P<value>.*))?", "<段>.set[field]",
         'set comment "example"', _gen_set,
         note="値は引用符を外した語を空白1つでつないだ原文(REQ-45 と同じ)。`''` と値の無い行は None。"
-        "数・アドレス・集合として解釈しない。秘密の欄(上の行と同じ判定。値を語に分けてから見る)は値を持たず secrets に置く",
+        "数・アドレス・集合として解釈しない。秘密の欄(上の行と同じ判定。値を語に分けてから見る)は値を持たず secrets に置く。"
+        + _PLAIN_NOTE + "(secrets に欄の名前だけを置き、同じ段の set の同じ欄は消す)",
     ),
     Pattern(
         f"{_GEN_ID}unset", _GEN_SCOPE, r"unset\s+(?P<field>\S+)", "<段>.unset[]", "unset comment", _gen_unset,
@@ -838,6 +906,7 @@ class _BgpCtx:
 
     bgp: Bgp
     neighbor: BgpNeighbor | None = None
+    line: FlatNode | None = None  # 読んでいる行(伏せる判定に祖先と一緒に渡す。_not_plain)
 
 
 @dataclass
@@ -846,12 +915,14 @@ class _OptCtx:
     段を開いたか。secret は「秘密の行で、文字列を何も足さない」(IPsec だけ。keys_configured を True にする)。
 
     reserved は、その段で表が持つ欄の名前(直下と相手の edit の直下だけ)。この欄の set・unset は写さない。
+    line は読んでいる行(伏せる判定に祖先と一緒に渡す。_not_plain)。
     """
 
     reserved: frozenset[str] = frozenset()
     text: str = ""
     opened: bool = False
     secret: bool = False
+    line: FlatNode | None = None
 
 
 def _bgp_asn(word: str, minimum: int) -> int | None:
@@ -927,7 +998,8 @@ def _bgp_neighbor_text(key: str):
 
     def apply(m: re.Match[str], ctx: _BgpCtx) -> bool:
         words = _VALUE_WORD.findall(m["value"])
-        if _is_secret(name, words):  # 値の最初の語が ENC なら値を持たない(bgp_option の秘密の行で欄の名前だけ残す)
+        # 値の最初の語が ENC か、伏せる判定でそのまま送れない行なら値を持たない(bgp_option の秘密の行で欄の名前だけ残す)
+        if _is_secret(name, words) or _not_plain(ctx.line):
             return False
         ctx.neighbor[key] = " ".join(unquote(word) for word in words) or None
         return True
@@ -961,7 +1033,9 @@ def _opt_set(secret: Callable[[str, list[str]], bool], *, drop: bool = False):
         name = m["field"]
         value = m["value"]
         words = _VALUE_WORD.findall(value) if value is not None else []
-        if secret(name, words):  # 秘密の行の書式が上の行に当たらなくても、値は入れない(表が持つ欄でも同じ)
+        # 秘密の行の書式が上の行に当たらなくても、値は入れない(表が持つ欄でも同じ)。伏せる判定でそのまま送れない行も同じ
+        # (ADR-0281 決定1)
+        if secret(name, words) or _not_plain(ctx.line):
             if drop:
                 ctx.secret = True
             else:
@@ -1060,12 +1134,12 @@ _BGP_PATTERNS: tuple[Pattern, ...] = (
     Pattern(
         f"{_BGP_ID}description", "bgp_neighbor", rf"set description (?P<value>{_VALUES})", f"{_BGP_TARGET}.description",
         'set description "to upstream"', _bgp_neighbor_text("description"),
-        note="引用符を外した語を空白1つでつないだ原文。`''` は None",
+        note="引用符を外した語を空白1つでつないだ原文。`''` は None。" + _PLAIN_NOTE + "(bgp_option の表で欄の名前だけ)",
     ),
     Pattern(
         f"{_BGP_ID}update_source", "bgp_neighbor", rf"set update-source (?P<value>{_VALUES})",
         f"{_BGP_TARGET}.update_source", 'set update-source "loopback0"', _bgp_neighbor_text("update_source"),
-        note="引用符を外した語を空白1つでつないだ原文。`''` は None",
+        note="引用符を外した語を空白1つでつないだ原文。`''` は None。" + _PLAIN_NOTE + "(bgp_option の表で欄の名前だけ)",
     ),
     Pattern(
         f"{_BGP_ID}shutdown", "bgp_neighbor", r"set shutdown (?P<state>enable|disable)", f"{_BGP_TARGET}.shutdown",
@@ -1091,7 +1165,8 @@ _BGP_PATTERNS: tuple[Pattern, ...] = (
         f"{_BGP_ID}option_set", _BGP_OPTION_SCOPE, r"set\s+(?P<field>\S+)(?:\s+(?P<value>.*))?",
         "bgp.options[] / bgp.neighbors[key].options[]", "set ebgp-multipath enable", _bgp_opt_set,
         note="`<道すじ> <欄> <値…>`。値は引用符を外した語を空白1つでつなぐ。値が無いか `''` なら `<欄>` だけ。"
-        "秘密の欄(上の行と同じ判定)は `<欄>` だけ。" + _BGP_OPTION_NOTE + "。" + _GEN_SPACE_NOTE,
+        "秘密の欄(上の行と同じ判定)は `<欄>` だけ。" + _PLAIN_NOTE + "(`<欄>` だけ)。" + _BGP_OPTION_NOTE + "。"
+        + _GEN_SPACE_NOTE,
     ),
     Pattern(
         f"{_BGP_ID}option_unset", _BGP_OPTION_SCOPE, r"unset\s+(?P<field>\S+)",
@@ -1148,9 +1223,10 @@ def _ospf_is_secret(field: str, words: list[str]) -> bool:
 
 @dataclass
 class _OspfCtx:
-    """`config router ospf` の直下の行を読んでいる間の状態。"""
+    """`config router ospf` の直下の行を読んでいる間の状態。line は読んでいる行(伏せる判定に渡す。_not_plain)。"""
 
     ospf: Ospf
+    line: FlatNode | None = None
 
 
 @dataclass
@@ -1197,7 +1273,8 @@ def _ospf_router_id(m: re.Match[str], ctx: _OspfCtx) -> bool:
 
 def _ospf_passive(m: re.Match[str], ctx: _OspfCtx) -> bool:
     found = _VALUE_WORD.findall(m["value"])
-    if _ospf_is_secret("passive-interface", found):  # 秘密の行は ospf_option の表で欄の名前だけにする
+    # 秘密の行(伏せる判定でそのまま送れない行を含む)は ospf_option の表で欄の名前だけにする
+    if _ospf_is_secret("passive-interface", found) or _not_plain(ctx.line):
         return False
     words = [unquote(word) for word in found]
     if words == [""]:  # `''` は空の一覧(行が無いときと同じ)
@@ -1274,7 +1351,7 @@ _OSPF_PATTERNS: tuple[Pattern, ...] = (
         f"{_OSPF_ID}passive_interface", "router_ospf", rf"set passive-interface (?P<value>{_VALUES})",
         "ospf[\"0\"].passive_interfaces", 'set passive-interface "port1" "port2"', _ospf_passive,
         note="語ごとに引用符を外し、重ねずに文字列の昇順の集合にする。`''` だけの行は空の一覧(行が無いときと同じ)。"
-        "同じ欄が2回あれば後の行で置き換える(FortiOS の set は上書き)",
+        "同じ欄が2回あれば後の行で置き換える(FortiOS の set は上書き)。" + _PLAIN_NOTE + "(ospf_option の表で欄の名前だけ)",
     ),
     Pattern(
         _OSPF_NETWORK_BLOCK, "router_ospf", r"config network", "(段の見出し)", "config network", _block,
@@ -1312,7 +1389,8 @@ _OSPF_PATTERNS: tuple[Pattern, ...] = (
         f"{_OSPF_ID}option_set", _OSPF_OPTION_SCOPE, r"set\s+(?P<field>\S+)(?:\s+(?P<value>.*))?",
         _OSPF_OPTIONS, "set abr-type standard", _opt_set(_ospf_is_secret),
         note="`<道すじ> <欄> <値…>`。値は引用符を外した語を空白1つでつなぐ。値が無いか `''` なら `<欄>` だけ。"
-        "秘密の行(上の行と同じ判定。値を語に分けてから見る)は `<欄>` だけ。直下の router-id・passive-interface の、"
+        "秘密の行(上の行と同じ判定。値を語に分けてから見る)は `<欄>` だけ。" + _PLAIN_NOTE + "(`<欄>` だけ)。"
+        "直下の router-id・passive-interface の、"
         "表に当たらない形は未解釈。" + _OSPF_OPTION_NOTE + "。" + _GEN_SPACE_NOTE,
     ),
     Pattern(
@@ -1422,7 +1500,7 @@ _IPSEC_PATTERNS: tuple[Pattern, ...] = (
         "set remote-gw 192.0.2.1", _opt_set(_ipsec_is_secret, drop=True),
         note="`<道すじ> <欄> <値…>`。値は引用符を外した語を空白1つでつなぐ。値が無いか `''` なら `<欄>` だけ。"
         "秘密の行(上の行と同じ判定。値を語に分けてから見る)は何も入れず keys_configured を True にする。"
-        + _IPSEC_SETTINGS_NOTE + "。" + _GEN_SPACE_NOTE,
+        + _PLAIN_NOTE + "(何も入れず keys_configured を True にする)。" + _IPSEC_SETTINGS_NOTE + "。" + _GEN_SPACE_NOTE,
     ),
     Pattern(
         f"{_IPSEC_ID}option_unset", _IPSEC_OPTION_SCOPE, r"unset\s+(?P<field>\S+)", _IPSEC_SETTINGS,
@@ -1553,7 +1631,8 @@ _SDWAN_PATTERNS: tuple[Pattern, ...] = (
         f"{_SDWAN_ID}option_set", _SDWAN_OPTION_SCOPE, r"set\s+(?P<field>\S+)(?:\s+(?P<value>.*))?",
         f"{_SDWAN_TARGET}.settings[]", "set status enable", _opt_set(_is_secret),
         note="`<道すじ> <欄> <値…>`。値は引用符を外した語を空白1つでつなぐ。値が無いか `''` なら `<欄>` だけ。"
-        "秘密の欄(上の行と同じ判定)は `<欄>` だけ。" + _SDWAN_SETTINGS_NOTE + "。" + _GEN_SPACE_NOTE,
+        "秘密の欄(上の行と同じ判定)は `<欄>` だけ。" + _PLAIN_NOTE + "(`<欄>` だけ)。" + _SDWAN_SETTINGS_NOTE + "。"
+        + _GEN_SPACE_NOTE,
     ),
     Pattern(
         f"{_SDWAN_ID}option_unset", _SDWAN_OPTION_SCOPE, r"unset\s+(?P<field>\S+)", f"{_SDWAN_TARGET}.settings[]",
@@ -1624,13 +1703,15 @@ class _PlCtx:
     """prefix-list のリストの直下か rule の edit の中の行を読む状態。values は行があった欄だけを持つ(同じ欄は後の行)。"""
 
     values: dict[str, Any] = field(default_factory=dict)
+    line: FlatNode | None = None  # 読んでいる行(伏せる判定に祖先と一緒に渡す。_not_plain)
 
 
 @dataclass
 class _RmCtx:
-    """route-map の rule の edit の中の行を読む状態。"""
+    """route-map の rule の edit の中の行を読む状態。line は読んでいる行(伏せる判定に渡す。_not_plain)。"""
 
     entry: RouteMapEntry
+    line: FlatNode | None = None
 
 
 def _rl_open(m: re.Match[str], ctx: _RouteListCtx) -> bool:
@@ -1646,7 +1727,7 @@ def _rl_rule_open(m: re.Match[str], ctx: _RouteListCtx) -> bool:
 def _pl_comments(m: re.Match[str], ctx: _PlCtx) -> bool:
     value = m["value"]
     words = _VALUE_WORD.findall(value) if value is not None else []
-    if _is_secret("comments", words):  # 秘密の行はリストごと汎用の形(secrets)に残す
+    if _is_secret("comments", words) or _not_plain(ctx.line):  # 秘密の行はリストごと汎用の形(secrets)に残す
         return False
     ctx.values["description"] = " ".join(unquote(word) for word in words) or None
     return True
@@ -1705,7 +1786,8 @@ def _rm_list(key: str):
     def apply(m: re.Match[str], ctx: _RmCtx) -> bool:
         value = m["value"]
         words = _VALUE_WORD.findall(value) if value is not None else []
-        if _is_secret(f"{key}-{m['word']}", words):  # 秘密の行は route_map_option の表で欄の名前だけにする
+        # 秘密の行(伏せる判定でそのまま送れない行を含む)は route_map_option の表で欄の名前だけにする
+        if _is_secret(f"{key}-{m['word']}", words) or _not_plain(ctx.line):
             return False
         joined = " ".join(unquote(word) for word in words)
         _add_sorted(ctx.entry[key], f"{m['word']} {joined}" if joined else m["word"])  # type: ignore[literal-required]
@@ -1765,7 +1847,8 @@ def _pl_patterns(spec: _PlSpec) -> tuple[Pattern, ...]:
             f"{spec.id}comments", spec.scope, rf"set\s+comments(?:\s+(?P<value>{_SPACED_VALUES}))?",
             f"{target}.description", 'set comments "office nets"', _pl_comments,
             note="引用符を外した語を空白1つでつないだ原文。`''` と値の無い行は None。行が無ければ None。同じ欄は後の行。"
-            "秘密の行(値の最初の語が ENC など。汎用の形と同じ判定)はリストごと汎用の形に残す",
+            "秘密の行(値の最初の語が ENC など。汎用の形と同じ判定)はリストごと汎用の形に残す。" + _PLAIN_NOTE
+            + "(リストごと汎用の形に残す)",
         ),
         Pattern(
             f"{spec.id}rule_block", spec.scope, r"config\s+rule", "(段の見出し)", "config rule", _block,
@@ -1855,13 +1938,13 @@ _RM_PATTERNS: tuple[Pattern, ...] = (
         f"{_RM_ID}match", "route_map_rule", r"set\s+match-(?P<word>\S+)(?:\s+(?P<value>.*))?", f"{_RM_TARGET}.match[]",
         'set match-ip-address "PL-A"', _rm_list("match"),
         note="`<語> <値…>`(`match-` の後ろの語と、引用符を外した値の語を空白1つでつなぐ)。値が無いか `''` なら `<語>` だけ。"
-        "文字列の昇順の集合。" + _GEN_SPACE_NOTE,
+        "文字列の昇順の集合。" + _PLAIN_NOTE + "(route_map_option の表で欄の名前だけ)。" + _GEN_SPACE_NOTE,
     ),
     Pattern(
         f"{_RM_ID}set", "route_map_rule", r"set\s+set-(?P<word>\S+)(?:\s+(?P<value>.*))?", f"{_RM_TARGET}.set[]",
         "set set-local-preference 200", _rm_list("set"),
         note="`<語> <値…>`(`set-` の後ろの語と、引用符を外した値の語を空白1つでつなぐ)。値が無いか `''` なら `<語>` だけ。"
-        "文字列の昇順の集合。" + _GEN_SPACE_NOTE,
+        "文字列の昇順の集合。" + _PLAIN_NOTE + "(route_map_option の表で欄の名前だけ)。" + _GEN_SPACE_NOTE,
     ),
     Pattern(
         f"{_RM_ID}option_secret_enc", _RM_OPTION_SCOPE, r"""set\s+(?P<field>\S+)\s+(?P<q>["']?)ENC(?P=q)(?:\s.*)?""",
@@ -1877,8 +1960,8 @@ _RM_PATTERNS: tuple[Pattern, ...] = (
         f"{_RM_ID}option_set", _RM_OPTION_SCOPE, r"set\s+(?P<field>\S+)(?:\s+(?P<value>.*))?", f"{_RM_TARGET}.options[]",
         "set as 65001", _opt_set(_is_secret),
         note="`<道すじ> <欄> <値…>`。値は引用符を外した語を空白1つでつなぐ。値が無いか `''` なら `<欄>` だけ。"
-        "秘密の欄(上の行と同じ判定)は `<欄>` だけ。rule の直下の action の、表に当たらない形は未解釈。"
-        + _RM_OPTION_NOTE + "。" + _GEN_SPACE_NOTE,
+        "秘密の欄(上の行と同じ判定)は `<欄>` だけ。" + _PLAIN_NOTE + "(`<欄>` だけ)。"
+        "rule の直下の action の、表に当たらない形は未解釈。" + _RM_OPTION_NOTE + "。" + _GEN_SPACE_NOTE,
     ),
     Pattern(
         f"{_RM_ID}option_unset", _RM_OPTION_SCOPE, r"unset\s+(?P<field>\S+)", f"{_RM_TARGET}.options[]",
@@ -1925,10 +2008,10 @@ def _ntp_is_secret(field: str, words: list[str]) -> bool:
     return _is_secret(field, words) or field in _NTP_SECRET_FIELDS
 
 
-def _hostname_is_secret(text: str) -> bool:
-    """`set hostname …` の行で、汎用の形と同じ判定で秘密になるか(値の最初の語が ENC)。"""
-    m = _HOSTNAME_LINE.fullmatch(text)
-    return m is not None and _is_secret("hostname", _VALUE_WORD.findall(m["value"] or ""))
+def _hostname_is_secret(line: FlatNode) -> bool:
+    """`set hostname …` の行で、汎用の形と同じ判定で秘密になるか(値の最初の語が ENC か、伏せる判定でそのまま送れない行)。"""
+    m = _HOSTNAME_LINE.fullmatch(line.text)
+    return m is not None and (_is_secret("hostname", _VALUE_WORD.findall(m["value"] or "")) or _not_plain(line))
 
 
 def _hostname(m: re.Match[str], ctx: Global) -> bool:
@@ -1988,7 +2071,8 @@ def _global_option_patterns(
         Pattern(
             f"{prefix}set", scope, r"set\s+(?P<field>\S+)(?:\s+(?P<value>.*))?", target, set_example, _opt_set(secret),
             note="`<道すじ> <欄> <値…>`。値は引用符を外した語を空白1つでつなぐ。値が無いか `''` なら `<欄>` だけ。"
-            "秘密の欄(上の行と同じ判定)は `<欄>` だけ。" + note + _GLOBAL_OPTION_NOTE + "。" + _GEN_SPACE_NOTE,
+            "秘密の欄(上の行と同じ判定)は `<欄>` だけ。" + _PLAIN_NOTE + "(`<欄>` だけ)。" + note + _GLOBAL_OPTION_NOTE
+            + "。" + _GEN_SPACE_NOTE,
         ),
         Pattern(
             f"{prefix}unset", scope, r"unset\s+(?P<field>\S+)", target, unset_example, _opt_unset,
@@ -2013,7 +2097,8 @@ _GLOBAL_PATTERNS: tuple[Pattern, ...] = (
         note="最上位の `config system global`(見出しは汎用の形のまま)の直下の行だけを先にこの表で試す。値は引用符を外した"
         "1語(Cisco の hostname と同じ項目)。同じ欄が2回あれば後の行の値。汎用の形の `system global` の set・unset には"
         "入れない。読めない形(`''`・値の無い行・2語以上・`unset hostname`)は未解釈。値の最初の語が ENC の行は、汎用の形と"
-        "同じく値を持たず secrets に置く。ほかの行は今のまま汎用の形。`config vdom`・`config global` の中は今のまま汎用の形",
+        "同じく値を持たず secrets に置く。" + _PLAIN_NOTE + "(この表で試さず、汎用の形の secrets に置く)。"
+        "ほかの行は今のまま汎用の形。`config vdom`・`config global` の中は今のまま汎用の形",
     ),
     Pattern(
         _DNS_BLOCK, "top", _DNS_HEADER, "global.dns", _DNS_HEADER, _block,
@@ -2182,7 +2267,8 @@ def _fsw_option_patterns(
             f"{prefix}option_set", scope, r"set\s+(?P<field>\S+)(?:\s+(?P<value>.*))?", target, set_example,
             _opt_set(_is_secret),
             note="`<道すじ> <欄> <値…>`。値は引用符を外した語を空白1つでつなぐ。値が無いか `''` なら `<欄>` だけ。"
-            "秘密の欄(上の行と同じ判定)は `<欄>` だけ。" + note + _GLOBAL_OPTION_NOTE + "。" + _GEN_SPACE_NOTE,
+            "秘密の欄(上の行と同じ判定)は `<欄>` だけ。" + _PLAIN_NOTE + "(`<欄>` だけ)。" + note + _GLOBAL_OPTION_NOTE
+            + "。" + _GEN_SPACE_NOTE,
         ),
         Pattern(
             f"{prefix}option_unset", scope, r"unset\s+(?P<field>\S+)", target, unset_example, _opt_unset,
@@ -2614,7 +2700,7 @@ def _generic_apply(
 
     snmp は「stage が SNMP のコミュニティの edit の段」。reserved は写さない欄の名前(専用のブロックの表が持つ欄)。
     """
-    ctx = _GenCtx(stage, reserved=reserved)
+    ctx = _GenCtx(stage, reserved=reserved, line=line)
     pattern = apply_first(PATTERNS, _GEN_SNMP_SCOPE, line.text, ctx) if snmp else None
     if pattern is None:
         pattern = apply_first(PATTERNS, _GEN_SCOPE, line.text, ctx)
@@ -2682,7 +2768,7 @@ def _option_walk(
     「中から1つも写らない」は文字列を足した子が無いこと(秘密の行しか持たない段も道すじを残し、段を消したときに差分が
     出るように)。BGP・OSPF では解釈した行はいつも文字列を足すので、動きは変わらない。
     """
-    ctx = _OptCtx(reserved)
+    ctx = _OptCtx(reserved, line=line)
     if (pattern := apply_first(PATTERNS, scope, line.text, ctx)) is None:
         return None
     interpreted.mark(line, pattern.id)
@@ -2725,6 +2811,7 @@ def _bgp_neighbors(section: FlatNode, edit_scope: str, bgp: Bgp, interpreted: In
         interpreted.mark(item, opened.id)
         made = True
         for line in item.children:
+            ctx.line = line
             pattern = apply_first(PATTERNS, "bgp_neighbor", line.text, ctx) if line.scope_id is None else None
             if pattern is not None:
                 interpreted.mark(line, pattern.id)
@@ -2832,6 +2919,7 @@ def _router_ospf(blocks: list[FlatNode], interpreted: InterpretedLines) -> Ospf:
         for line in block.children:
             if line.scope_id == EDIT:  # config router ospf の直下の edit は未解釈
                 continue
+            ctx.line = line
             if (pattern := apply_first(PATTERNS, "router_ospf", line.text, ctx)) is None:
                 _ospf_option_line(line, (), ospf["options"], interpreted, _OSPF_FIELDS)
                 continue
@@ -2943,6 +3031,7 @@ def _pl_read(item: FlatNode, spec: _PlSpec) -> _PlResult | None:
     top = _PlCtx()
     rules: list[tuple[str, dict[str, Any]]] = []
     for line in item.children:
+        top.line = line
         if (found := apply_first(PATTERNS, spec.scope, line.text, top)) is None:
             return None
         hits.append((line, found.id))
@@ -3043,6 +3132,7 @@ def _route_map(item: FlatNode, interpreted: InterpretedLines, maps: dict[str, Ro
             interpreted.mark(rule, pattern.id)
             ctx = _RmCtx(entries.setdefault(opened.key, new_route_map_entry("permit")))  # action の既定は permit
             for line in rule.children:
+                ctx.line = line
                 found = apply_first(PATTERNS, "route_map_rule", line.text, ctx) if line.scope_id is None else None
                 if found is not None:
                     interpreted.mark(line, found.id)
@@ -3075,15 +3165,19 @@ def _system_global(block: FlatNode, stage: dict[str, Any], interpreted: Interpre
     """最上位の `config system global`(見出しは汎用の形)の直下の行を読む。`set hostname` は global.hostname に写し、
     ほかの行は今までと同じ汎用の形で stage に写す。hostname の欄は汎用の形の set・unset に入れない(依頼書 §3 の ★)。
 
-    hostname の読めない形は未解釈に残す。値の最初の語が ENC の行(汎用の形で秘密になる行)だけは、未解釈の一覧に値が
-    残らないよう、汎用の形の secrets に欄の名前だけを置く。
+    hostname の読めない形は未解釈に残す。値の最初の語が ENC の行と、伏せる判定でそのまま送れない行(汎用の形で秘密になる行。
+    ADR-0281 決定1)だけは、global.hostname に写さず、未解釈の一覧に値が残らないよう、汎用の形の secrets に欄の名前だけを置く。
     """
     for line in block.children:
-        if line.scope_id is None and (pattern := apply_first(PATTERNS, _SYSTEM_GLOBAL_SCOPE, line.text, glob)) is not None:
+        secret = _hostname_is_secret(line)
+        if (
+            line.scope_id is None
+            and not secret
+            and (pattern := apply_first(PATTERNS, _SYSTEM_GLOBAL_SCOPE, line.text, glob)) is not None
+        ):
             interpreted.mark(line, pattern.id)
             continue
-        reserved = frozenset() if _hostname_is_secret(line.text) else _HOSTNAME_FIELDS
-        _generic_child(line, stage, interpreted, reserved=reserved)
+        _generic_child(line, stage, interpreted, reserved=frozenset() if secret else _HOSTNAME_FIELDS)
 
 
 def _system_dns(blocks: list[FlatNode], interpreted: InterpretedLines, dns: dict[str, list[str]]) -> None:

@@ -73,6 +73,10 @@
      左の幅は画面のスクリプトが要素の上で書き換える（動かし終えたら利用者ごとの設定に覚える。REQ-370） */
   --pilot-split-left: 72%;
   --pilot-pane-min-width: 220px;
+  /* 「一覧で見る」の一覧と詳細の幅の比（fr。REQ-430）。初めは半分ずつ。画面のスクリプトが #structured-list-view の上で書き換える
+     （動かし終えたら窓の配置のファイルに覚える）。色ではない */
+  --pilot-slist-list: 1fr;
+  --pilot-slist-detail: 1fr;
   /* 「ログを見る」の窓の AI の欄の初めの幅（窓の 28%。REQ-382）。覚えた位置があれば画面のスクリプトが要素の上で px に書き換える */
   --pilot-log-ai-width: 28%;
 }
@@ -1308,6 +1312,180 @@ body {
 #all-table,
 #state-table {
   contain: paint;
+}
+
+/*
+ * 構造化比較のタブの「一覧と詳細」（REQ-409 / ADR-0274 決定1・6・7）。左に変更の一覧（1 件 1 文）、右に選んだ 1 件の詳細を横に並べ、
+ * 窓の幅が 900px 未満のときは一覧の下に詳細を出す。一覧は見えている件だけを作る（ADR-0272）ので、行の高さを固定にする:
+ * 1 件は 2 行（文と、区分と対象の道）で、どちらの行も折り返さず長いときは「…」で切る。組の題の行も件の行と同じ高さにそろえる。
+ * 操作の印は文字（+ ~ −）で、色だけで分けない。色・新しい変数は足さない
+ */
+.pilot-fill > .pilot-slist {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns:
+    minmax(min(var(--pilot-pane-min-width), calc((100% - 6px - 2 * var(--pilot-space-1)) / 2)), var(--pilot-slist-list, 1fr))
+    auto
+    minmax(min(var(--pilot-pane-min-width), calc((100% - 6px - 2 * var(--pilot-space-1)) / 2)), var(--pilot-slist-detail, 1fr));
+  gap: var(--pilot-space-1);
+  min-height: 0;
+}
+
+/* 左右の列の最小の幅は --pilot-pane-min-width。ただし面が狭くて両方を入れられないとき（境目 6px と間 2 つを引いた残りの半分が最小より小さいとき）は、
+   その半分まで譲る。詳細が面の右の外へ押し出されて切れないようにするため（上の min()） */
+
+/* 一覧と詳細の境目（REQ-430）。形と色は今の .pilot-split-handle（左右の境目）のまま、列の間の空きは gap だけにして余白を 0 にする。
+   幅は画面のスクリプトが --pilot-slist-list・--pilot-slist-detail（fr）に入れる。無いときは半分ずつ。900px 未満は下の決まりで隠す */
+.pilot-slist > .pilot-split-handle {
+  margin: 0;
+}
+
+/* 一覧の表も、描き直しを表の中に閉じる（ADR-0271 と同じ考え。上の一覧の表の並びは変えず、別に書く） */
+#structured-list-table {
+  contain: paint;
+}
+
+/* 一覧の「文字で絞る」の欄。単純比較の欄（.pilot-raw-text-filter）と同じ決まった幅にして、文字を入れても横に動かさない */
+.pilot-slist-filter {
+  flex: none;
+  box-sizing: border-box;
+  width: 14em;
+}
+
+.pilot-slist-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pilot-space-2);
+  min-width: 0;
+  min-height: 0;
+}
+
+.pilot-slist-list > * {
+  flex: none;
+}
+
+.pilot-slist-list > .pilot-slist-wrap {
+  flex: 1 1 auto;
+  min-height: calc(var(--pilot-control-height) * 3);
+  max-height: none;
+}
+
+.pilot-slist-list > .pilot-chips {
+  margin: 0;
+}
+
+.pilot-slist-detail {
+  min-width: 0;
+  min-height: 0;
+  padding: var(--pilot-space-2);
+  overflow: auto;
+  border: 1px solid var(--pilot-color-border);
+  border-radius: var(--pilot-radius);
+}
+
+/* 固定の高さは件の行と組の題の行だけに付ける。raw_view.js の余白の行・縞合わせの行（tr.pilot-raw-spacer）には付けない
+   （縞合わせの行は高さを書かない 0 の行で、固定の高さが付くと 1 行分の空白になり、位置の計算が 1 行ずれる） */
+.pilot-slist-table tr[data-index] > td,
+.pilot-slist-table tr.pilot-slist-group > td {
+  box-sizing: border-box;
+  height: 3.5em;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  vertical-align: middle;
+}
+
+.pilot-table.pilot-slist-table tbody tr:nth-child(even) {
+  background: none;
+}
+
+.pilot-table.pilot-slist-table tbody tr.pilot-slist-group {
+  background: var(--pilot-color-surface);
+  font-weight: 600;
+}
+
+.pilot-table.pilot-slist-table tbody tr[aria-selected="true"] {
+  background: var(--pilot-color-selection);
+  color: var(--pilot-color-selection-text);
+}
+
+.pilot-slist-table tbody tr[data-index] {
+  cursor: pointer;
+}
+
+.pilot-slist-head,
+.pilot-slist-where {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pilot-slist-where {
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-slist-table tbody tr[aria-selected="true"] .pilot-slist-where {
+  color: inherit;
+}
+
+.pilot-slist-mark {
+  display: inline-block;
+  width: 1.5em;
+  font-family: var(--pilot-font-family-mono);
+  font-weight: 700;
+  text-align: center;
+}
+
+.pilot-slist-heading {
+  margin: 0;
+  font-size: var(--pilot-font-size-heading);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.pilot-slist-label {
+  margin: 0;
+  font-weight: 600;
+}
+
+.pilot-slist-props {
+  max-height: none;
+}
+
+.pilot-slist-detail .pilot-table td.pilot-cell-wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+
+.pilot-slist-detail .pilot-table tbody tr[data-unchanged="true"] {
+  color: var(--pilot-color-text-muted);
+}
+
+.pilot-slist-detail .pilot-table tbody tr[data-hit="true"] {
+  background: var(--pilot-color-diff);
+}
+
+.pilot-slist-members {
+  max-height: 12em;
+  margin: 0;
+  padding-left: 1.5em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 899.98px) {
+  .pilot-fill > .pilot-slist {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    gap: var(--pilot-space-3);
+  }
+
+  /* 一覧の下に詳細を出すときは境目を隠す（覚えた幅も当たらない。列は上の 1 列の決まり） */
+  .pilot-fill > .pilot-slist > .pilot-split-handle {
+    display: none;
+  }
 }
 
 .pilot-raw-fold td {
@@ -2657,6 +2835,61 @@ mark.pilot-mark {
   resize: none;
 }
 
+/*
+ * AI に送る内容の確認（ADR-0273）。窓の大きさを使い、本文は縦にスクロールする。指示の欄は文章なので折り返し、
+ * 差分（config の行）は折り返さずに残りの高さをいちばん大きく使う。欄は下の端を引いて高さを変えられる。
+ * 「元に戻す」「送る文をすべてコピー」は文の幅のボタンで、左に置く
+ */
+.pilot-dialog--preview {
+  width: min(1200px, calc(100vw - var(--pilot-space-4) * 2));
+  height: calc(100vh - var(--pilot-space-4) * 2);
+}
+
+.pilot-dialog--preview .pilot-dialog-body {
+  overflow-y: auto;
+}
+
+.pilot-dialog--preview .pilot-dialog-body > textarea {
+  flex: none;
+  min-height: 4.5em;
+  resize: vertical;
+}
+
+.pilot-dialog--preview .pilot-dialog-body > textarea.pilot-preview-instruction {
+  height: 9.5em;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.pilot-dialog--preview .pilot-dialog-body > textarea.pilot-preview-diff {
+  flex: 1 0 auto;
+  height: 18em;
+}
+
+.pilot-dialog--preview .pilot-dialog-body > textarea.pilot-preview-unsent {
+  height: 7em;
+}
+
+.pilot-dialog--preview .pilot-dialog-body > .pilot-preview-title {
+  margin-top: var(--pilot-space-2);
+  font-weight: 600;
+}
+
+.pilot-preview-row {
+  display: flex;
+  align-items: center;
+  gap: var(--pilot-space-3);
+}
+
+.pilot-preview-note {
+  flex: 1 1 auto;
+  margin: 0;
+}
+
+.pilot-preview-row > .pilot-button {
+  flex: none;
+}
+
 /* 大きいダイアログの中の表（一括比較の送信前の確認の、送る組の一覧。REQ-106）。残りの高さを使い、表の中でスクロールする */
 .pilot-dialog--wide .pilot-dialog-body > .pilot-table-wrap {
   flex: 1 1 0;
@@ -3053,6 +3286,67 @@ mark.pilot-mark {
 mark.pilot-log-hit-current {
   outline: 2px solid var(--pilot-color-accent);
   outline-offset: 0;
+}
+
+/* AI の面の添付の一覧と「添付…」(REQ-412 / ADR-0276 決定1・2)。入力欄の下に、ボタンと 1 件 1 行の一覧を縦に並べる。
+ * 送れない・次の質問から送るなどの状態は、色だけでなく文字(.pilot-attach-status)でも出す。色は変数なのでダークモードでも切り替わる */
+.pilot-attach {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--pilot-space-1);
+}
+
+.pilot-attach > .pilot-button {
+  padding: 0 var(--pilot-space-2);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-attach-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pilot-space-1);
+  align-self: stretch;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pilot-attach-list[hidden] {
+  display: none;
+}
+
+.pilot-attach-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pilot-space-2);
+  min-width: 0;
+}
+
+.pilot-attach-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.pilot-attach-size,
+.pilot-attach-kind {
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-attach-status {
+  padding: 0 var(--pilot-space-2);
+  border: 1px solid var(--pilot-color-warning-border);
+  border-radius: var(--pilot-radius);
+  background: var(--pilot-color-warning-bg);
+  color: var(--pilot-color-warning-text);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-attach-item > .pilot-attach-remove {
+  align-self: center;
+  margin-left: auto;
 }
 
 /*

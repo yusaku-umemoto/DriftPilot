@@ -10,6 +10,7 @@
 """
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
@@ -213,13 +214,20 @@ def select_rules(
     return selected
 
 
+# 同梱でないルールの直しを許すかの判定。(行番号 1 始まり, 直す前の行, 直した後の行) を受け、偽ならその行に当てない
+RewriteGuard = Callable[[int, str, str], bool]
+
+
 def apply_rules_traced(
-    text: str, rules: list[NormalizationRule]
+    text: str, rules: list[NormalizationRule], guard: RewriteGuard | None = None
 ) -> tuple[list[str], dict[str, list[int]]]:
     """ルールを適用し、正規化後の行と、ルール ID 別の「変わった行」の元の行番号(1始まり)を返す。
 
     機種のルールは、その機種が「当てない」とする行(FortiGate では行をまたぐ値の本文。protected_lines)には当てない。
     本文はハッシュで比べるので、本文の中の行を書き換えると本文の変更が見えなくなるため(件数にも数えない)。
+    guard があれば、同梱でないルールが行を変えるたびに呼び、偽ならそのルールをその行に当てない(件数にも数えない)。
+    core が構造化比較の前の本文で、秘密の行の伏せを外す直しを止めるのに使う(ADR-0281 決定2 の追記。REQ-419)。
+    同梱のルールでは呼ばない。単純比較は guard を渡さない(今のまま)。
     """
     changed: dict[str, list[int]] = {r.id: [] for r in rules}
     protected = {p: _protected_lines(text, p) for p in {r.platform for r in rules if r.platform is not None}}
@@ -238,6 +246,8 @@ def apply_rules_traced(
             else:
                 new = rule.pattern.sub(rule.replacement, line)
             if new != line:
+                if guard is not None and rule.id in bounded and not guard(line_no, line, new):
+                    continue
                 changed[rule.id].append(line_no)
                 line = new
         lines.append(line)
@@ -252,18 +262,22 @@ def _protected_lines(text: str, platform: str) -> frozenset[int]:
     return flat.protected_lines(text)
 
 
-def apply_rules(text: str, rules: list[NormalizationRule]) -> tuple[list[str], dict[str, int]]:
-    """正規化後の行と、ルール ID 別の適用行数を返す(効かなかったルールも 0 で載せる)。"""
-    lines, changed = apply_rules_traced(text, rules)
+def apply_rules(
+    text: str, rules: list[NormalizationRule], guard: RewriteGuard | None = None
+) -> tuple[list[str], dict[str, int]]:
+    """正規化後の行と、ルール ID 別の適用行数を返す(効かなかったルールも 0 で載せる)。guard は apply_rules_traced と同じ。"""
+    lines, changed = apply_rules_traced(text, rules, guard)
     return lines, {rule_id: len(nos) for rule_id, nos in changed.items()}
 
 
-def normalize_text(text: str, rules: list[NormalizationRule]) -> tuple[str, dict[str, int]]:
+def normalize_text(
+    text: str, rules: list[NormalizationRule], guard: RewriteGuard | None = None
+) -> tuple[str, dict[str, int]]:
     """structured 比較の前に本文を正規化する。行数は変えない(安全網3が行数を数えるため)。
 
-    返すのは、行を LF でつないだ本文と、ルール ID 別の適用行数。置換で行が割れたら ValueError。
+    返すのは、行を LF でつないだ本文と、ルール ID 別の適用行数。置換で行が割れたら ValueError。guard は apply_rules_traced と同じ。
     """
-    lines, counts = apply_rules(text, rules)
+    lines, counts = apply_rules(text, rules, guard)
     for line in lines:
         if line and line.splitlines() != [line]:
             raise ValueError(_T["line_split"])

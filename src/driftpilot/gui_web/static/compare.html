@@ -384,6 +384,12 @@
           </div>
         </div>
         <div class="pilot-tabpanel pilot-fill" role="tabpanel" id="panel-structured" aria-labelledby="tab-structured">
+          <!-- 見せ方の切り替え（REQ-409 / ADR-0274 決定1）。「一覧で見る」（一覧と詳細。既定）と「表で見る」（今の表）。押した方が aria-pressed。
+               選んだ方は Python が窓の配置のファイル（ui-state.json）に覚える。文は Python の messages.py の鍵 -->
+          <div class="pilot-chips" id="structured-view" role="group" data-label="compare.structured.view.label">
+            <button type="button" class="pilot-chip" id="structured-view-list" aria-pressed="true" data-text="compare.structured.view.list"></button>
+            <button type="button" class="pilot-chip" id="structured-view-table" aria-pressed="false" data-text="compare.structured.view.table"></button>
+          </div>
           <p class="pilot-lines" id="structured-warnings" hidden></p>
           <!-- 差分なしの絵（ADR-0174 決定2）。キャラクターがオンで、比べ終わって差分が 0 件のときだけ、文の上に出す。動く絵は 1 回だけ動く -->
           <img src="character/no-diff.png" alt="" aria-hidden="true" class="pilot-character pilot-character--motion" id="character-no-diff" hidden>
@@ -393,13 +399,15 @@
             <summary data-text="compare.details"></summary>
             <div class="pilot-details-body"><p class="pilot-lines" id="structured-detail-text"></p></div>
           </details>
-          <!-- カテゴリのチップ（ADR-0155 決定1）。「すべて N」とカテゴリごとの「名前 件数」。文字は Python が作る。カテゴリが 1 種類以下なら隠す -->
-          <div class="pilot-chips" id="structured-chips" role="group" data-label="compare.filter.title" hidden></div>
-          <!-- 右クリックで隠している「同じ変更」の 1 行と「戻す」（REQ-389 / ADR-0255 決定3）。隠しているときだけ出す。文は Python が作り、textContent だけで入れる -->
+          <!-- 一覧と詳細・表のどちらでも出す（一覧では詳細の 2 つのボタンで隠した件にも効く）。右クリックで隠している「同じ変更」の 1 行と「戻す」（REQ-389 / ADR-0255 決定3）。隠しているときだけ出す。文は Python が作り、textContent だけで入れる -->
           <div class="pilot-row pilot-same-row" id="structured-same" hidden>
             <p class="pilot-note" id="structured-same-text" role="status"></p>
             <button type="button" class="pilot-button pilot-button--secondary" id="structured-same-reset" data-text="compare.structured.same.reset"></button>
           </div>
+          <!-- 今の表（「表で見る」。REQ-409 §2）。中身は今のまま。一覧で見ている間は隠す -->
+          <div class="pilot-fill" id="structured-table-view" hidden>
+          <!-- カテゴリのチップ（ADR-0155 決定1）。「すべて N」とカテゴリごとの「名前 件数」。文字は Python が作る。カテゴリが 1 種類以下なら隠す -->
+          <div class="pilot-chips" id="structured-chips" role="group" data-label="compare.filter.title" hidden></div>
           <!-- 列の絞り込みの 1 行と「すべて解除」（REQ-391 §5 / ADR-0256 決定5）。絞っているときだけ出す。同じ変更の 1 行の下に、別の行として並べる
                （2 つの文と 2 つのボタンを 1 行に入れると幅が足りないため）。文は Python が作り、textContent だけで入れる -->
           <div class="pilot-row pilot-same-row" id="structured-filter" hidden>
@@ -433,6 +441,84 @@
               </thead>
               <tbody></tbody>
             </table>
+          </div>
+          </div>
+          <!-- 一覧と詳細（「一覧で見る」。既定。REQ-409 §3・§4 / ADR-0274 決定1・6・7）。左は一覧（1 件 1 文）、右は選んだ 1 件の詳細。
+               窓の幅が 900px 未満のときは、一覧の下に詳細を出す。文は全部 Python の messages.py の鍵。値は textContent だけで入れる -->
+          <div class="pilot-slist" id="structured-list-view">
+            <div class="pilot-slist-list" id="structured-list-pane">
+              <div class="pilot-row">
+                <input id="structured-list-filter" class="pilot-input pilot-slist-filter" type="search" maxlength="200" autocomplete="off" spellcheck="false" data-placeholder="compare.raw.filter.input" data-label="compare.raw.filter.input" disabled>
+                <button type="button" class="pilot-button pilot-button--secondary" id="structured-prev" data-text="compare.button.prev" disabled></button>
+                <button type="button" class="pilot-button pilot-button--secondary" id="structured-next" data-text="compare.button.next" disabled></button>
+              </div>
+              <div class="pilot-chips" id="structured-list-chips" role="group" data-label="compare.structured.list.ops" hidden></div>
+              <div class="pilot-chips" id="structured-list-categories" role="group" data-label="compare.structured.list.category" hidden></div>
+              <p class="pilot-note" id="structured-list-count" role="status" hidden></p>
+              <p class="pilot-note" id="structured-list-empty" data-text="compare.structured.list.empty" hidden></p>
+              <div class="pilot-table-wrap pilot-slist-wrap" id="structured-list-wrap" tabindex="0" role="group" data-label="compare.structured.list.label">
+                <table class="pilot-table pilot-table--fixed pilot-slist-table" id="structured-list-table">
+                  <colgroup><col></colgroup>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="pilot-split-handle" id="structured-list-handle" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="structured-list-pane" aria-valuenow="50" aria-valuemin="0" aria-valuemax="100" data-label="compare.structured.split.label"></div>
+            <section class="pilot-slist-detail" id="structured-item" role="region" data-label="compare.structured.detail.label">
+              <p class="pilot-note" id="structured-item-pick" data-text="compare.structured.list.pick" hidden></p>
+              <div class="pilot-stack" id="structured-item-body" hidden>
+                <h3 class="pilot-slist-heading"><span class="pilot-slist-mark" id="structured-item-mark" role="img"></span><span id="structured-item-title"></span></h3>
+                <p class="pilot-note pilot-lines" id="structured-item-where"></p>
+                <div class="pilot-table-wrap pilot-slist-props">
+                  <table class="pilot-table" id="structured-item-props">
+                    <thead>
+                      <tr>
+                        <th scope="col" data-text="compare.structured.detail.item"></th>
+                        <th scope="col" data-text="compare.col.before"></th>
+                        <th scope="col" data-text="compare.col.after"></th>
+                      </tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+                <div class="pilot-row">
+                  <button type="button" class="pilot-button pilot-button--secondary" id="structured-item-unchanged" aria-pressed="false" hidden></button>
+                  <button type="button" class="pilot-button pilot-button--secondary" id="structured-item-hide" hidden></button>
+                  <button type="button" class="pilot-button pilot-button--secondary" id="structured-item-only" hidden></button>
+                </div>
+                <div class="pilot-stack" id="structured-item-members-box" hidden>
+                  <p class="pilot-slist-label" data-text="compare.structured.detail.members"></p>
+                  <ul class="pilot-slist-members" id="structured-item-members"></ul>
+                </div>
+                <div class="pilot-stack" id="structured-item-source-box" hidden>
+                  <p class="pilot-slist-label" data-text="compare.structured.detail.source"></p>
+                  <div class="pilot-table-wrap pilot-slist-props">
+                    <table class="pilot-table pilot-table--fixed pilot-mono" id="structured-item-source">
+                      <colgroup>
+                        <col class="pilot-col-mark">
+                        <col class="pilot-col-no">
+                        <col class="pilot-col-text">
+                        <col class="pilot-col-no">
+                        <col class="pilot-col-text">
+                      </colgroup>
+                      <thead>
+                        <tr>
+                          <th scope="col"></th>
+                          <th scope="col" data-text="compare.col.before_no"></th>
+                          <th scope="col" data-text="compare.col.before"></th>
+                          <th scope="col" data-text="compare.col.after_no"></th>
+                          <th scope="col" data-text="compare.col.after"></th>
+                        </tr>
+                      </thead>
+                      <tbody></tbody>
+                    </table>
+                  </div>
+                  <div class="pilot-row">
+                    <button type="button" class="pilot-button pilot-button--secondary" id="structured-item-source-open" data-text="compare.structured.detail.source_open"></button>
+                  </div>
+                </div>
+              </div>
+            </section>
           </div>
         </div>
         <div class="pilot-tabpanel pilot-fill" role="tabpanel" id="panel-raw" aria-labelledby="tab-raw" hidden>
@@ -614,6 +700,11 @@
               <svg class="pilot-chat-send-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 4l7 8h-4.5v8h-5v-8H5z"/></svg>
             </button>
           </div>
+        </div>
+        <!-- 添付の一覧と「添付…」（REQ-412 / ADR-0276）。一覧の 1 件は名前・大きさ・種類・状態・外すボタン。文は Python が渡す（textContent だけで描く） -->
+        <div class="pilot-attach">
+          <button type="button" class="pilot-button pilot-button--secondary" id="ai-attach" data-text="compare.ai.attach"></button>
+          <ul class="pilot-attach-list" id="ai-attachments" data-label="compare.ai.attachments" hidden></ul>
         </div>
         <div class="pilot-voice-status" id="voice-status" hidden>
           <span class="pilot-voice-level" aria-hidden="true"><span class="pilot-voice-level-bar" id="voice-level-bar"></span></span>

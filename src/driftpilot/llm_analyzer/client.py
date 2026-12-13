@@ -9,8 +9,8 @@ LLMResponseError だけは、掃除した後のエラーの文と待つ秒を属
 生の本文は持たない。属性は画面と CLI の標準エラーに出すときだけ読み、保存・ログ・LlmAnalysis には入れない。
 """
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:  # 型の注記だけで読む(接続の口を軽いままにする)
     from driftpilot.llm_analyzer.api_error import ApiErrorText
@@ -84,3 +84,42 @@ def ask_with_deltas(
     if on_thinking is not None and getattr(client, "streams_thinking", False) is True:
         return stream(prompt, on_delta, on_thinking=on_thinking)
     return stream(prompt, on_delta)
+
+
+class FilesNotAccepted(LLMError):
+    """添付(ファイルのまま)を渡せない接続に、添付つきで送ろうとした(送らない。黙って落とさない)。文に中身を持たない。"""
+
+
+def accepts_files(client: object) -> bool:
+    """接続が添付つきの口(ask_with_files)を持ち、受けると言っているか(accepts_files が True のときだけ真)。
+
+    持たない接続(外の実装・custom-http-json)は偽。包みの接続(承認の照合・見え方の決まり)は中の接続に従う。
+    """
+    return getattr(client, "accepts_files", False) is True and callable(getattr(client, "ask_with_files", None))
+
+
+def ask_with_attachments(
+    client: LLMClient,
+    prompt: str,
+    files: Sequence[Any],
+    on_delta: Callable[[str], None] | None,
+    on_thinking: Callable[[str], None] | None = None,
+) -> str:
+    """ファイルのままの添付(files)を付けて送る(ADR-0276 決定4。REQ-411)。
+
+    files が空なら、今の ask_with_deltas をそのまま呼ぶ(添付が無いときの動きは変えない)。
+    files があって接続が口を持たなければ FilesNotAccepted(黙って落とさない)。
+    on_delta があり接続が ask_stream を持つときは ask_stream(..., files=files)、ほかは ask_with_files。
+    on_thinking は ask_with_deltas と同じ決まり(streams_thinking が True のときだけ)で渡す。
+    """
+    if not files:
+        return ask_with_deltas(client, prompt, on_delta, on_thinking)
+    if not accepts_files(client):
+        raise FilesNotAccepted()
+    if on_delta is not None:
+        stream = getattr(client, "ask_stream", None)
+        if stream is not None:
+            if on_thinking is not None and getattr(client, "streams_thinking", False) is True:
+                return stream(prompt, on_delta, on_thinking=on_thinking, files=files)
+            return stream(prompt, on_delta, files=files)
+    return client.ask_with_files(prompt, files)  # type: ignore[attr-defined]

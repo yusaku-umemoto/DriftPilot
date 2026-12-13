@@ -126,6 +126,20 @@ _SHAPE_HEAD_WORDS = 8
 # これより長い語は形に残さない(HTML の文面などで形が読めなくなるため)
 _SHAPE_WORD_CHARS = 40
 _LONG_WORD = "<長い語>"
+# 送らなかった行の形に残す、秘密語より前の語の決まり(2026-12-12 のコーパスの調べの L-3)。
+# 1. 残すのは、コマンドの語らしい語(英字で始まり、英数字と、語の中の `-`・`_` だけ。頭の `-`・`--` はよい)・fold-v1 が畳んだ印(`<ipv4>` など)・
+#    英数字を 1 つも持たない語(`{`・`=`・`"`)だけ。ほかの語(`.`・`/`・`+`・`=`・`:`・`@`・`$`・引用符などを含む語)は `<値>` にする
+#    (`<名前>=<値>`・`<名前>:<値>` の語は名前と区切りを残す)。
+#    fold-v1 は英数字と `+/=` だけの長い語しか畳まないので、記号の入ったハッシュ・合言葉がそのまま形に残っていた
+# 2. 残した語が秘密らしい部分(下の語)を含むときは、そこで形を切る(その語の次は値でありうる。英数字だけの値は 1 では落ちない)。
+#    一覧に無い語(`auth-pass-phrase-hashed`・`…-encrypted`・`…-key` の付く語)の後ろの値を、最初の秘密語が行の後ろにしか無い行でも残さない
+_SHAPE_KEEP = re.compile(r"(?:--?)?[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*")  # 頭の `-`・`--` はコマンドのオプション(`-u`・`--header`)
+_SHAPE_VALUE = "<値>"
+# `<名前>=<値>`・`<名前>:<値>` の語は、名前と区切りだけを残す(名前はコマンドの語らしい語だけ)
+_SHAPE_NAMED = re.compile(r"([A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*)([=:]).+")
+_SHAPE_KEY_PARTS = (
+    "pass", "phrase", "hash", "crypt", "secret", "key", "cipher", "token", "cred", "pwd", "psk", "community", "digest",
+)  # fmt: skip
 
 # 割れた秘密の行のかたまり(ADR-0137 決定2)。幅がこれ以上のときだけ「長い行」を考える
 _WRAP_MIN = 40
@@ -417,6 +431,35 @@ def first_secret_value(text: str) -> int | None:
     )
 
 
+def _shape_head(words: Sequence[str], *, cut: bool = True) -> tuple[list[str], bool]:
+    """秘密語より前の語を、形に残してよい形にする(`_SHAPE_KEEP` の決まり)。返すのは(残す語の並び, 秘密らしい語で切ったか)。
+
+    切ったときの並びは、その語までで、`_SHAPE_HEAD_WORDS` 語を超えない(超える位置の語で切れるときは、先頭の語だけにする)。
+    cut が偽なら切らない(PEM の開始行の形。`set private-key "-----BEGIN …` の後ろのラベルを残すため。記号の入った語は `<値>` にする)。
+    """
+    out: list[str] = []
+    for word in words:
+        if len(word) > _SHAPE_WORD_CHARS:
+            out.append(_LONG_WORD)
+            continue
+        folded = fold_word(word)
+        if folded != word or not any(ch.isalnum() for ch in word):
+            out.append(folded)
+            continue
+        shown = word
+        if _SHAPE_KEEP.fullmatch(word) is None:
+            named = _SHAPE_NAMED.fullmatch(word)
+            if named is None:
+                out.append(_SHAPE_VALUE)
+                continue
+            shown = f"{named.group(1)}{named.group(2)}{_SHAPE_VALUE}"  # `priority=200` は名前だけを残す
+        lowered = shown.lower()
+        if cut and any(part in lowered for part in _SHAPE_KEY_PARTS):
+            return ([*out, shown] if len(out) < _SHAPE_HEAD_WORDS else out[:_SHAPE_HEAD_WORDS]), True
+        out.append(shown)
+    return out, False
+
+
 def unsent_shape(text: str, words: frozenset[str]) -> str:
     """行頭から最初の秘密語までの形。前の語は fold-v1 で畳み、秘密語より後ろは `…` にする(値を残さない)。"""
     parts = text.split()
@@ -428,7 +471,9 @@ def unsent_shape(text: str, words: frozenset[str]) -> str:
     if hit is None:  # 呼び出し側はゲートを通った行だけを渡す
         return "…"
     index, shown = hit  # タグで当たった語は値を含みうるため、`<名前>` だけを残す
-    before = [_LONG_WORD if len(w) > _SHAPE_WORD_CHARS else fold_word(w) for w in parts[:index]]
+    before, cut = _shape_head(parts[:index])
+    if cut:  # 秘密らしい語で切った形。その後ろ(値・一覧の秘密語)は残さない
+        return " ".join([*before, "…"])
     if len(before) > _SHAPE_HEAD_WORDS:  # 文面のような長い行は先頭だけ残す
         before = [*before[:_SHAPE_HEAD_WORDS], "…"]
     head = [*before, shown]
@@ -1179,18 +1224,7 @@ class Masker:
 
     def is_secret_column(self, name: object) -> bool:
         """show の表の列の名前が秘密か。`_`・`-`・空白で区切った部分のどれかが秘密語に(大文字・小文字を問わず)当たる(REQ-277)。"""
-        folded = _folded_words(self._words)
-        pieces = [piece for piece in _COLUMN_SPLIT.split(str(name)) if piece]
-        if any(piece.lower() in folded for piece in pieces):
-            return True
-        # 不具合の調べ(2026-12-09)の B3。`pw`・`apiKey`・`KEYSTRING`・`access_token` のような名前も秘密の列にする。
-        # 大文字・小文字の境目で分けた最後の部分が、強い語(`_COLUMN_STRONG`)のときだけ見る(`SnmpIndex`・`TOKEN_BUCKET` などを秘密の列に
-        # しすぎないため)。区切りを除いた名前の全体が、`-` を除いた秘密語(`keystring` = `key-string`)か `_KV_SECRET_SUFFIXES` で終わる名前も秘密
-        camel = [part.lower() for piece in pieces for part in _CAMEL.findall(piece)]
-        if camel and camel[-1] in _COLUMN_STRONG:
-            return True
-        joined = "".join(pieces).lower()
-        return bool(joined) and (joined in _dehyphened_words(self._words) or joined.endswith(_KV_SECRET_SUFFIXES))
+        return _secret_column(str(name), self._words)
 
     def judge(self, line: str, ancestors: Sequence[str] = ()) -> LineJudgement:
         """1行を判定する。ancestors は祖先の行(外側から順、字下げを除く)。
@@ -1451,6 +1485,169 @@ def pem_blocks(lines: Sequence[str]) -> list[tuple[int, int]]:
     return blocks
 
 
+def _secret_column(name: str, words: frozenset[str]) -> bool:
+    """列の名前が秘密か(`Masker.is_secret_column` の中身。語の集まりを受け取る形)。"""
+    folded = _folded_words(words)
+    pieces = [piece for piece in _COLUMN_SPLIT.split(name) if piece]
+    if any(piece.lower() in folded for piece in pieces):
+        return True
+    # 不具合の調べ(2026-12-09)の B3。`pw`・`apiKey`・`KEYSTRING`・`access_token` のような名前も秘密の列にする。
+    # 大文字・小文字の境目で分けた最後の部分が、強い語(`_COLUMN_STRONG`)のときだけ見る(`SnmpIndex`・`TOKEN_BUCKET` などを秘密の列に
+    # しすぎないため)。区切りを除いた名前の全体が、`-` を除いた秘密語(`keystring` = `key-string`)か `_KV_SECRET_SUFFIXES` で終わる名前も秘密
+    camel = [part.lower() for piece in pieces for part in _CAMEL.findall(piece)]
+    if camel and camel[-1] in _COLUMN_STRONG:
+        return True
+    joined = "".join(pieces).lower()
+    return bool(joined) and (joined in _dehyphened_words(words) or joined.endswith(_KV_SECRET_SUFFIXES))
+
+
+# show の出力の、秘密の列のある表(2026-12-12 のコーパスの調べの J-2)。見出しの行に秘密語があると、今までは次の 1 行だけがかたまりに
+# なり(判定 D)、見出しの下が罫線の行だと、表の本体(コミュニティ名など)が全部そのまま送られていた。見出しから表の終わりまでをかたまりにする。
+# 見出しの行: 升(2 つ以上の空白で区切る。`|` が 2 つ以上ある行は `|` でも区切る)のどれもが列の名前らしく(英字で始まる 4 語までの短い句。
+#   `:`・`=`・引用符・アドレスを持たない)、1 つ以上が秘密の列(`_secret_column`)で、CLI のプロンプトの行でない。秘密の列が弱い語
+#   (`key`・`auth`・`cipher`。`_TABLE_WEAK_PARTS`)の列だけの見出しは表にしない(REQ-426)。そのうえで次のどちらか
+#   - 次の行が罫線の行(升は 1 つでもよい)
+#   - 升が 3 つ以上あり、次の行にも升が 2 つ以上あって、升の始まる桁が見出しと 2 か所以上そろう(罫線の無い表。ヘルプの文
+#     `<語>  <説明>` や、語の間に空白が 2 つある設定の行を表にしないため)
+# 表の終わり: 空の行・CLI のプロンプトの行(プロンプトだけか、後ろがコマンドの語)・次の見出し(次の行が罫線の行で、その下に本体がある)・新しい記録の始まり
+#   (`_starts_new_record`)の手前。字下げした表は、見出しより浅い行の手前でも終わる。行の数に上限は無い(表が続く間は全部の行を隠す)
+_TABLE_CELL_SPLIT = re.compile(r"\s{2,}|\s*\|\s*")
+_TABLE_GAP = re.compile(r"\s{2,}")
+_TABLE_TITLE = re.compile(r"[A-Za-z][A-Za-z0-9_.#%()\[\]-]*(?: ?/ ?[A-Za-z0-9_.#%()\[\]-]+| [A-Za-z0-9_.#%()\[\]-]+){0,3}")
+_TABLE_RULE_CHARS = frozenset("-=+| ")
+# プロンプトの後ろに来るコマンドの語(表の行の 1 つ目の升が `#`・`>` で終わる値のとき、表を終わりにしないため、後ろの語を見る)
+_TABLE_COMMAND_WORDS = frozenset({
+    "show", "sh", "sho", "display", "dis", "disp", "get", "diagnose", "diag", "execute", "exec", "run", "do", "exit", "end", "quit",
+    "logout", "configure", "conf", "config", "terminal", "term", "ping", "traceroute", "enable", "disable", "write", "copy", "dir",
+    "clear", "debug", "undebug", "no", "more", "tmsh", "list", "cat", "ls", "clish", "fw", "cphaprob", "return", "save", "reload",
+    "system-view", "undo", "set", "request", "file", "start", "telnet", "ssh",
+})  # fmt: skip
+
+
+# 升の中の、ポートの名前の形の語(`TenGigE0/0/0/4.479`・`ge-0/0/1`)。これがある行は表の本体の行で、見出しでない
+_TABLE_PORT_NAME = re.compile(r"[A-Za-z-]+\d+(?:/\d+)+")
+# 大文字の `PW` だけの語は、表の見出しでは pseudowire(IOS-XR・Junos・Huawei の L2VPN の表)。この語だけで秘密の列にしない
+# (`Password`・`pw`・`Pw` は今までどおり秘密の列。`Masker.is_secret_column` は変えない)
+_TABLE_PSEUDOWIRE = re.compile(r"(?<![A-Za-z0-9])PW(?![A-Za-z0-9])")
+
+
+def _table_secret_cell(cell: str, words: frozenset[str]) -> bool:
+    """表の見出しの升が秘密の列か。`_secret_column` と同じ。ただし大文字の `PW` だけの語は数えない。"""
+    rest = _TABLE_PSEUDOWIRE.sub(" ", cell).strip()
+    return bool(rest) and _secret_column(rest, words) if rest != cell else _secret_column(cell, words)
+
+
+# 弱い語(ADR-0282 の追記・REQ-426)。表の見出しの升が、この語を除くと秘密でなくなるとき、その升は「弱い語の列」とする
+# (LACP の `Oper-Key`・認証の方式の `Auth Type`・暗号の方式の `Cipher-Suite` など、値が秘密でない列)。表の見出しの判定
+# (`_secret_table_end`)だけで使う。`_secret_column`・`Masker.is_secret_column`・秘密語の一覧は変えない
+_TABLE_WEAK_PARTS = frozenset({"key", "auth", "cipher"})
+# 升の全体が秘密語なら強い列とする判定(`Key-String`・`KEY HASH`・`Pre-shared Key`)で、数えない秘密語(ADR-0282 の追記・REQ-426)。
+# `authtype` は認証の方式の名前の列(`Auth Type`)で、値の列ではない。秘密語の一覧そのものは変えない
+_TABLE_WEAK_WHOLE_EXEMPT = frozenset({"authtype"})
+
+
+def _weak_secret_cell(cell: str, words: frozenset[str]) -> bool:
+    """秘密の列の升が、弱い語の列か(ADR-0282 の追記・REQ-426)。強い列なら False。
+
+    升を `_COLUMN_SPLIT` で分け、弱い語(`_TABLE_WEAK_PARTS`)の部分を除く。
+    - 残りが無い(弱い語だけの升。`Key`・`Auth Key`)→ 弱い語の列
+    - 残りで `_table_secret_cell` が真(`Key Community`・`Auth-Token`・大文字・小文字の境目・`_KV_SECRET_SUFFIXES`)→ 強い列
+    - 区切りを除いた升の全体が秘密語(`key-string`・`key-hash`・`pre-shared-key`。`_TABLE_WEAK_WHOLE_EXEMPT` を除く)→ 強い列
+    - どれでもなければ弱い語の列
+    """
+    pieces = [piece for piece in _COLUMN_SPLIT.split(cell) if piece]
+    rest = [piece for piece in pieces if piece.lower() not in _TABLE_WEAK_PARTS]
+    if not rest:
+        return True
+    if _table_secret_cell(" ".join(rest), words):
+        return False
+    whole = "".join(pieces).lower()
+    return not (whole in _dehyphened_words(words) and whole not in _TABLE_WEAK_WHOLE_EXEMPT)
+
+
+def _is_table_rule(row: str) -> bool:
+    """表の罫線の行か(`-`・`=`・`+`・`|` と空白だけで、`-` か `=` が 3 つ以上)。"""
+    body = row.strip()
+    return len(body) >= 3 and _TABLE_RULE_CHARS.issuperset(body) and body.count("-") + body.count("=") >= 3
+
+
+def _table_cells(row: str) -> list[str]:
+    return [cell for _, cell in _table_columns(row)]
+
+
+def _table_columns(row: str) -> list[tuple[int, str]]:
+    """行の升の(始まる桁, 中身)。2 つ以上の空白で区切る。`|` が 2 つ以上ある行(罫線つきの表)は `|` でも区切る。"""
+    split = _TABLE_CELL_SPLIT if row.count("|") >= 2 else _TABLE_GAP
+    out: list[tuple[int, str]] = []
+    pos = 0
+    for m in [*split.finditer(row), None]:
+        end = len(row) if m is None else m.start()
+        cell = row[pos:end]
+        if cell.strip(" |"):
+            out.append((pos + len(cell) - len(cell.lstrip(" |")), cell.strip(" |")))
+        if m is not None:
+            pos = m.end()
+    return out
+
+
+def _is_prompt_row(row: str) -> bool:
+    """CLI のプロンプトの行か。プロンプトだけの行か、プロンプトの後ろの 1 語目がコマンドの語(`_TABLE_COMMAND_WORDS`)の行。"""
+    m = _PROMPT.match(row.lstrip())
+    if m is None or m.group().rstrip()[-1] == "$":  # `$` で終わる値は表の升にありうるので、プロンプトにしない
+        return False
+    rest = row.lstrip()[m.end() :].split()
+    return not rest or rest[0].lower() in _TABLE_COMMAND_WORDS
+
+
+def _secret_table_end(rows: Sequence[str], i: int, words: frozenset[str]) -> int | None:
+    """行 i が秘密の列のある表の見出しなら、表の最後の行の位置。見出しでないか、表の本体が 1 行も無ければ None。"""
+    if i + 1 >= len(rows) or len(rows[i]) > _LONG_LINE_CHARS:
+        return None
+    ruled = _is_table_rule(rows[i + 1])
+    columns = _table_columns(rows[i])
+    cells = [cell for _, cell in columns]
+    if len(cells) < (1 if ruled else 3) or len(cells) > 40:
+        return None
+    if any(_TABLE_TITLE.fullmatch(cell) is None or _TABLE_PORT_NAME.search(cell) is not None for cell in cells):
+        return None
+    secret_cells = [cell for cell in cells if _table_secret_cell(cell, words)]
+    if not secret_cells or all(_weak_secret_cell(cell, words) for cell in secret_cells):
+        return None  # 秘密の列が無いか、弱い語の列だけ(REQ-426)なら表にしない。9f2ddf78 より前の行ごとの判定・A〜D に任せる
+    if _PROMPT.match(rows[i].lstrip()) is not None and _strip_prompt(rows[i].lstrip()) != rows[i].lstrip():
+        return None  # プロンプトの後ろにコマンドがある行(`SW1# show … | include …`)は見出しにしない
+    if not ruled:
+        starts = {start for start, _ in columns}
+        body = _table_columns(rows[i + 1])
+        if len(body) < 2 or sum(1 for start, _ in body if start in starts) < 2:
+            return None
+    j = i + 1 if ruled else i
+    end = j
+    indent = len(rows[i]) - len(rows[i].lstrip())
+    first = rows[j + 1] if j + 1 < len(rows) else ""
+    # 字下げした表(本体の 1 行目が見出しと同じかそれより深い)は、見出しより浅い行で終わる(`show ip protocols` のように、空の行なしで
+    # 次の節が続く出力)。見出しの 1 つ目の列が空の表(本体のほうが浅い)では、この終わり方は使わない
+    dedent_ends = indent > 0 and len(first) - len(first.lstrip()) >= indent
+    while j + 1 < len(rows):
+        row = rows[j + 1]
+        if not row.strip() or _is_prompt_row(row) or _starts_new_record(row):
+            break
+        if dedent_ends and len(row) - len(row.lstrip()) < indent:
+            break
+        if (
+            j + 3 < len(rows)
+            and _is_table_rule(rows[j + 2])
+            and not _is_table_rule(row)
+            and rows[j + 3].strip()
+            and not _is_prompt_row(rows[j + 3])
+        ):
+            # 次の表の見出し(次の行が罫線で、その下に本体がある)。その表に秘密の列があれば、そこから別のかたまりになる。
+            # 罫線の下が空の行・プロンプト・出力の終わりなら、表を閉じる罫線(`+----+`)で、その上の行は本体の最後の行
+            break
+        j += 1
+        end = j
+    return end if end > (i + 1 if ruled else i) else None
+
+
 # 不具合の調べ(2026-12-09)の B5。秘密の行の引用符が閉じないときに、続きとしてかたまりにする行の数の上限
 _QUOTE_SPAN = 8
 
@@ -1479,6 +1676,9 @@ def wrapped_secret_groups(
     - A: 秘密語のある長い行 → 続く長い行と、その次の行まで(折り返しのファイルでなければ、次の行が新しい設定の行に見えるところで止める)
     - C: 秘密語で終わるか、秘密語 + 1桁の数字で終わる行(表の pass に当たる行を除く) → 2行
     - D: 秘密語のある行で、次の行が新しい設定の行に見えない → 2行
+    - 表: 秘密の列のある表の見出しの行(`_secret_table_end`) → 表の終わり(空の行・プロンプト・次の見出し・新しい記録の始まりの手前)まで。
+      A〜D より先に見る(2026-12-12。今までは D で見出しの次の 1 行だけだった)。秘密の列が弱い語の列だけの見出しは表にせず、
+      9f2ddf78 より前と同じ行ごとの判定と A〜D に任せる(REQ-426)
     どの判定も、行 i+1 が新しい記録の始まり(`_starts_new_record`。ログの時刻・`ls -l`・`ps`)なら行 i につなげない。A の続きは
     その行の手前で止める。ADR-0222 の広げも同じ(ADR-0247 決定1)。秘密語は、パス・ファイル名の語の中を数えない(決定3)。
     形の一覧の行(場所の条件は見ない)と形の頭の行も「秘密語のある行」として扱う(REQ-198)。形の頭の行は C でも 2行にする。
@@ -1510,6 +1710,9 @@ def wrapped_secret_groups(
         row, following = rows[i], rows[i + 1]
         if not following.strip():
             return None
+        table_end = _secret_table_end(rows, i, secret)
+        if table_end is not None:  # 秘密の列のある表は、見出しから表の終わりまで(2026-12-12 のコーパスの調べの J-2)
+            return (i, table_end)
         if _starts_new_record(following):  # 次の行が新しい記録の始まりなら、A〜D のどれでもつなげない(ADR-0247 決定1)
             return None
         group: tuple[int, int] | None = None
@@ -1597,9 +1800,9 @@ def pem_start_shape(line: str) -> str:
         # 小文字・ハイフン 4 本などの形(不具合の調べ 2026-12-09 の「低」)。ラベルは英大文字・数字・空白だけを残す
         label = re.split(r"-{4,5}", body[begin.end() :], maxsplit=1)[0]
         label = label if re.fullmatch(r"[A-Za-z0-9 ]{0,40}", label) else ""
-        words = [fold_word(w) for w in body[: begin.start()].split()]
+        words = _shape_head(body[: begin.start()].split(), cut=False)[0]
         return " ".join([*words, f"{PEM_BEGIN}{label.upper().strip()}-----", "…"])
     head, _, rest = body.partition(PEM_BEGIN)
     label = rest.split("-----", 1)[0]
-    words = [fold_word(w) for w in head.split()]
+    words = _shape_head(head.split(), cut=False)[0]
     return " ".join([*words, f"{PEM_BEGIN}{label}-----", "…"])

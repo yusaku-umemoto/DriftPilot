@@ -1,7 +1,7 @@
 """送る文を、直せる指示の部分と、直せない部分に区切る(REQ-266 / ADR-0193 決定4)。
 
-比較の窓の送信前の確認は、送る文を「指示」「差分」「全文」の部分の並びとして見せる。指示の部分だけを、この1回の送信に限って
-直せる。差分(伏せた後)と全文(伏せた後)は直せない。部分は元の並びのままで、つなぐと送る文と同じになる。
+比較の窓の送信前の確認は、送る文を「指示」「差分」「全文」「添付」の部分の並びとして見せる。指示の部分だけを、この1回の送信に限って
+直せる。差分(伏せた後)・全文(伏せた後)・文字の添付(伏せずに送る)は直せない。部分は元の並びのままで、つなぐと送る文と同じになる。
 
 - PromptParts: 区切った部分の並び。compose は指示の部分だけを置き換えてつなぐ(数が合わなければ ValueError)
 - InstructionEdit: 画面から core に渡す「直した指示」。確認に出した文(shown)・直した指示の部分の並び(parts)・画面の側で
@@ -18,7 +18,8 @@ INSTRUCTION = "instruction"
 DIFF = "diff"
 FULL = "full"
 FILE_NAMES = "file_names"  # 組の案を聞く文のファイル名の欄(REQ-313)
-READ_ONLY_KINDS = (DIFF, FULL, FILE_NAMES)
+ATTACHMENT = "attachment"  # 文字の添付の節(伏せずに送る。ADR-0276 決定4・追記 2026-12-12。REQ-411・423)
+READ_ONLY_KINDS = (DIFF, FULL, FILE_NAMES, ATTACHMENT)
 _KINDS = (INSTRUCTION, *READ_ONLY_KINDS)
 
 

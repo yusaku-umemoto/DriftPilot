@@ -203,7 +203,7 @@ def parse_config_traced(text: str, platform: str | None = None) -> tuple[IR, HCo
     # どちらでもなければ、AOS-Switch と見立てたときだけ、`;` の行・1 行のバナー・`exit` の行を直す(ADR-0228、REQ-332)
     # どれでもなければ、Huawei VRP と見立てたときだけ、`#` の塊ごとの字下げ・`[V…]` の行・`return` を直し、
     # `sysname` と `undo shutdown` などを読む(ADR-0231 決定 1・2・3、REQ-336)
-    prepared, asa, _, aos_switch, huawei = _prepare_a_type(text)
+    prepared, asa, _, aos_switch, huawei, iosxr = _prepare_a_type(text)
     # Huawei と見立てたときは、`banner ` で始まる行(`banner enable` など)をバナーの始まりとして扱わない
     # (ADR-0231 の追記、REQ-343。ライブラリが最後までバナーとみなして止まるのを避ける)
     tree = build_tree(split_port_ranges(prepared) if awplus else prepared, banners=not huawei)
@@ -222,7 +222,8 @@ def parse_config_traced(text: str, platform: str | None = None) -> tuple[IR, HCo
     ir["ospfv3"] = extract_ospfv3(tree, interpreted)
     ir["bgp"] = extract_bgp(tree, interpreted)
     ir["spanning_tree"] = extract_spanning_tree(tree, interpreted)
-    ir["vrfs"] = extract_vrfs(tree, interpreted)
+    # XR と見立てたときは最上位の `vrf <名前>` も読む
+    ir["vrfs"] = extract_vrfs(tree, interpreted, iosxr=iosxr)
     # Huawei と見立てたときは `ip route-static`・`ipv6 route-static` も読む(REQ-338)
     ir["static_routes"], route_vendor = extract_static_routes(tree, interpreted, asa=asa, huawei=huawei)
     if route_vendor:
@@ -253,9 +254,9 @@ def parse_config_traced(text: str, platform: str | None = None) -> tuple[IR, HCo
     return ir, tree, interpreted
 
 
-def _prepare_a_type(text: str) -> tuple[str, bool, tuple[int, ...], bool, bool]:
+def _prepare_a_type(text: str) -> tuple[str, bool, tuple[int, ...], bool, bool, bool]:
     """A型の、木にする前の前処理。(木にする文字列, ASA と見立てたか, まとめて消した見出しの行番号, AOS-Switch と見立てたか,
-    Huawei と見立てたか) を返す。
+    Huawei と見立てたか, IOS-XR と見立てたか) を返す。
 
     XR(prepare_iosxr)を先に当て、XR と見立てなければ ASA(prepare_asa)を当て、どちらでもなければ AOS-Switch
     (prepare_aos_switch。ADR-0228、REQ-332)を当て、それでもなければ Huawei(prepare_huawei。ADR-0231、REQ-336)を当てる。
@@ -264,15 +265,15 @@ def _prepare_a_type(text: str) -> tuple[str, bool, tuple[int, ...], bool, bool]:
     """
     prep = prepare_iosxr(text)
     if prep.iosxr:
-        return prep.text, False, prep.merged_lines, False, False
+        return prep.text, False, prep.merged_lines, False, False, True
     asa = prepare_asa(prep.text)
     if asa.asa:
-        return asa.text, True, asa.merged_lines, False, False
+        return asa.text, True, asa.merged_lines, False, False, False
     aos = prepare_aos_switch(asa.text)
     if aos.aos_switch:
-        return aos.text, False, (), True, False
+        return aos.text, False, (), True, False, False
     huawei = prepare_huawei(aos.text)
-    return huawei.text, False, (), False, huawei.huawei
+    return huawei.text, False, (), False, huawei.huawei, False
 
 
 def top_level_merged_lines(text: str, platform: str | None = None) -> tuple[int, ...]:

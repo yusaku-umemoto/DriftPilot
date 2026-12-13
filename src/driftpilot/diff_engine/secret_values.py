@@ -26,7 +26,7 @@ CATEGORY = "secret_values"
 _SYMBOL = re.compile(r"<secret:\d+>")
 # 伏せる判定(Masker)では「そのまま送る」でも、読み方が秘密として値を捨てる行(FortiGate の `set authpasswd …`・`set hostkey-x …`
 # など)を見つけるための、名前の部分(値の前の語)に含まれる語の断片。値を IR に持つ行は、下の突き合わせで除く
-_NAME_FRAGMENTS = ("secret", "passw", "pwd", "key", "psk", "token", "community", "passphrase")
+_NAME_FRAGMENTS = ("secret", "passw", "pwd", "key", "psk", "token", "community", "passphrase", "credential")
 _TOKEN_SPLIT = re.compile(r"[\s,\"']+")
 
 

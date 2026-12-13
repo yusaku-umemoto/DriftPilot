@@ -17,6 +17,9 @@ function open(title, body, buttons, safe, options = {}) {
     if (options.wide) {
       dialog.classList.add("pilot-dialog--wide");
     }
+    if (options.className) {
+      dialog.classList.add(options.className); // 大きいダイアログの形を変える印（AI に送る内容の確認の .pilot-dialog--preview）
+    }
     const row = make("div", "pilot-dialog-buttons", null);
     let answer = buttons[safe].value;
     const elements = buttons.map((button) => {
@@ -97,9 +100,9 @@ export async function view(title, parts, closeLabel) {
 
 // 中身を置ける大きいダイアログ（貼り付け・送信前のプレビュー）。parts は本文に縦に並べる要素。
 // 2つのボタンのうち、右（noLabel）が安全なほう（Esc も同じ）。左（yesLabel）を押したら true。
-// focus は開いたときにフォーカスする要素（省くと安全なほうのボタン）。
-export function panel(title, parts, yesLabel, noLabel, focus = null) {
+// focus は開いたときにフォーカスする要素（省くと安全なほうのボタン）。className はダイアログに足すクラス（省くと今の大きいダイアログ）。
+export function panel(title, parts, yesLabel, noLabel, focus = null, className = null) {
   const body = make("div", "pilot-dialog-body", null);
   body.append(...parts);
-  return open(title, body, [{ label: yesLabel, value: true }, { label: noLabel, value: false }], 1, { wide: true, focus });
+  return open(title, body, [{ label: yesLabel, value: true }, { label: noLabel, value: false }], 1, { wide: true, focus, className });
 }

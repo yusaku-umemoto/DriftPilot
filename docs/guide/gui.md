@@ -31,7 +31,7 @@ The app has four kinds of windows: the **compare window** (opens first), the **b
 1. Set **Before** and **After** at the top. There are three ways:
    - **Browse…** — choose a file (`.txt`, `.log`, `.cfg`, `.conf` or any other file).
    - **Paste…** — paste a config or a terminal log copied from your terminal.
-   - **Drag and drop** — drop one or two files onto the window. When you drop two files, the older one (or the one named like `before` / `pre` / `old`) becomes **Before**.
+   - **Drag and drop** — drop files onto the window. Of the text files, the first and the second become the inputs. When you drop two, the older one (or the one named like `before` / `pre` / `old`) becomes **Before**. PDF, image, Word and Excel files, and the third text file onwards, become AI attachments instead of inputs (see [Attachments](#attachments-ask-with-files)).
 2. The number of lines and sections of each file appears on the right (`39 lines / 1 section`). **⇅** swaps Before and After.
 3. When both files are set, the comparison starts automatically (you can turn this off in **Settings… → Compare and automation**). Click **Compare** to compare again. The files are read again each time, so changes you made outside DriftPilot are included.
 4. While comparing, the status line at the bottom shows the progress and the elapsed time. **Cancel** stops it.
@@ -51,7 +51,23 @@ The result has three tabs (four when the files contain several commands).
 
 <img src="../images/guide-compare-settings-en.png" alt="The structured compare tab with five changes, and the compare settings opened above it" width="800">
 
-Differences by meaning, one row per change:
+Differences by meaning. **Summary | Table** at the top switches the view. The window remembers your choice the next time it opens (the default is Summary).
+
+#### Summary (default)
+
+The change list (one sentence per change) is on the left, and the details of the selected change are on the right. When the window is narrower than 900px, the details appear below the list.
+
+- The list starts with **Needs attention** (passwords, ACLs, login settings, SNMP and so on), then **Added, changed, removed**, then **Grouped changes** (the same change on two or more targets). Each entry shows a mark (`+` added, `~` changed, `−` removed), the sentence, and the category and path in small text.
+- Click an entry or use the up and down arrow keys to select it. **Previous difference** and **Next difference** also move to the previous and next entry.
+- The chips above the list (action, **Needs attention**, category) and the **Filter by text** box narrow the list, and they work together. Text matches the sentence and the values in the details, ignoring upper and lower case.
+- The details show the sentence, the category and path, and an item table (Item | Before | After). A changed entry shows only the items that changed; **Show unchanged items** opens all of them. A grouped change also lists its targets.
+- When a Simple compare result exists, **Original lines** shows the original lines with one line before and after, with line numbers. **Open in raw compare** moves to the Simple compare tab with that line selected.
+- **Hide the same change** and **Show only the same change** in the details of a grouped change work on all rows of that entry. **Show all** puts them back.
+- **Ask about the shown differences** sends only the entries visible in the list to the AI.
+
+#### Table
+
+The table as before, one row per change:
 
 | Column | Meaning |
 |---|---|
@@ -156,7 +172,7 @@ You need an AI profile first ([Settings → AI profiles](#ai-profiles)).
 
 There are two ways to ask:
 
-- **The preset question:** choose an **AI profile** and a **Prompt** at the bottom of the AI area on the right, then click **Analyze with preset question**. The AI explains the key points and the impact, for example.
+- **The preset question:** choose an **AI profile** and a **Prompt** at the bottom of the AI area on the right, then click **Insert prompt**. The body of the selected prompt is put in the input box below (nothing is sent). Read it, edit it if you like, then send it with the send button or Shift+Enter. A text that contains the diff mark `{{diff}}` is analyzed as the prompt for this one time, and the confirmation appears first. The AI explains the key points and the impact, for example.
 - **Your own question:** type it in the box (Shift+Enter to send, Enter for a new line). The arrow button at the bottom right of the box also sends it. The AI looks only at the differences in the tab shown now. Rows hidden by a filter are not sent. **Question target** shows what you are asking about.
 
 In both cases **Confirm what will be sent to AI** appears first:
@@ -179,6 +195,30 @@ What DriftPilot does before sending:
 - You can add your own words to mask in **Settings… → Settings file → Extra masked words**.
 
 Built-in prompts: **Key points and impact** (default), **Incident investigation**, **Check status** (used for `show` output). You can write your own in **Settings… → Prompt**.
+
+### Attachments (ask with files)
+
+Below the input box in the AI area there is a list of attachments and an **Attach…** button. You can hand the AI reference files, such as a diagram or a specification, together with your question.
+
+- **Adding files:** click **Attach…** and choose files (you can choose several). In the compare window you can also drop them. PDF, image (PNG, JPEG, GIF, WebP), Word (`.docx`) and Excel (`.xlsx`) files become attachments. Of the text files you drop, the first and the second become **Before** and **After**, and the third onwards become attachments. If you drop only attachments, Before and After stay as they are and no comparison starts. A file that cannot be read or is not an attachable type is not added; its name and the reason are shown in a notice.
+- **The list:** each entry shows the file name, its size and its kind. The **×** on the right removes it. **Clear** and closing the window empty the list (nothing is saved). When the AI window is open separately, it shows the same list.
+- **Limits:** 20 MB per file, 25 MB in total, 10 files.
+- **Which kinds can be sent to which destination:** the kinds that can be passed as files depend on the destination (the API format of the AI profile in use). An attachment that cannot be sent shows **Can't be sent to this destination** and is not sent. The list is redrawn when you switch profiles. Text files can be sent to every destination.
+
+  | Destination | Image | PDF | Word, Excel |
+  |---|---|---|---|
+  | Anthropic Messages (Claude) | yes | yes | no |
+  | Chat Completions (OpenAI compatible) | yes | yes | no |
+  | Responses (OpenAI) | yes | yes | yes |
+  | Claude Code CLI | yes | yes | no |
+  | Codex CLI | yes | no | no |
+  | Custom API (custom-http-json) | no | no | no |
+
+- **Sent without masking:** attachments, text files included, are sent to the AI as they are, without masking secret words. Do not attach a file that holds passwords or keys. The differences and full text of the configs you compare are still masked as before (that is separate from attachments).
+- **Lines that are not sent even in a text attachment:** a line that holds an invisible character (such as a control character) and a block of a certificate or key (from `-----BEGIN …-----` to `-----END …-----`) are not sent, even in a text attachment. The number of lines left out is shown in the attachment's heading in the sent prompt. A name that holds an invisible character is replaced by an omitted-name text.
+- **The answer to a send with attachments is not in the export:** the answer, the first request and the follow-up exchange of an analysis sent with attachments are not put in the masked HTML export. A single line, "Not included, because this answer came from a send with attachments that were not masked.", is shown instead (the unmasked HTML export does include them; CSV is unchanged). Saving with **Save result…** includes them as before.
+- **Confirmation before sending:** when there are attachments, the confirmation appears even if **Send to the AI automatically after comparing** is on. It starts with the band "Attachments are sent as they are, without masking", then lists the attachments to send (name, size, kind) and the ones not sent (name and reason). If you add or remove an attachment after the confirmation, nothing is sent.
+- **Follow-up questions:** when you keep asking after the first question, the same files (images, PDFs and so on) are attached every time, because the AI does not remember the earlier request. A removed attachment is not sent from the next question on. A file you add during the conversation is confirmed once before it is sent. A text attachment that went into the first question stays in the text sent for the whole conversation (the list says "Included in the prompt for this conversation"). A text attachment added after the first question shows "Will be sent from the next new question" and is not added to follow-up questions.
 
 Other options:
 

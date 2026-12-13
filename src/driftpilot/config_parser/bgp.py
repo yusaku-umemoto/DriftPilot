@@ -145,6 +145,19 @@ def _neighbor_block(m: re.Match[str], ctx: _Ctx) -> bool:
     return True
 
 
+def _neighbor_group(m: re.Match[str], ctx: _Ctx) -> bool:
+    """IOS-XR の `neighbor-group <名前>` のブロック。ピアグループとして読む。子の行を持つときだけ読む。
+
+    名前がアドレスとして読める見出しと、語のどれかが password の見出しは読まない(相手の鍵と紛れさせない)。
+    """
+    key, kind = _key(m["key"])
+    if kind != "peer_group" or not ctx.node.children or _has_password(m.string):
+        return False
+    _neighbor(ctx, key, kind)
+    ctx.block_key = key
+    return True
+
+
 def _remote_as(m: re.Match[str], ctx: _Ctx) -> bool:
     remote_as = _asn(m["asn"])
     if remote_as is None:
@@ -522,6 +535,15 @@ PATTERNS: tuple[Pattern, ...] = (
         "bgp.neighbor_block.options", _SCOPE_NEIGHBOR, r"(?P<rest>.+)", "neighbors[].options",
         "bfd", _options, note=_NOTE_OPTIONS,
     ),
+    # IOS-XR の neighbor-group(直下だけ。vrf の中には書けない)。子は下の相手のブロックの子の書式で読む
+    Pattern(
+        "bgp.neighbor_group", _SCOPE_TOP, r"neighbor-group (?P<key>\S+)", "neighbors", "neighbor-group IBGP",
+        _neighbor_group,
+        note="手続き。IOS-XR の `neighbor-group <名前>` のブロック。名前を鍵にした相手(kind は peer_group)を作り、"
+        "子を相手のブロックの子と同じ書式(bgp.neighbor_block.*)で読む。子の行を持つときだけ読む。"
+        "名前がアドレスとして読める見出し・語のどれかが password の見出しは未解釈(中も未解釈)。"
+        "相手の側の `use neighbor-group <名前>` は今のとおり options に入る(peer_group には写さない)",
+    ),
     # 第2段: 直下のほかの行と、address-family・vrf のブロック
     Pattern(
         "bgp.vrf", _SCOPE_TOP, r"vrf (?P<name>\S+)", "vrfs[]", "vrf TENANT", _vrf,
@@ -627,6 +649,7 @@ PATTERNS: tuple[Pattern, ...] = (
 # 見出しのパターン → 子の行を読む scope
 _CHILD_SCOPES = {
     "bgp.neighbor_block": _SCOPE_NEIGHBOR,
+    "bgp.neighbor_group": _SCOPE_NEIGHBOR,
     "bgp.vrf.neighbor_block": _SCOPE_NEIGHBOR,
     "bgp.neighbor_block.af": _SCOPE_NEIGHBOR_AF,
     "bgp.vrf": _SCOPE_VRF,

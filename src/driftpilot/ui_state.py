@@ -1,7 +1,10 @@
 """窓の配置を覚えるファイル(ui-state.json)の読み書き(REQ-374。REQ-370 の置き場所の直し。REQ-381 で「ログを見る」の窓を足した)。
 
-持つのは次の 6 つだけ。
+持つのは次の 8 つだけ。
 - 比較の窓の AI の欄の境目の位置(compare_split_left。左の面の割合。0.3〜0.9)と、AI の欄を隠したか(compare_ai_hidden)
+- 比較の窓の構造化比較のタブの見せ方(compare_structured_view。"list"=一覧と詳細・"table"=表。無い・使えない値は "list"。REQ-409)
+- 比較の窓の構造化比較のタブの「一覧で見る」の、一覧と詳細の境目の位置(compare_structured_list_split。一覧の割合。0.2〜0.8。
+  無い・使えない値は None=半分ずつ。REQ-430)
 - 「ログを見る」の窓の左右の境目の位置(log_view_split_left。左の面の割合。0.15〜0.6)と、左の面の中の上下の境目の位置
   (log_view_lists_split。機器の一覧の割合。0.15〜0.85)
 - 「ログを見る」の窓の、出力と AI の欄の境目の位置(log_view_ai_split。出力の側の割合。0.4〜0.9)と、AI の欄を隠したか
@@ -45,6 +48,15 @@ SCHEMA_VERSION = 1
 # 比較の窓の左右の境目(左の面の割合。数。0.3〜0.9 の外・数でないときは使わない)と、AI の欄を隠したか(真偽値。書かれていなければ偽)
 COMPARE_SPLIT_LEFT_KEY = "compare_split_left"
 COMPARE_AI_HIDDEN_KEY = "compare_ai_hidden"
+# 構造化比較のタブの見せ方(REQ-409 / ADR-0274 決定1)。文字の値。読むときも書くときも、この 2 つのどちらかだけ。既定は一覧
+COMPARE_STRUCTURED_VIEW_KEY = "compare_structured_view"
+STRUCTURED_VIEW_LIST = "list"
+STRUCTURED_VIEW_TABLE = "table"
+STRUCTURED_VIEWS = (STRUCTURED_VIEW_LIST, STRUCTURED_VIEW_TABLE)
+# 「一覧で見る」の一覧と詳細の境目(一覧の割合。数。0.2〜0.8 の外・数でないときは使わない。REQ-430)。窓はこの範囲の外へ境目を動かさない
+COMPARE_STRUCTURED_LIST_SPLIT_KEY = "compare_structured_list_split"
+STRUCTURED_LIST_SPLIT_MIN = 0.2
+STRUCTURED_LIST_SPLIT_MAX = 0.8
 SPLIT_LEFT_MIN = 0.3
 SPLIT_LEFT_MAX = 0.9
 # 「ログを見る」の窓の左右の境目(左の面の割合。0.15〜0.6)と、左の面の中の上下の境目(機器の一覧の割合。0.15〜0.85)。
@@ -121,6 +133,23 @@ def load_compare_layout(path: Path) -> tuple[float | None, bool]:
     return left, hidden if isinstance(hidden, bool) else False
 
 
+def load_compare_structured_view(path: Path) -> str:
+    """比較の窓を開くときの構造化比較のタブの見せ方("list" か "table")。読めない・形が違う・使えない値は "list"(REQ-409)。例外は出さない。"""
+    data = _read_object(path)
+    if data is None:
+        return STRUCTURED_VIEW_LIST
+    value = data.get(COMPARE_STRUCTURED_VIEW_KEY)
+    return value if isinstance(value, str) and value in STRUCTURED_VIEWS else STRUCTURED_VIEW_LIST
+
+
+def load_compare_structured_list_split(path: Path) -> float | None:
+    """比較の窓を開くときの「一覧で見る」の一覧の割合(小数 3 桁)。無い・読めない・数でない・0.2〜0.8 の外は None(半分ずつ。REQ-430)。例外は出さない。"""
+    data = _read_object(path)
+    if data is None:
+        return None
+    return _ratio_in(data.get(COMPARE_STRUCTURED_LIST_SPLIT_KEY), STRUCTURED_LIST_SPLIT_MIN, STRUCTURED_LIST_SPLIT_MAX)
+
+
 def load_log_view_layout(path: Path) -> tuple[float | None, float | None]:
     """「ログを見る」の窓を開くときの (左の面の割合または None, 機器の一覧の割合または None)。
 
@@ -149,10 +178,17 @@ def load_log_view_ai_layout(path: Path) -> tuple[float | None, bool]:
     return split, hidden if isinstance(hidden, bool) else False
 
 
-def _write_layout(path: Path, values: Mapping[str, object], writable: set[str], booleans: set[str]) -> None:
+def _write_layout(
+    path: Path,
+    values: Mapping[str, object],
+    writable: set[str],
+    booleans: set[str],
+    choices: Mapping[str, tuple[str, ...]] | None = None,
+) -> None:
     """values(writable のうち渡したもの)だけを置き換えて書く共通の部分。
 
-    名前が writable の外・booleans の値が真偽値でない・それ以外の値が有限の数でない(真偽値も)ときは ValueError(書かない)。
+    名前が writable の外・booleans の値が真偽値でない・choices の値が選べる文字のどれでもない・それ以外の値が有限の数でない(真偽値も)ときは
+    ValueError(書かない)。
     書けないときは OSError(元のファイルは残り、一時ファイルは消える)。
     """
     unknown = sorted(set(values) - writable)
@@ -162,6 +198,9 @@ def _write_layout(path: Path, values: Mapping[str, object], writable: set[str], 
         if key in booleans:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
+        elif choices is not None and key in choices:
+            if not isinstance(value, str) or value not in choices[key]:
+                raise ValueError(f"{key} must be one of {', '.join(choices[key])}")
         elif not _is_number(value):
             raise ValueError(f"{key} must be a finite number")
     # 読んで足して書くまでを、プロセスの中で 1 つずつにする(比較の窓と「ログを見る」の窓が同時に書いても、片方の値を消さない)
@@ -193,12 +232,19 @@ def _write_layout(path: Path, values: Mapping[str, object], writable: set[str], 
 
 
 def save_compare_layout(path: Path, values: Mapping[str, object]) -> None:
-    """values(compare_split_left・compare_ai_hidden のうち渡したもの)だけを置き換えて書く。
+    """values(compare_split_left・compare_ai_hidden・compare_structured_view・compare_structured_list_split のうち渡したもの)だけを置き換えて書く。
 
-    名前がこの 2 つ以外・隠した状態が真偽値でない・境目が有限の数でない(真偽値も)ときは ValueError(書かない)。
+    名前がこの 4 つ以外・隠した状態が真偽値でない・境目が有限の数でない(真偽値も)・見せ方が "list"・"table" 以外のときは ValueError(書かない)。
+    範囲に当てはめるのは読むときだけ。
     書けないときは OSError(元のファイルは残り、一時ファイルは消える)。
     """
-    _write_layout(path, values, {COMPARE_SPLIT_LEFT_KEY, COMPARE_AI_HIDDEN_KEY}, {COMPARE_AI_HIDDEN_KEY})
+    _write_layout(
+        path,
+        values,
+        {COMPARE_SPLIT_LEFT_KEY, COMPARE_AI_HIDDEN_KEY, COMPARE_STRUCTURED_VIEW_KEY, COMPARE_STRUCTURED_LIST_SPLIT_KEY},
+        {COMPARE_AI_HIDDEN_KEY},
+        {COMPARE_STRUCTURED_VIEW_KEY: STRUCTURED_VIEWS},
+    )
 
 
 def save_log_view_layout(path: Path, values: Mapping[str, object]) -> None:

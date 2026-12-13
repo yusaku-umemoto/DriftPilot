@@ -11,9 +11,10 @@ wire(REQ-100 §4)の上限があれば max_tokens の既定 4096 の代わりに
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
+from driftpilot.llm_analyzer.attachment_wire import anthropic_content
 from driftpilot.llm_analyzer.client import LLMConnectionError, LLMResponseError
 from driftpilot.llm_analyzer.http_json import (  # noqa: F401 - 定数は今までの名前でも読めるように
     LOOPBACK_HOSTS,
@@ -127,12 +128,14 @@ class AnthropicMessagesClient:
         if not is_valid_key(self._api_key):  # キーの形が違う。送らず、繰り返しても通らないので再試行しない
             raise LLMResponseError()
 
-    def _body(self, prompt: str, **more: Any) -> bytes:
+    def _body(self, prompt: str, files: Sequence[Any] = (), **more: Any) -> bytes:
+        # 添付があるときだけ、content を添付のブロック + 送る文のテキストにする(無いときの本文は今のまま)
+        content: Any = anthropic_content(files, prompt) if files else prompt
         return json.dumps(
             {
                 "model": self._model,
                 "max_tokens": self._max_tokens,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": [{"role": "user", "content": content}],
                 **self._extra,
                 **more,
             },
@@ -143,8 +146,18 @@ class AnthropicMessagesClient:
         return {"x-api-key": self._api_key, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json"}
 
     def ask(self, prompt: str) -> str:
+        return self._ask(prompt, ())
+
+    # 添付(画像・PDF)をファイルのまま渡せる(ADR-0276 決定4)。ask・ask_stream は変えない
+    accepts_files = True
+
+    def ask_with_files(self, prompt: str, files: Sequence[Any]) -> str:
+        """画像・PDF の添付(base64)と送る文を 1 つの user のメッセージにして送る。Word・Excel は FilesNotAccepted。"""
+        return self._ask(prompt, files)
+
+    def _ask(self, prompt: str, files: Sequence[Any]) -> str:
         self._check()
-        body = self._body(prompt)
+        body = self._body(prompt, files)
         headers = self._headers()
         return ask_with_retries(
             lambda: send_once(self._opener, self._url, body, headers, self._timeout, _text_of, api_key=self._api_key),
@@ -156,14 +169,20 @@ class AnthropicMessagesClient:
     streams_thinking = True
 
     def ask_stream(
-        self, prompt: str, on_delta: Callable[[str], None], *, on_thinking: Callable[[str], None] | None = None
+        self,
+        prompt: str,
+        on_delta: Callable[[str], None],
+        *,
+        on_thinking: Callable[[str], None] | None = None,
+        files: Sequence[Any] = (),
     ) -> str:
         """"stream": true で送り、text_delta の文字を届いたところから渡す(ADR-0157 決定2)。
 
         thinking_delta は on_delta には渡さず、on_thinking があるときだけそちらに渡す(ADR-0169 決定2)。送る本文は変えない。
+        files(添付)があるときだけ、content を添付のブロック + 送る文にする。流せないときの ask への戻しも添付を持ったまま。
         """
         self._check()
-        body = self._body(prompt, stream=True)  # stream は予約された名前で、利用者の値と重ならない
+        body = self._body(prompt, files, stream=True)  # stream は予約された名前で、利用者の値と重ならない
         headers = self._headers()
         record = DeltaRecord(on_delta, on_thinking)
         thinking = record.think if on_thinking is not None else None
@@ -181,7 +200,7 @@ class AnthropicMessagesClient:
                 read_thinking=_thinking_event if thinking is not None else None,
                 on_thinking=thinking,
             ),
-            lambda: self.ask(prompt),
+            lambda: self._ask(prompt, files) if files else self.ask(prompt),
             self._max_retries,
             lambda seconds: _sleep(seconds),
             lambda: record.received,

@@ -47,6 +47,8 @@ from driftpilot.messages import (
     COMPARE_COL_OP,
     COMPARE_COL_TARGET,
     EXPORT_ANSWER,
+    EXPORT_ANSWER_ATTACHMENTS_WITHHELD,
+    EXPORT_ANSWER_UNMASKED_WITHHELD,
     EXPORT_COL_AFTER_LINE,
     EXPORT_COL_BEFORE_LINE,
     EXPORT_COL_GROUP,
@@ -308,6 +310,11 @@ class ReportPair:
     # その組を比べた単純比較の設定(REQ-363)。既定の設定か、単純比較で比べていなければ None。raw_compared はその組を単純比較で比べたか
     raw_rules: ReportRawRules | None = None
     raw_compared: bool = False
+    # 伏せる出力で、秘密語を伏せずに送った解析の答えを入れなかったか(ADR-0281 決定3)。真なら answer・turns・first_request は
+    # 空で、AI の答えの見出しの下に知らせの 1 行だけを出す
+    answer_withheld: bool = False
+    # 答えを入れなかった理由が、伏せていない添付を付けて送ったことか(REQ-423)。秘密語を伏せずに送ったときは偽(その文が先)
+    withheld_by_attachments: bool = False
 
 
 @dataclass(frozen=True)
@@ -572,6 +579,10 @@ def _answer_part(pair: ReportPair) -> list[str]:
 
     見出しの文とタグ(h3・h4・p.text)は今のまま。中の答えは _answer_html(画面と同じ意味のタグ)。
     """
+    if pair.answer_withheld:
+        # 伏せずに送った答えは入れず、知らせの 1 行だけ(ADR-0281 決定3)
+        notice = EXPORT_ANSWER_ATTACHMENTS_WITHHELD if pair.withheld_by_attachments else EXPORT_ANSWER_UNMASKED_WITHHELD
+        return ['<div class="chat">', _el("h3", EXPORT_ANSWER), _el("p", notice, "text"), "</div>"]
     if pair.answer is None:
         return []
     out = ['<div class="chat">', _el("h3", EXPORT_ANSWER)]

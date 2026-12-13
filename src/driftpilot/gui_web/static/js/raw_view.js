@@ -93,23 +93,24 @@ export function stepPos(items, pos, step) {
 }
 
 // 余白の行（列を全部またぐ 1 つのセル。読み上げでは読まない）
-function spacer() {
+function spacer(columns) {
   const tr = document.createElement("tr");
   tr.className = "pilot-raw-spacer";
   tr.setAttribute("aria-hidden", "true");
   const td = document.createElement("td");
-  td.colSpan = 5;
+  td.colSpan = columns;
   tr.append(td);
   return tr;
 }
 
 // 表を動かす部分。wrap はスクロールする枠、table は表。makeRow(item, pos) は並びの 1 つの行の tr を作る。
-// onRender() は描いた後に呼ぶ（「探す」の印の付け直しなど）。selecting() は文字を選んでいる間か（行を消さずに足すだけにする）
-export function createRawView({ wrap, table, makeRow, onRender, selecting }) {
+// onRender() は描いた後に呼ぶ（「探す」の印の付け直しなど）。selecting() は文字を選んでいる間か（行を消さずに足すだけにする）。
+// columns は表の列の数（余白の行がまたぐ列。単純比較の表は 5。構造化比較の一覧は 1。REQ-409）
+export function createRawView({ wrap, table, makeRow, onRender, selecting, columns = 5 }) {
   const tbody = table.tBodies[0];
-  const top = spacer();
-  const parity = spacer(); // 縞をそろえるための高さ 0 の行（描く範囲の始まりが偶数のときだけ入れる）
-  const bottom = spacer();
+  const top = spacer(columns);
+  const parity = spacer(columns); // 縞をそろえるための高さ 0 の行（描く範囲の始まりが偶数のときだけ入れる）
+  const bottom = spacer(columns);
   let items = new Int32Array(0);
   let rows = []; // 描いている行の tr（位置 first から順）
   let first = 0;

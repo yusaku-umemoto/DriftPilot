@@ -251,6 +251,8 @@ _YAMAHA_HEAD = re.compile(
     r"|login password(?: |$)|administrator password(?: |$)|console (?:prompt|character) "
     r"|provider (?:lan\d+|type|select) "
     r"|ip policy |dns (?:server select|static|host) "
+    # BGP だけの断片(2026-12-11 の見直し)。ヤマハは `router bgp` の塊を持たず、行の頭が `bgp ` の 1 行のコマンドで書く
+    r"|bgp (?:use|autonomous-system|import filter|export filter|aggregate) "
 )
 
 

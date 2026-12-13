@@ -6,10 +6,10 @@ build_request が既定の作り方で作った本物の client だけを包む(
 画面から直接は呼ばない。
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from driftpilot.llm_analyzer.client import LLMClient, ask_with_deltas
+from driftpilot.llm_analyzer.client import LLMClient, ask_with_attachments, ask_with_deltas
 from driftpilot.llm_analyzer.prompt import with_look_rules
 
 
@@ -31,10 +31,26 @@ class LookRulesClient:
         # 中の接続が考えの文字を渡せるときだけ真(__getattr__ で素通りさせず、True だけを真にする。ADR-0169 決定1)
         return getattr(self.inner, "streams_thinking", False) is True
 
+    @property
+    def accepts_files(self) -> bool:
+        # 中の接続が添付つきの口を持つときだけ真(__getattr__ で素通りさせず、True だけを真にする。ADR-0276 決定4)
+        return getattr(self.inner, "accepts_files", False) is True
+
+    def ask_with_files(self, prompt: str, files: Sequence[Any]) -> str:
+        # 添付つきでも同じに足す(__getattr__ で inner の ask_with_files へ素通りさせない。足すのは送る文だけで、添付はそのまま)
+        return ask_with_attachments(self.inner, with_look_rules(prompt), files, None)
+
     def ask_stream(
-        self, prompt: str, on_delta: Callable[[str], None], *, on_thinking: Callable[[str], None] | None = None
+        self,
+        prompt: str,
+        on_delta: Callable[[str], None],
+        *,
+        on_thinking: Callable[[str], None] | None = None,
+        files: Sequence[Any] = (),
     ) -> str:
         # 流すときも同じに足す(__getattr__ で inner の ask_stream へ素通りさせない。ADR-0157)
+        if files:
+            return ask_with_attachments(self.inner, with_look_rules(prompt), files, on_delta, on_thinking)
         return ask_with_deltas(self.inner, with_look_rules(prompt), on_delta, on_thinking)
 
     def __getattr__(self, name: str) -> Any:

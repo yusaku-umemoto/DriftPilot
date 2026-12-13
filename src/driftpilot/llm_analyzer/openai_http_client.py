@@ -8,10 +8,11 @@ openai ライブラリでは Authorization の見出しを消せず、AzureOpenA
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from driftpilot import i18n
+from driftpilot.llm_analyzer.attachment_wire import chat_content, responses_input
 from driftpilot.llm_analyzer.client import LLMConnectionError, LLMResponseError
 from driftpilot.llm_analyzer.http_json import (
     DeltaRecord,
@@ -100,19 +101,31 @@ class OpenAIApiKeyClient:
         if not is_valid_key(self._api_key):  # キーの形が違う。送らず、繰り返しても通らないので再試行しない
             raise LLMResponseError()
 
-    def _body(self, prompt: str, **more: Any) -> bytes:
+    def _body(self, prompt: str, files: Sequence[Any] = (), **more: Any) -> bytes:
+        # 添付があるときだけ、content・input を添付のブロック + 送る文にする(無いときの本文は今のまま)
         if self._api_format == RESPONSES:
-            payload: dict[str, Any] = {"model": self._model, "input": prompt}
+            payload: dict[str, Any] = {"model": self._model, "input": responses_input(files, prompt) if files else prompt}
         else:
-            payload = {"model": self._model, "messages": [{"role": "user", "content": prompt}]}
+            content: Any = chat_content(files, prompt) if files else prompt
+            payload = {"model": self._model, "messages": [{"role": "user", "content": content}]}
         return json.dumps({**payload, **self._extra, **more}, ensure_ascii=False).encode("utf-8")
 
     def _headers(self) -> dict[str, str]:
         return {"api-key": self._api_key, "content-type": "application/json"}
 
     def ask(self, prompt: str) -> str:
+        return self._ask(prompt, ())
+
+    # 添付(画像・PDF・responses は Word・Excel も)をファイルのまま渡せる(ADR-0276 決定4)
+    accepts_files = True
+
+    def ask_with_files(self, prompt: str, files: Sequence[Any]) -> str:
+        """添付と送る文を 1 つの user のメッセージにして送る。送れない種類は FilesNotAccepted。"""
+        return self._ask(prompt, files)
+
+    def _ask(self, prompt: str, files: Sequence[Any]) -> str:
         self._check()
-        body = self._body(prompt)
+        body = self._body(prompt, files)
         headers = self._headers()
         parse = _parser(self._api_format)
         return ask_with_retries(
@@ -125,14 +138,20 @@ class OpenAIApiKeyClient:
     streams_thinking = True
 
     def ask_stream(
-        self, prompt: str, on_delta: Callable[[str], None], *, on_thinking: Callable[[str], None] | None = None
+        self,
+        prompt: str,
+        on_delta: Callable[[str], None],
+        *,
+        on_thinking: Callable[[str], None] | None = None,
+        files: Sequence[Any] = (),
     ) -> str:
         """"stream": true で送り、届いた文字から渡す(ADR-0157 決定3)。
 
         考えの文字は on_delta には渡さず、on_thinking があるときだけそちらに渡す(ADR-0169 決定2)。送る本文は変えない。
+        files(添付)があるときだけ、本文を添付のブロック + 送る文にする。流せないときの ask への戻しも添付を持ったまま。
         """
         self._check()
-        body = self._body(prompt, stream=True)  # stream は予約された名前で、利用者の値と重ならない
+        body = self._body(prompt, files, stream=True)  # stream は予約された名前で、利用者の値と重ならない
         headers = self._headers()
         parse = _parser(self._api_format)
         is_responses = self._api_format == RESPONSES
@@ -154,7 +173,7 @@ class OpenAIApiKeyClient:
                 read_thinking=read_thinking,
                 on_thinking=thinking,
             ),
-            lambda: self.ask(prompt),
+            lambda: self._ask(prompt, files) if files else self.ask(prompt),
             self._max_retries,
             lambda seconds: _sleep(seconds),
             lambda: record.received,

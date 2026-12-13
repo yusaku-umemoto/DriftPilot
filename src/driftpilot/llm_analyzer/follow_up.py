@@ -31,6 +31,7 @@ from driftpilot.llm_analyzer.payload import (
     build_payload,
     whole_body,
 )
+from driftpilot.llm_analyzer.question_shape import QuestionShape, narrow_for_question
 from driftpilot.llm_analyzer.types import LlmAnalysis
 from driftpilot.llm_constants import DEFAULT_MAX_FULL_TEXT_CHARS, DEFAULT_MAX_PROMPT_CHARS
 
@@ -129,8 +130,12 @@ def rebuild_after_text(
     extra_words: Sequence[str],
     max_full_text_chars: int = DEFAULT_MAX_FULL_TEXT_CHARS,
     mask_secrets: bool = True,
+    shape: QuestionShape | None = None,
 ) -> AfterText | str:
     """追加の質問で送る変更後の全文(ADR-0158 決定7)。mask_secrets は最初の送信で秘密語を伏せたか(ADR-0270 決定2)。作れなければ理由(REBUILD_MISMATCH・REBUILD_TOO_LONG)。
+
+    shape は最初の送信が表示中の差分への質問(REQ-312)だったときの差分の絞り方(REQ-432)。あれば、最初の送信と同じ関数
+    (narrow_for_question)で差分を絞り、同じ送る差分の種類(prefer)で作り直す。None(定型の質問の後など)は絞らず今までと同じ。
 
     max_full_text_chars は全文の上限(設定の送る文の上限 − 余白。省けば既定。ADR-0259)。
 
@@ -143,6 +148,7 @@ def rebuild_after_text(
     if inputs is None or first.max_diffs is None or not isinstance(first.payload, str):
         return REBUILD_MISMATCH
     words = normalize_words([*(first.secret_words or ()), *extra_words])
+    structured, raw, show = narrow_for_question(structured, raw, show, shape)
     payload = build_payload(
         structured=structured,
         raw=raw,
@@ -156,6 +162,7 @@ def rebuild_after_text(
         masker=make_masker(words, mask_secrets),
         max_diffs=first.max_diffs,
         include_after_text=True,
+        prefer=shape.prefer if shape is not None else None,
     )
     if payload is None or payload.after_text is None or payload.body not in first.payload:
         return REBUILD_MISMATCH

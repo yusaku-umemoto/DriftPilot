@@ -91,7 +91,7 @@ def _member_setting(m: re.Match[str], ctx: _Ctx) -> bool:
 # tests/test_vxlan.py が確かめる(interfaces の表を変えたら、ここも同じ変更で直す)
 _INTERFACE_WORDS = frozenset(
     {
-        "access-session", "arp", "authentication", "auto", "autonomic", "autostate", "bandwidth", "bfd", "bgp-policy", "carrier-delay", "cdp",
+        "access-session", "arp", "authentication", "auto", "autonomic", "autostate", "bandwidth", "bfd", "bgp-policy", "bundle", "carrier-delay", "cdp",
         "channel-group",
         "clns", "comment", "counter", "cts", "description", "device-tracking", "dhcp", "dot1x", "duplex", "encapsulation", "ethernet", "evpn", "flow",
         "flowcontrol",

@@ -25,6 +25,7 @@ import { paintMarks } from "./marks.js"; // 変更の行で違う文字の印（
 import { nextSortDirection, sortOrder } from "./table_sort.js"; // 構造化比較の表の見出しの並べ替えの比べ方（REQ-369）
 import { createColumnFilter, opensFilter } from "./column_filter.js"; // 見出しの列の絞り込みの値の一覧の窓（REQ-391）
 import { createRawView, buildItems, keepMask, stepPos, foldOf, PROMPT } from "./raw_view.js"; // 単純比較の表は見えている行だけ作る（ADR-0272）
+import { createListSplit, createStructuredList } from "./structured_list.js"; // 構造化比較のタブの一覧と詳細（REQ-409 / ADR-0274）
 import { createFindBar, isMacPlatform } from "./find_bar.js"; // Ctrl+F（Mac は ⌘F）で出す「探す」の行（REQ-396 / ADR-0260 決定2）
 import { createStatusLine, createStatusProgress, PROGRESS_TEXT_KEYS } from "./status_progress.js"; // 状態の行の進み具合の棒と、1 秒ごとの経過の描き直し（REQ-398 / ADR-0262）
 import { fillRawOptions, readRawOptions } from "./raw_options.js"; // 単純比較の設定の欄（REQ-227 / ADR-0166。設定の窓と同じ部品）
@@ -65,6 +66,14 @@ const DIALOG_TEXTS = [
   "compare.clear.title",
   "compare.clear.confirm.title",
   "compare.clear.confirm.body",
+  // 構造化比較のタブの一覧と詳細（REQ-409）。件の行の操作の印の名前と、詳細の押すと変わるボタンの文（{count} は件の数に直す）
+  "compare.structured.op.added",
+  "compare.structured.op.changed",
+  "compare.structured.op.removed",
+  "compare.structured.detail.unchanged",
+  "compare.structured.detail.changed_only",
+  "compare.structured.detail.hide_same",
+  "compare.structured.detail.only_same",
 ];
 // 一覧の行の show_method（Python が決める）から、印の文のキーを引く（REQ-282）
 const SHOW_METHOD_MARKS = { raw: "compare.multi.show_raw", both: "compare.multi.show_both" };
@@ -81,6 +90,8 @@ const COLUMN_TABLES = [
 // AI の面から呼ぶメソッドのうち、form（比較の設定の欄の値）を足すもの。AI の窓では Python が持つ form を使う
 const AI_FORM_METHODS = new Set([
   "send_llm",
+  "prompt_text",
+  "send_prompt",
   "ask_shown",
   "ask_follow_up",
   "answer_preview",
@@ -348,6 +359,7 @@ function render(next) {
   view = next;
   const busy = next.busy;
   applyStartSplit(next.split_left); // 開いたときの左の面の幅（最初の 1 回だけ。REQ-370）
+  listSplit.start(next.structured_list_split); // 開いたときの一覧と詳細の境目（最初の 1 回だけ。REQ-430）
 
   renderModes(next.labels.modes);
   renderChoices($("kind"), next.labels.kinds);
@@ -427,6 +439,7 @@ function render(next) {
   $("raw-diff-only").disabled = !next.can_jump;
   // 列の絞り込み（REQ-391）。印の列で絞っている間は、差分のみ表示を押せなくする（上の disabled を決め直すので、この後に呼ぶ）
   renderFilters(next.column_filters || null);
+  renderStructuredList(next.structured_list || null); // 一覧と詳細の見せ方・絞り込み・隠す件（REQ-409）
   text($("status-side"), next.status.side);
   // 比較中は結果の面の真ん中にスピナーと今の段階の文を重ねる（REQ-205 / ADR-0147 決定3）。クリックは受けない。
   // AI に送る間は重ねず、AI の面の答えの欄の下に出す（ai_view.js の #ai-busy。ADR-0164 決定5）。場所は Python が決める
@@ -1167,6 +1180,9 @@ const filterWindow = createColumnFilter({
 // 重ねて出る面（ダイアログ・列の絞り込みの窓・右クリックのメニュー）が開いているときは、キーを取らない
 function findTable() {
   const tab = TABS.find((name) => $(`tab-${name}`).getAttribute("aria-selected") === "true");
+  if (tab === "structured" && structuredListShown()) {
+    return $("structured-list-table"); // 一覧で見ているときは、一覧のデータから探す（REQ-409）
+  }
   return tab === undefined ? null : $(`${tab}-table`);
 }
 
@@ -1176,7 +1192,8 @@ const findBar = createFindBar({
   shownTable: findTable,
   getTexts: () => texts,
   // 単純比較の表は、描いていない行もデータから探す（ADR-0272 決定4）
-  dataSource: (table) => (table.id === "raw-table" ? rawFindSource : null),
+  dataSource: (table) =>
+    table.id === "raw-table" ? rawFindSource : table.id === "structured-list-table" ? structuredList.findSource : null,
 });
 
 // 表に出す行の並びの位置 pos の 5 つのセルの文字。プロンプトの行・折りたたみの行は null（探さない）
@@ -1215,6 +1232,77 @@ rawView = createRawView({
   onRender: () => findBar.repaint(),
   selecting: rawSelecting,
 });
+
+// --- 構造化比較のタブの「一覧と詳細」（REQ-409 / ADR-0274 決定1・6・7。部品は js/structured_list.js） ---
+// 絞り込み（操作・注意・区分のチップと文字）・隠す件・見せ方（一覧か表か）は Python が持つ（view.structured_list）。
+// 一覧の件・組・チップは結果の番号（rows_revision）が変わったときだけ result.structured_list で受ける。文は全部 Python から受け取る
+
+// 一覧と詳細で見ているか（Python が決めた見せ方。表で見るときは今の表）
+function structuredListShown() {
+  return view !== null && view.structured_list !== undefined && view.structured_list.mode === "list";
+}
+
+// 元の設定の行の探し方: 構造化比較の行の番号から、Python が単純比較の行の中から探した番号（見つからなければ null）
+async function lookupSource(index) {
+  if (view === null) {
+    return null;
+  }
+  const answer = await call("structured_source", form(), index);
+  if (!answer.ok) {
+    return null;
+  }
+  const row = answer.source.row;
+  return row === null || rawRows[row] === undefined ? null : row;
+}
+
+const structuredList = createStructuredList({
+  $,
+  texts: () => texts,
+  act: (name, ...args) => act(name, ...args),
+  lookup: lookupSource,
+  canFindSource: () => canFindSource,
+  rawCount: () => rawRows.length,
+  rawCells: (i) => rawCellTexts(i),
+  openRaw: (row) => openRawRow(row),
+  onChange: () => findBar.refresh(), // 見える件が変わったので、探し直す（REQ-396）
+  onRepaint: () => findBar.repaint(),
+});
+
+// 一覧と詳細の境目（REQ-430 / ADR-0274 追記）。動きは structured_list.js。幅は 900px 未満（一覧の下に詳細を出す幅）では当てない。
+// 動かし終えた割合は Python が ui-state.json に覚える
+const listSplit = createListSplit({
+  root: $("structured-list-view"),
+  handle: $("structured-list-handle"),
+  list: $("structured-list-pane"),
+  detail: $("structured-item"),
+  paneMin: PANE_MIN,
+  step: SPLIT_STEP,
+  narrow: () => window.matchMedia("(max-width: 899.98px)").matches,
+  window,
+  onRemember: (ratio) => act("remember_structured_list_split", ratio),
+});
+
+// view.structured_list を描く。見せ方（一覧・表の切り替えと押した印）はいつでも、一覧の中身は今描いている結果の番号と同じときだけ
+// （違う値は、新しい結果を描いたあとにもう一度呼ぶ。drawResult）
+function renderStructuredList(state) {
+  if (state === undefined || state === null) {
+    return;
+  }
+  const list = state.mode === "list";
+  const wasList = !$("structured-list-view").hidden;
+  $("structured-list-view").hidden = !list;
+  $("structured-table-view").hidden = list;
+  $("structured-view-list").setAttribute("aria-pressed", String(list));
+  $("structured-view-table").setAttribute("aria-pressed", String(!list));
+  if (list !== wasList) {
+    findBar.refresh(); // 探す表が替わったので、同じ文字で探し直す
+    reportShown(); // 答えの対象のカテゴリは、見せている方のチップ
+  }
+  if (state.rows_revision !== shown.rows) {
+    return;
+  }
+  structuredList.setState(state);
+}
 
 // 選択の端（node と offset）が、表に出す行の並びのどの位置か。元の行・プロンプトの行・折りたたみの行の中なら、その位置。
 // 余白の行・tbody そのもの（⌘A のとき）は null
@@ -1681,6 +1769,9 @@ function drawResult(result) {
   fillRaw(rawRows, result.raw_folds);
   applySetAside(false);
   renderFilters(view === null ? null : view.column_filters || null); // 列の絞り込みを新しい表にかけ直す（REQ-391）
+  // 一覧と詳細: 新しい件・組・チップを入れ（最初の件を選ぶ）、今の絞り込みと隠す件をかけ直す（REQ-409）
+  structuredList.setResult(result.structured_list);
+  renderStructuredList(view === null ? null : view.structured_list || null);
   // 下の2つの欄（読むだけの文字の箱。REQ-226 §4.3）は空にする
   $("raw-before").replaceChildren();
   $("raw-after").replaceChildren();
@@ -2231,6 +2322,12 @@ async function chooseStructuredSource() {
     return;
   }
   hideStructuredNote();
+  await openRawRow(row);
+}
+
+// 単純比較のタブを開き、元の行 row を選んで縦の真ん中に出す（「元の行を単純比較のタブで見る」と、一覧と詳細の「単純比較で開く」で同じ動き）。
+// その行が、絞り込み・差分のみ表示・「無視した行…」だけの表示で隠れていれば、その表示を切ってから選ぶ
+async function openRawRow(row) {
   selectTab("raw");
   if (rawFilterHidden.has(row)) {
     // 印の列の絞り込みで隠れている行は、絞り込みを外して見えるようにする（REQ-391）
@@ -2887,7 +2984,8 @@ function currentShown() {
   if (tab === undefined) {
     return null;
   }
-  return { tab, category: tab === "structured" ? structuredCategory : null };
+  // 構造化比較のタブの答えの対象のカテゴリは、一覧で見ているときは一覧の区分のチップ、表で見ているときは表のカテゴリのチップ（REQ-409）
+  return { tab, category: tab === "structured" ? (structuredListShown() ? view.structured_list.category : structuredCategory) : null };
 }
 
 // 「クリア」の resetLook の間だけ真。画面のタブ・絞り込みを起動したときに戻す途中は、まだクリア前の view と見比べるので、
@@ -3048,6 +3146,9 @@ $("structured-menu-source").addEventListener("click", chooseStructuredSource);
 $("structured-menu-hide-same").addEventListener("click", () => chooseSame("hide_same"));
 $("structured-menu-only-same").addEventListener("click", () => chooseSame("only_same"));
 $("structured-same-reset").addEventListener("click", () => act("show_all_same"));
+// 「一覧で見る｜表で見る」（REQ-409）。選んだ方は Python が ui-state.json に覚える
+$("structured-view-list").addEventListener("click", () => act("set_structured_view", "list"));
+$("structured-view-table").addEventListener("click", () => act("set_structured_view", "table"));
 $("multi-menu-exclude").addEventListener("click", chooseMultiExclude);
 for (const id of ["structured-menu", "multi-menu"]) {
   $(id).addEventListener("keydown", (event) => {

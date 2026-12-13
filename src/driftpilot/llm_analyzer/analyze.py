@@ -12,14 +12,25 @@ from datetime import datetime, timezone
 from driftpilot import i18n
 from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
 from driftpilot.llm_analyzer.api_error import ApiErrorText, for_display
-from driftpilot.llm_analyzer.approval import PromptNotApproved
-from driftpilot.llm_analyzer.client import LLMConnectionError, LLMResponseError, StreamStopped, ask_with_deltas
+from driftpilot.llm_analyzer.approval import ApprovedPromptClient, PromptNotApproved
+from driftpilot.llm_analyzer.attachments import AttachmentPlan, plan_attachments
+from driftpilot.llm_analyzer.client import (
+    LLMConnectionError,
+    LLMResponseError,
+    StreamStopped,
+    accepts_files,
+    ask_with_attachments,
+    ask_with_deltas,
+)
 from driftpilot.llm_analyzer.mask_patterns import masking_fingerprint
-from driftpilot.llm_analyzer.masking import Masker, make_masker, normalize_words
+from driftpilot.llm_analyzer.masking import Masker, PlainMasker, make_masker, normalize_words
 from driftpilot.llm_analyzer.follow_up import check_question, prompt_too_long
+from driftpilot.llm_analyzer.question_shape import narrow_for_question, shape_of
 from driftpilot.llm_analyzer.payload import (
     WHOLE_NAME_OMITTED,
+    AfterText,
     WholeSection,
+    build_after_text,
     build_payload,
     whole_body,
 )
@@ -36,13 +47,15 @@ from driftpilot.llm_analyzer.prompt import (
     prompt_version_of,
     template_for,
     with_after_text,
+    text_attachments_section,
     with_extra_instruction,
     with_premise,
     with_question,
+    with_text_attachments,
     with_whole_rules,
 )
-from driftpilot.llm_analyzer.prompt_parts import DIFF, FULL, InstructionEdit, PromptParts
-from driftpilot.llm_analyzer.types import LlmAnalysis, LlmReason, LlmRequest
+from driftpilot.llm_analyzer.prompt_parts import ATTACHMENT, DIFF, FULL, InstructionEdit, PromptParts
+from driftpilot.llm_analyzer.types import LlmAnalysis, LlmReason, LlmRequest, LlmSource
 from driftpilot.llm_constants import full_text_limit
 
 
@@ -77,9 +90,48 @@ def analyze(
     """
     sources = (before_source, after_source)
     try:
-        return _analyze(request, structured, raw, show, before_lines, after_lines, sources, clock, show_command, platform)
+        result = _analyze(request, structured, raw, show, before_lines, after_lines, sources, clock, show_command, platform)
     except Exception as exc:  # noqa: BLE001 - 解析の失敗で比較を止めない(ADR-0018 決定4)
-        return LlmAnalysis(status="skipped", reason="internal_error", detail={"error_type": type(exc).__name__})
+        result = LlmAnalysis(status="skipped", reason="internal_error", detail={"error_type": type(exc).__name__})
+    return _marked(request, result)
+
+
+def _marked(request: LlmRequest, result: LlmAnalysis) -> LlmAnalysis:
+    """伏せずに送る要求(ADR-0270 決定2)の結果に、伏せていない印(mask_secrets=False)を付ける(ADR-0281 決定3)。
+
+    送らなかった結果にも付ける(伏せる側に寄せる)。伏せる要求の結果はそのまま(印は既定の真)。
+    """
+    return result if request.mask_secrets else dataclasses.replace(result, mask_secrets=False)
+
+
+def single_template_source(structured: CompareResult | None, show: ShowCompareResult | None) -> LlmSource | None:
+    """1 組の比較で、ひな形を選ぶ「差分の種類」。show の構造化の比較を送るときだけ "show"、ほかは None(ADR-0146 決定6)。
+
+    送る差分の種類は payload.source_of と同じ条件(構造化比較が無く、show の構造化の比較がある)で見る。
+    _analyze と、比較の窓が「欄に入れる本文」を決めるときの共通の判定(別の決め方を作らない。REQ-410)。
+    """
+    if structured is None and show is not None and show.method in ("structured", "both"):
+        return "show"
+    return None
+
+
+def whole_template_source(
+    request: LlmRequest,
+    sections: Sequence[WholeSection],
+    unchanged: Sequence[str | None] = (),
+) -> LlmSource | None:
+    """まとめての比較で、ひな形を選ぶ「差分の種類」。本文に入れた組が全部 show のときだけ "show"、ほかは None(ADR-0152 決定5)。
+
+    _analyze_whole と同じ引数で伏せる部品を作り、本文に入る組を決める(送る文は作らない。REQ-410)。
+    """
+    masker = make_masker(normalize_words(request.extra_secret_words), request.mask_secrets)
+    whole = whole_body(sections, masker, request.max_diffs, unchanged=unchanged)
+    return _whole_template_source(whole.kinds)
+
+
+def _whole_template_source(kinds: Sequence[object]) -> LlmSource | None:
+    """本文に入れた組の種類が全部 show なら "show"。種類は組の種類で見る(テンプレートが無く単純比較に戻った show の組も show)。"""
+    return "show" if kinds and all(kind == "show" for kind in kinds) else None
 
 
 def _analyze(
@@ -89,40 +141,13 @@ def _analyze(
     masker = make_masker(words, request.mask_secrets)  # 伏せずに送る選択(ADR-0270 決定2)
     # 使用中が既定で show の比較なら「状態の確認」の本文で送る(ADR-0146 決定6)。送らないときの版も同じ決まりで決める。
     # 送る差分の種類は payload.source_of と同じ条件(構造化比較が無く、show の構造化の比較がある)で先に見る
-    show_compare = structured is None and show is not None and show.method in ("structured", "both")
+    show_compare = single_template_source(structured, show) == "show"
     question = request.question
     if question is not None:
         # 表示中の差分への質問(REQ-312)。使用中のプロンプトと「状態の確認」への入れ替えは使わず、質問のひな形で送る
         template = QUESTION_PROMPT_TEMPLATE
         version = PROMPT_VERSION + QUESTION_VERSION_SUFFIX
-        skip = frozenset(request.skip_structured or ())
-        if (request.category is not None or skip) and structured is not None:
-            # 構造化差分をそのカテゴリだけにし、隠した行(skip。REQ-389)を除く(diff_total も絞った後の数になる。
-            # 位置は元の diffs の番号。正規化した行は呼ぶ側が今と同じ入力で渡す)
-            kept = [
-                d
-                for i, d in enumerate(structured.diffs)
-                if (request.category is None or d["category"] == request.category) and i not in skip
-            ]
-            structured = dataclasses.replace(structured, diffs=kept)
-        elif skip and show is not None and show.method in ("structured", "both"):
-            # show を表で比べた結果の行(構造化比較のタブの行)も同じ決まりで除く
-            kept = [d for i, d in enumerate(show.diffs) if i not in skip]
-            show = dataclasses.replace(show, diffs=kept)
-        if request.skip_raw:
-            # 単純比較の表で隠した行(REQ-391)の差分を除く。位置は送る行の差分(raw、無ければ show.raw)の番号で、1 行だけにする前の番号
-            skip_raw = frozenset(request.skip_raw)
-            if raw is not None:
-                raw = dataclasses.replace(raw, diffs=[d for i, d in enumerate(raw.diffs) if i not in skip_raw])
-            elif show is not None and show.raw is not None:
-                lines = show.raw
-                kept_lines = dataclasses.replace(lines, diffs=[d for i, d in enumerate(lines.diffs) if i not in skip_raw])
-                show = dataclasses.replace(show, raw=kept_lines)
-        if request.raw_lines is not None:
-            # 行の差分をその 1 行だけにする(REQ-366 §6)。伏せる判定と前後の文脈は、この後の build_payload が今と同じに付ける
-            raw = _only_line(raw, request.raw_lines)
-            if show is not None and show.raw is not None:
-                show = dataclasses.replace(show, raw=_only_line(show.raw, request.raw_lines))
+        structured, raw, show = narrow_for_question(structured, raw, show, shape_of(request))
     else:
         template = template_for(request.prompt_template, "show" if show_compare else None)
         version = prompt_version_of(template)
@@ -189,6 +214,11 @@ def _analyze(
         if prompt_too_long(prompt, request.max_prompt_chars):
             return LlmAnalysis(status="skipped", reason="full_text_too_long", detail=too_long, **built)
         spans.append((len(prompt) - len(after_text_section(after_text)), len(prompt), FULL))
+    # 文字の添付(ADR-0276 決定4)は全文の節の後ろ、前提の前に入れる。下の長さの確かめは添付を入れる前の文で今までどおりに行い、
+    # 添付を入れた後の全体を最後にもう一度見る
+    attachment_plan = _attachment_plan(request)
+    attachment_items = _attachment_items(attachment_plan)
+    before_attachments = prompt
     # 毎回付ける前提の文(ADR-0172 決定2)。全文の節の後ろ、打った文の前。送らない1回目にも入る(確認の全文と照合に同じ文が出る)
     prompt = with_premise(prompt, request.premise)
     if after_text is not None and request.premise is not None and prompt_too_long(prompt, request.max_prompt_chars):
@@ -203,26 +233,20 @@ def _analyze(
         # 全文を付けないときも、ひな形・差分・前提だけで上限を超えたら送らない(ADR-0259 の追記 2026-12-09。確認にも進まない)。
         # 打った文・質問を足した後の長さは、今までどおり呼ぶ側(画面)が確かめる
         return refused
+    if attachment_items:
+        with_attachments = with_text_attachments(before_attachments, attachment_items)
+        section = text_attachments_section(attachment_items)
+        spans.append((len(with_attachments) - len(section), len(with_attachments), ATTACHMENT))  # 直せない範囲(伏せずに送る添付)
+        prompt = with_premise(with_attachments, request.premise)
+        if (refused := _too_long(request, prompt, built)) is not None:
+            # 添付と前提を足した後が上限を超えたら、全文があるときもないときも送らない(添付の節は作ったので印は付ける)
+            return _attachments_marked(attachment_plan, refused)
     # 利用者が解析の前に打った文(REQ-206)。前提の後ろに置く。送らない1回目にも入るので、送信前の確認の全文と送る直前の照合に同じ文が出る
     prompt = with_extra_instruction(prompt, request.extra_instruction)
     # 表示中の差分への質問の節(REQ-312)。前提の後ろ。extra_instruction とは同時に持たない。後ろに足すだけなので直せる指示の部分に入る
     if question is not None:
         prompt = with_question(prompt, question, _question_target_name(request, masker))
-    return _send(request, prompt, built, clock, spans)
-
-
-def _only_line(raw: RawCompareResult | None, lines: tuple[int | None, int | None]) -> RawCompareResult | None:
-    """行の差分を、指した 1 行(変更前の行番号の削除と、変更後の行番号の追加)のものだけにする(REQ-366 §6)。"""
-    if raw is None:
-        return None
-    before_no, after_no = lines
-    kept = [
-        d
-        for d in raw.diffs
-        if (d["op"] == "removed" and before_no is not None and d["before_line_no"] == before_no)
-        or (d["op"] == "added" and after_no is not None and d["after_line_no"] == after_no)
-    ]
-    return dataclasses.replace(raw, diffs=kept)
+    return _send(request, prompt, built, clock, spans, attachment_plan)
 
 
 def _question_target_name(request: LlmRequest, masker: Masker) -> str:
@@ -261,22 +285,92 @@ def _premise_refusal(request: LlmRequest, words: Sequence[str], built: dict) -> 
     return LlmAnalysis(status="skipped", reason="premise_refused", detail={"refused": refused}, **built)
 
 
+def _attachment_plan(request: LlmRequest) -> AttachmentPlan:
+    """添付を、送り先に合わせて files・texts・refused に分ける(ADR-0276 決定3)。添付が無ければ空の計画。
+
+    接続が添付の口を持つかは client で見る。dry_run(送らない確認の 1 回目)と client が無いときは、送り先の形(attachment_target)
+    だけで見る(送る 2 回目と同じ分け方になる)。
+    """
+    if not request.attachments:
+        return AttachmentPlan()
+    client = request.client
+    accepts = True if request.dry_run or client is None else accepts_files(client)
+    return plan_attachments(request.attachments, request.attachment_target, accepts_files=accepts)
+
+
+def _attachment_name(name: str) -> str:
+    """文字の添付の名前。そのまま出す(伏せない。ADR-0276 の追記 2026-12-12)。見えない文字を含む名前だけ省略の文にする。"""
+    return name if name.isprintable() else WHOLE_NAME_OMITTED
+
+
+def _attachment_items(plan: AttachmentPlan) -> list[tuple[str, AfterText]]:
+    """文字の添付を、伏せずに送る行にする(ADR-0276 の追記 2026-12-12。差分と同じ masker は使わない)。
+
+    伏せない判定(PlainMasker。ADR-0270 決定2 と同じ道)で変更後の全文と同じ道を通すので、秘密語の行もそのまま入り、
+    記号の番号(`<secret:N>`)は使わない(差分・全文の番号は添付が無いときと同じ)。見えない文字の行・PEM ブロックは
+    今の決まりのとおり送らない(秘密語の扱いではなく文の安全のため。送らなかった行数は見出しに添える)。
+    """
+    items: list[tuple[str, AfterText]] = []
+    for item in plan.texts:
+        lines = (item.text or "").splitlines()  # 比較の入力と同じ行の分け方
+        items.append(
+            (_attachment_name(item.name), build_after_text(before_lines=(), after_lines=lines, masker=PlainMasker()))
+        )
+    return items
+
+
+def _attachments_marked(plan: AttachmentPlan | None, result: LlmAnalysis) -> LlmAnalysis:
+    """伏せていない添付を付けて送った(作った)結果に印(attachments_sent=True)を付ける(ADR-0281 決定3 と同じ扱い)。
+
+    文字の添付の節を入れた・ファイルのままの添付を渡す(渡す形を作った)ときに真。送らなかった結果(dry_run など)にも付ける
+    (伏せる側に寄せる。_marked と同じ)。印は真偽だけで、名前・数・SHA-256 は持たない。
+    """
+    if plan is None or not (plan.files or plan.texts):
+        return result
+    return dataclasses.replace(result, attachments_sent=True)
+
+
+def _attachments_confirmed(client: object) -> bool:
+    """送る client が、添付の承認の照合(approved_attachments)を通っているか。"""
+    return isinstance(client, ApprovedPromptClient) and client.approved_attachments is not None
+
+
 def _send(
     request: LlmRequest,
     prompt: str,
     built: dict,
     clock: Callable[[], str],
     spans: Sequence[tuple[int, int, str]] = (),
+    attachment_plan: AttachmentPlan | None = None,
+) -> LlmAnalysis:
+    """_send_prompt の結果に、添付の印(attachments_sent)を付ける(送らなかった結果にも付ける)。"""
+    return _attachments_marked(attachment_plan, _send_prompt(request, prompt, built, clock, spans, attachment_plan))
+
+
+def _send_prompt(
+    request: LlmRequest,
+    prompt: str,
+    built: dict,
+    clock: Callable[[], str],
+    spans: Sequence[tuple[int, int, str]] = (),
+    attachment_plan: AttachmentPlan | None = None,
 ) -> LlmAnalysis:
     """送る段(1組の解析と、全部の組をまとめた解析で共有する)。dry_run・client なし・承認と違う・中止・接続の失敗を同じ形にする。
 
     built は結果に入れる件数などの値(source・diff_total・sent_diffs・truncated・unsent と共通の値)。
     spans は送る文の中の直せない範囲(始まり, 終わり, 種類)。送信前の確認で指示を直せるようにするために使う(REQ-266)。
+    attachment_plan は添付の分け方(ADR-0276。REQ-411)。添付が無ければ None か空で、今の送り方のまま。
     """
+    plan = attachment_plan or AttachmentPlan()
     parts = PromptParts.from_spans(prompt, spans)
     if request.on_prompt_parts is not None:
         try:
             request.on_prompt_parts(parts)
+        except Exception:  # noqa: BLE001 - 受け取り口の失敗で比較を止めない
+            pass
+    if request.on_attachments is not None and request.attachments:
+        try:
+            request.on_attachments(plan)  # 送る前の確認に出す材料(送る物・送らない物の名前と理由の種類)
         except Exception:  # noqa: BLE001 - 受け取り口の失敗で比較を止めない
             pass
     if request.dry_run:
@@ -285,6 +379,9 @@ def _send(
     if client is None:
         return LlmAnalysis(status="skipped", reason=request.unavailable, payload=prompt, **built)
     model = _model_name(client)
+    if request.attachments and not _attachments_confirmed(client):
+        # 添付のある送信は、承認の照合(確認で見せたファイルの SHA-256)を通ったときだけ送る(ADR-0276 決定5)
+        return LlmAnalysis(status="skipped", reason="attachments_unconfirmed", model=model, payload=prompt, **built)
     edit = request.instruction_edit
     if edit is not None:
         # 直した指示で送る(REQ-266 §3)。組み立て直した文が確認に出した文と1字でも違えば(前提や差分が変わった)送らない。
@@ -297,7 +394,10 @@ def _send(
     api_text = None  # API が返したエラーの文と秒(結果には入れず、on_api_error にだけ渡す。ADR-0168 決定5)
     try:
         # on_delta があり接続が流せるなら、届いたところから渡す(ADR-0157)。答えに入るのは全部届いた文字だけ
-        answer = ask_with_deltas(client, prompt, request.on_delta, request.on_thinking)
+        if plan.files:
+            answer = ask_with_attachments(client, prompt, plan.files, request.on_delta, request.on_thinking)
+        else:
+            answer = ask_with_deltas(client, prompt, request.on_delta, request.on_thinking)
     except PromptNotApproved:
         # 承認した内容と違うため、送る前に止めた(送っていない)
         return LlmAnalysis(status="skipped", reason="changed_after_approval", model=model, payload=prompt, **built)
@@ -382,9 +482,10 @@ def analyze_whole_sent(
     if type(max_total_diffs) is not int or max_total_diffs < 1:
         raise ValueError(_T["max_total_diffs_invalid"].format(value=max_total_diffs))
     try:
-        return _analyze_whole(request, sections, max_total_diffs, unchanged, clock)
+        analysis, sent = _analyze_whole(request, sections, max_total_diffs, unchanged, clock)
     except Exception as exc:  # noqa: BLE001 - 解析の失敗で比較を止めない(ADR-0018 決定4)
-        return LlmAnalysis(status="skipped", reason="internal_error", detail={"error_type": type(exc).__name__}), ()
+        analysis, sent = LlmAnalysis(status="skipped", reason="internal_error", detail={"error_type": type(exc).__name__}), ()
+    return _marked(request, analysis), sent
 
 
 def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tuple[LlmAnalysis, tuple[int, ...]]:
@@ -393,7 +494,7 @@ def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tupl
     whole = whole_body(sections, masker, request.max_diffs, unchanged=unchanged)
     # 使用中が既定で、本文に入れた組の種類が全部 show なら「状態の確認」の本文(ADR-0152 決定5・ADR-0146 決定6)。
     # 種類は組の種類で見る(テンプレートが無く単純比較に戻った show の組も show。差分の形式 sources では見ない)
-    all_show = bool(whole.kinds) and all(kind == "show" for kind in whole.kinds)
+    all_show = _whole_template_source(whole.kinds) == "show"
     if request.question is not None:
         # 表示中の差分への質問(REQ-312)。質問のひな形で送る(全部 show でも「状態の確認」にしない)
         template = QUESTION_PROMPT_TEMPLATE
@@ -442,14 +543,23 @@ def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tupl
     # 答える内容の決まりは送る文に入れる(確認の全文に出る)。見え方の決まり(LOOK_RULES)は本物の client が後ろに足す。
     # 前提の文(ADR-0172 決定2)は WHOLE_RULES の後ろ、打った文の前
     spans = [(*diff_region(prompt, diff_start, diff_end), DIFF)]  # 直せない範囲。以降は後ろに足すだけ(REQ-266)
-    prompt = with_premise(with_whole_rules(prompt), request.premise)
+    prompt = with_whole_rules(prompt)
+    # 文字の添付(ADR-0276 決定4)は WHOLE_RULES の後ろ、前提の前
+    attachment_plan = _attachment_plan(request)
+    attachment_items = _attachment_items(attachment_plan)
+    if attachment_items:
+        with_attachments = with_text_attachments(prompt, attachment_items)
+        section = text_attachments_section(attachment_items)
+        spans.append((len(with_attachments) - len(section), len(with_attachments), ATTACHMENT))  # 直せない範囲(伏せずに送る添付)
+        prompt = with_attachments
+    prompt = with_premise(prompt, request.premise)
     if (refused := _too_long(request, prompt, built)) is not None:
-        # まとめての比較も、打った文・質問を足す前の文が上限を超えたら送らない(ADR-0259 の追記 2026-12-09)
-        return refused, ()
+        # まとめての比較も、打った文・質問を足す前の文が上限を超えたら送らない(ADR-0259 の追記 2026-12-09)。添付も数える
+        return _attachments_marked(attachment_plan, refused), ()
     prompt = with_extra_instruction(prompt, request.extra_instruction)
     if request.question is not None:
         prompt = with_question(prompt, request.question, _question_target_name(request, masker))
-    return _send(request, prompt, built, clock, spans), whole.sent
+    return _send(request, prompt, built, clock, spans, attachment_plan), whole.sent
 
 
 def _model_name(client) -> str | None:

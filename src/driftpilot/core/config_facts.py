@@ -251,7 +251,8 @@ def _masked_facts(facts: Sequence[Fact], masker: FactMasker, cache: dict[tuple[s
     kept: list[Fact] = []
     unsent = 0
     for fact in facts:
-        if _in_block(fact, masker, cache):
+        # 道すじ(辞書の鍵)に見えない文字があれば、値の側と同じく入れない(REQ-422)。名前は伏せた一覧の path・path_text に出るため
+        if masker.path_unseen(fact.path) or _in_block(fact, masker, cache):
             # 入れなかった値を 1 つずつ数える(リストの葉は要素の数。判定で要素を落としたときと同じ数え方)
             unsent += len(fact.value) if isinstance(fact.value, list) else 1
             continue

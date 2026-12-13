@@ -69,6 +69,7 @@ from driftpilot.core import (
     run_compare,
     wants_all,
     whole_candidates,
+    whole_sections,
 )
 from driftpilot.core import unpair as unpair_pair
 # 全体の答えを組に配る部品は core に置いた(一括比較の保存からも使う。REQ-240 §4)。今までどおりここからも読める
@@ -83,6 +84,10 @@ from driftpilot.llm_analyzer import (
     PromptNotApproved,  # noqa: F401 - 移す前と同じく screen_model.model からも読める
 )
 # 答えの読み取りは画面の側からはここ(と batch_model)を通して使う(gui の境界。REQ-204)
+from driftpilot.llm_analyzer.analyze import single_template_source, whole_template_source
+# 参考の添付(ADR-0276。REQ-411)。承認の照合に入れる SHA-256 の並びと、送り先に合わせた分け方
+from driftpilot.llm_analyzer.attachments import Attachment, digests as attachment_digests, plan_attachments
+from driftpilot.llm_analyzer.client import accepts_files
 from driftpilot.llm_analyzer.answer_format import format_answer, plain_answer
 # 人に渡す出力の伏せる判定(ADR-0156 決定2。AI に送るときと同じ判定の道)
 from driftpilot.llm_analyzer.redact import (  # noqa: F401 - RedactError は窓が読む
@@ -92,6 +97,7 @@ from driftpilot.llm_analyzer.redact import (  # noqa: F401 - RedactError は窓�
     redact_result,
     redact_text,
 )
+from driftpilot.llm_analyzer.prompt import DEFAULT_PROMPT_TEMPLATE, template_for
 from driftpilot.llm_constants import DEFAULT_MAX_PROMPT_CHARS
 from driftpilot.llm_settings import LlmSettings, SettingsError, current_premise, load_settings, premise_text_problem
 from driftpilot.llm_settings import build_request as build_llm_request
@@ -648,6 +654,8 @@ class OutcomeView:
     # 単純比較のタブの表の一番上に出す、選んでいる組の前と後の元の行(`sw-test1#show version`。{"before", "after"}。ADR-0251 決定1・REQ-380)。
     # 見せるためだけで、比べる文・違いの数には入れない。単純比較の結果が無い・両方とも無いときは None。片方だけ無いときはその側が None
     raw_prompt: dict[str, str | None] | None = None
+    # この見せ方を作った元の比較の結果(構造化比較の「一覧と詳細」の材料 build_structured_list の入力。REQ-409)。比べ方・表示には入れない
+    source: CompareOutcome | None = field(default=None, compare=False, repr=False)
 
 
 def answer_blocks(text: str | None) -> list[dict[str, Any]] | None:
@@ -1178,6 +1186,7 @@ def view_outcome(outcome: CompareOutcome) -> OutcomeView:
         raw_set_aside=raw_set_aside_text(outcome_raw_options(outcome)),
         open_tab=show_open_tab(outcome),
         raw_prompt=_raw_prompt(outcome),
+        source=outcome,
     )
 
 
@@ -1837,7 +1846,11 @@ def plan_llm(
     send = build_llm_request(settings, max_diffs=max_diffs, client_factory=client_factory, look_rules=look_rules)
     if send.client is None:
         return LlmPlan(first=send)
-    return LlmPlan(first=build_llm_request(settings, dry_run=True, max_diffs=max_diffs), send=send)
+    # 送らない 1 回目にも、送る 2 回目と同じ添付の送り先の形を入れる(確認と送るときで、添付の分け方をそろえる。ADR-0276 決定3)
+    first = replace(
+        build_llm_request(settings, dry_run=True, max_diffs=max_diffs), attachment_target=send.attachment_target
+    )
+    return LlmPlan(first=first, send=send)
 
 
 def with_instruction(plan: LlmPlan, text: str) -> LlmPlan:
@@ -1847,6 +1860,32 @@ def with_instruction(plan: LlmPlan, text: str) -> LlmPlan:
     """
     send = None if plan.send is None else replace(plan.send, extra_instruction=text)
     return LlmPlan(first=replace(plan.first, extra_instruction=text), send=send)
+
+
+def with_template(plan: LlmPlan, text: str) -> LlmPlan:
+    """選んでいるプロンプトの代わりに、この 1 回のプロンプトの文を、送らない1回目と送る2回目の両方に入れた計画(REQ-410 / ADR-0275)。
+
+    両方に同じ文を入れるので、送信前の確認の全文と、承認した内容の照合(approve)が一致する。
+    """
+    send = None if plan.send is None else replace(plan.send, prompt_template=text)
+    return LlmPlan(first=replace(plan.first, prompt_template=text), send=send)
+
+
+def analysis_template(outcome: CompareOutcome | MultiCompareOutcome, llm: LlmRequest) -> str:
+    """今の「定型の質問で解析」で AI に届く指示文のひな形(欄に入れる本文。REQ-410 / ADR-0275)。
+
+    使用中のプロンプトが利用者の作ったものならその本文。既定(本文なし)のときは「送ったら今と同じになる本文」にする:
+    show の構造化の比較を送るなら「状態の確認」、ほかは「要点と影響」(ADR-0146 決定6・ADR-0152 決定5)。
+    「show かどうか」は AI の解析と同じ関数(single_template_source・whole_template_source)で決める(窓の側に別の決め方を作らない)。
+    まとめての結果は、送る組(outcome.llm_chosen。無ければすべて)の本文に入る組で見る。
+    """
+    if isinstance(outcome, MultiCompareOutcome):
+        _positions, sections, unchanged = whole_sections(outcome, outcome.llm_chosen)
+        source = whole_template_source(llm, sections, unchanged)
+    else:
+        source = single_template_source(outcome.structured, outcome.show)
+    template = template_for(llm.prompt_template, source)
+    return DEFAULT_PROMPT_TEMPLATE if template is None else template
 
 
 def with_question(
@@ -1898,6 +1937,16 @@ def with_unmasked(plan: LlmPlan) -> LlmPlan:
     return LlmPlan(first=replace(plan.first, mask_secrets=False), send=send)
 
 
+def with_attachments(plan: LlmPlan, attachments: Sequence[Attachment]) -> LlmPlan:
+    """参考の添付(ADR-0276。REQ-411)を、送らない1回目と送る2回目の両方に入れた計画。
+
+    両方に入れるので、送信前の確認の全文(文字の添付を伏せずに入れた後)と、承認した内容の照合(approve)が一致する。添付が無ければ今と同じ。
+    """
+    items = tuple(attachments)
+    send = None if plan.send is None else replace(plan.send, attachments=items)
+    return LlmPlan(first=replace(plan.first, attachments=items), send=send)
+
+
 def wants_preview(plan: LlmPlan | None, outcome: CompareOutcome) -> bool:
     """1回目の結果からプレビューに進むか。送る内容があるときだけ(差分なし・送れる行なしでは送らない)。"""
     return plan is not None and plan.send is not None and outcome.llm is not None and outcome.llm.reason == "dry_run"
@@ -1924,17 +1973,40 @@ def preview_view(llm: LlmAnalysis) -> PreviewView:
     )
 
 
-def approve(plan: LlmPlan, preview: LlmAnalysis, edit: InstructionEdit | None = None) -> LlmRequest:
+def approve(
+    plan: LlmPlan,
+    preview: LlmAnalysis,
+    edit: InstructionEdit | None = None,
+    *,
+    attachments: Sequence[Attachment] | None = None,
+) -> LlmRequest:
     """プレビューで「送信する」を押したときの要求。承認した内容(preview.payload)以外は送らない。
 
     edit(送る前の確認で直した指示。REQ-266)があれば、承認する文は直した後の文(edit.text)で、core が組み立て直した差分と
     直した指示でつないだ文と1字でも違えば送らない。edit が無ければ今と同じ。
+    添付(ADR-0276 決定5。REQ-411)があるときは、確認で見せた、ファイルのままの添付の SHA-256 の並びも承認に入れる。
+    承認に入れる並びは、確認を作ったときの添付(with_attachments が送らない 1 回目 plan.first に入れた物)から作る。
+    attachments は「送る直前の今の添付の並び」で、送る要求の添付にだけ入れる(省くと plan.send の添付)。
+    そのため、確認の後に添付を足す・外す・中身を変えると、承認と合わず changed_after_approval で送らない。
+    添付が無いときは、今と同じ(承認するのは文だけ)。
     """
     if plan.send is None or plan.send.client is None or preview.payload is None:
         raise ValueError(SMODEL_TEXTS["no_plan_or_preview"])
+    request = plan.send
+    now = tuple(request.attachments if attachments is None else attachments)
+    shown = tuple(plan.first.attachments)  # 確認で見せた添付
+    approved_files: tuple[str, ...] | None = None
+    if shown or now:
+        # 送る添付の分け方は analyze と同じ関数(送り先の形と、接続が口を持つか)で決める。見せた添付が無くても、
+        # 今の添付があれば空の並びを承認に入れる(見せていない添付は照合で止まる)
+        files = plan_attachments(shown, request.attachment_target, accepts_files=accepts_files(request.client)).files
+        approved_files = attachment_digests(files)
+        request = replace(request, attachments=now)
+    text = preview.payload if edit is None else edit.text
+    approved = ApprovedPromptClient(request.client, text, approved_files)
     if edit is None:
-        return replace(plan.send, client=ApprovedPromptClient(plan.send.client, preview.payload))
-    return replace(plan.send, client=ApprovedPromptClient(plan.send.client, edit.text), instruction_edit=edit)
+        return replace(request, client=approved)
+    return replace(request, client=approved, instruction_edit=edit)
 
 
 # 前提のファイルを読めないときに送る要求に入れる、どの文も承認していない印(空の文は送る文にならない)
@@ -2975,16 +3047,22 @@ def opened_answer_index(records: Sequence[StoredRecord]) -> int | None:
 
 
 def resaved_lines(
-    records: Sequence[Mapping[str, Any]], whole: int | None, conversation: Conversation | None, saved_at: datetime
+    records: Sequence[Mapping[str, Any]],
+    whole: int | None,
+    conversation: Conversation | None,
+    saved_at: datetime,
+    *,
+    attachments_sent: bool = False,
 ) -> list[dict[str, Any]]:
     """開いた .jsonl を保存し直す行(REQ-242 §4)。どの行も同じ saved_at にし、conversation は全体の答えの行(whole)にだけ入れる。
 
     ほかの行の conversation は開いたときのまま(saved_at だけを替える)。元の dict は変えない。
+    attachments_sent は全体の答えの行にだけ渡す(開いた後の続けての質問でファイルのままの添付を渡した印。REQ-423)。
     """
     lines = []
     for k, record in enumerate(records):
         if k == whole:
-            lines.append(resaved_record(record, conversation, saved_at))
+            lines.append(resaved_record(record, conversation, saved_at, attachments_sent=attachments_sent))
         else:
             # 全体の答えの行でない行は saved_at だけを替える(ほかは1文字も変えない)
             copied = copy.deepcopy(dict(record))
@@ -3116,6 +3194,9 @@ def pair_report(
     名前は判定に通す(空はそのまま)。区間の行が取れないのに差分があれば RedactError(出力は失敗にする)。
     first_request は最初の依頼の文(ADR-0179 決定1)。答えがあるときだけ持つ(追加の質問の文と同じく、送る前に確かめた文)。
     masked が偽(ADR-0257)なら、名前・差分の行・単純比較の設定の式を判定に通さず画面と同じ値で出す(RedactError は起きない)。
+    masked が真で、AI の解析が秘密語を伏せずに送ったもの(llm.mask_secrets が偽)なら、答え・最初の依頼・やり取りを入れず、
+    answer_withheld を真にする(ADR-0281 決定3)。伏せて送ったが、伏せていない添付を付けて送った解析(llm.attachments_sent が真。
+    ADR-0276 の追記 2026-12-12・REQ-423)も同じに入れず、withheld_by_attachments を真にする(秘密語を伏せずに送ったほうが先)。
     """
     shown_name = (redact_text(name, words) if masked else name) if name else ""
     status = STATUS_LABEL[outcome.status]
@@ -3154,6 +3235,12 @@ def pair_report(
         redacted = plain_result(structured=outcome.structured, raw=outcome.raw, show=outcome.show, raw_rows=table)
     llm = outcome.llm
     answer = llm.answer if llm is not None and llm.status == "done" and isinstance(llm.answer, str) else None
+    # 伏せる出力では、秘密語を伏せずに送った解析の答え・最初の依頼・やり取りを入れない(ADR-0281 決定3。やり取りは最初の解析の印に従う)
+    by_words = llm is not None and not llm.mask_secrets
+    by_attachments = llm is not None and llm.mask_secrets and llm.attachments_sent
+    withheld = masked and answer is not None and (by_words or by_attachments)
+    if withheld:
+        answer = None
     return ReportPair(
         shown_name,
         status,
@@ -3172,7 +3259,40 @@ def pair_report(
         status_key=outcome.status,
         raw_rules=_raw_report_rules(outcome, words, masked=masked),
         raw_compared=outcome.raw is not None or (outcome.show is not None and outcome.show.raw is not None),
+        answer_withheld=withheld,
+        withheld_by_attachments=withheld and not by_words,
     )
+
+
+def attachments_sent_outcome(outcome: CompareOutcome) -> CompareOutcome:
+    """続けての質問でファイルのままの添付を渡した会話の、1 組の結果。解析に伏せていない添付の印(attachments_sent)を付ける(REQ-423 §3 の 2)。
+
+    解析が無い結果はそのまま。印は真偽だけ。
+    """
+    if outcome.llm is None or outcome.llm.attachments_sent:
+        return outcome
+    return replace(outcome, llm=replace(outcome.llm, attachments_sent=True))
+
+
+def attachments_sent_multi(outcome: MultiCompareOutcome, held: int | None) -> MultiCompareOutcome:
+    """続けての質問でファイルのままの添付を渡した会話の、まとめての結果。やり取りを付ける組の解析に印を付ける(REQ-423 §3 の 2)。
+
+    やり取りを付ける組は report_plan と同じ選び方: 全体の答えの組(whole_holder。全体の解析 outcome.llm が答えになる)、
+    無ければ held(組を選んで聞いた答えの組。その組の outcome.llm)。どちらも無ければそのまま。
+    """
+    if whole_holder(outcome) is not None:
+        if outcome.llm is None or outcome.llm.attachments_sent:
+            return outcome
+        return replace(outcome, llm=replace(outcome.llm, attachments_sent=True))
+    if held is None or not 0 <= held < len(outcome.pairs):
+        return outcome
+    pair = outcome.pairs[held]
+    marked = attachments_sent_outcome(pair.outcome)
+    if marked is pair.outcome:
+        return outcome
+    pairs = list(outcome.pairs)
+    pairs[held] = replace(pair, outcome=marked)
+    return replace(outcome, pairs=pairs)
 
 
 def _raw_report_rules(outcome: CompareOutcome, words: Sequence[str], *, masked: bool = True) -> ReportRawRules | None:

@@ -282,6 +282,12 @@ def _payload(outcome: CompareOutcome) -> dict[str, Any]:
         payload["error"] = _error_json(outcome)
     # LLM 解析の注釈は常に最後に置く(比較まで進まなかった結果では null)
     payload["llm"] = _plain(outcome.llm)
+    if isinstance(payload["llm"], dict) and payload["llm"].get("mask_secrets") is True:
+        # 伏せて送った印(REQ-418)は保存と同じく偽のときだけ書く(CLI は常に伏せて送るので、出力は今と 1 文字も変えない)
+        del payload["llm"]["mask_secrets"]
+    if isinstance(payload["llm"], dict) and payload["llm"].get("attachments_sent") is False:
+        # 伏せていない添付の印(REQ-423)も偽のときは書かない(CLI は添付を付けないので、出力は今と 1 文字も変えない)
+        del payload["llm"]["attachments_sent"]
     return payload
 
 

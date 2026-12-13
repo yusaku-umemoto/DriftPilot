@@ -21,7 +21,8 @@ from typing import TYPE_CHECKING
 from driftpilot import i18n
 from driftpilot.config_parser import FlatNode, FlatTree, InterpretedLines, parse_config_traced
 from driftpilot.config_parser.fortinet_tree import PLATFORM as FORTINET
-from driftpilot.config_parser.platforms import config_patterns
+from driftpilot.config_parser.gaia import scope_side_not_plain
+from driftpilot.config_parser.platforms import FLAT_PLATFORMS, config_patterns
 from driftpilot.coverage_report.fold import FOLD_VERSION, fold_line, scope_label
 from driftpilot.coverage_report.fortinet_dedicated import block_name, is_default_table, is_generic
 from driftpilot.segmentation import classify_exposure
@@ -250,6 +251,12 @@ def _default_masker() -> "Masker":
 _NUMBERED_SECRET = re.compile(r"<secret:\d+>")
 
 
+def _reads_by_scope_table(platform: str | None) -> bool:
+    """行頭スコープ表で読む機種(FLAT_PLATFORMS の scopes が空でないもの)か。"""
+    flat = FLAT_PLATFORMS.get(platform) if platform is not None else None
+    return flat is not None and bool(flat.scopes)
+
+
 @lru_cache(maxsize=8192)
 def unresolved_shape(text: str, ancestors: tuple[str, ...] = (), platform: str | None = None) -> str:
     """未解釈の行(か範囲の行)の形。AI に送る道と同じ既定の伏せる表で、祖先の行(外側から順)といっしょに判定してから畳む(ADR-0205)。
@@ -262,6 +269,10 @@ def unresolved_shape(text: str, ancestors: tuple[str, ...] = (), platform: str |
     """
     from driftpilot.llm_analyzer.masking import scope_label as unsent_scope_label
 
+    if ancestors and _reads_by_scope_table(platform) and scope_side_not_plain(_default_masker(), ancestors):
+        # 行頭スコープ表で読む機種(checkpoint_gaia・fujitsu_sir)で、秘密を示す語がスコープの名前の側にあるとき(`snmp`・`expert-password-hash`)は、
+        # 残りのどの語が値か分からないので、残りを形に出さない(AI に送る道の「送らなかった行の形」と同じ。ADR-0234 の追記の二重の判定)
+        return UNSENT_SHAPE
     judged = _default_masker().judge_alone(text, ancestors)
     if judged.decision == "unsent":
         if judged.shape is None:

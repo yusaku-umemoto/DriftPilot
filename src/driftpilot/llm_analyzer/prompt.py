@@ -519,6 +519,42 @@ def with_after_text(prompt: str, text: "AfterText") -> str:
     return f"{prompt}{separator}{after_text_section(text)}"
 
 
+# 文字の添付の節(ADR-0276 決定4。REQ-411)。全文の節の後ろ・前提の前に、空行1つを挟んで足す(まとめての比較は WHOLE_RULES の後ろ)。
+# 中身は伏せずに送る行(ADR-0276 の追記 2026-12-12)。見えない文字の行・PEM の塊は送らず、除いた行があれば見出しに行数を添える
+ATTACHMENT_FOOTER = i18n.choose("=== 添付ここまで ===", "=== End of attachment ===")
+_ATTACHMENT_HEADER = i18n.choose("=== 添付: {name} ===", "=== Attachment: {name} ===")
+_ATTACHMENT_HEADER_OMITTED = i18n.choose(
+    "=== 添付: {name}（送れない {omitted} 行は除いています）===",
+    "=== Attachment: {name} ({omitted} lines that cannot be sent are excluded) ===",
+)
+
+
+def text_attachment_section(name: str, text: "AfterText") -> str:
+    """文字の添付 1 つの節(見出し・行・終わりの行)。name はそのまま出す名前(見えない文字の名前だけ省略の文)、行は伏せずに送る文。
+
+    区切りや見出しと同じ形の行だけ、頭に NEUTRAL_MARK を付ける(neutralize_separators)。
+    """
+    head = (
+        _ATTACHMENT_HEADER_OMITTED.format(name=name, omitted=text.omitted)
+        if text.omitted
+        else _ATTACHMENT_HEADER.format(name=name)
+    )
+    return "\n".join([head, neutralize_separators(text.body), ATTACHMENT_FOOTER])
+
+
+def text_attachments_section(items: "Sequence[tuple[str, AfterText]]") -> str:
+    """文字の添付(名前, 伏せずに送る行)の並びの節。節の間は空行 1 つ。"""
+    return "\n\n".join(text_attachment_section(name, text) for name, text in items)
+
+
+def with_text_attachments(prompt: str, items: "Sequence[tuple[str, AfterText]]") -> str:
+    """指示文の後ろに、空行1つを挟んで文字の添付の節を足した文。items が空なら prompt のまま。"""
+    if not items:
+        return prompt
+    separator = "\n" if prompt.endswith("\n") else "\n\n"
+    return f"{prompt}{separator}{text_attachments_section(items)}"
+
+
 def build_prompt(
     *,
     source: LlmSource,

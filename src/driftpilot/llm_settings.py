@@ -1083,7 +1083,8 @@ def build_request(
         "premise": settings.premise,
     }
     if dry_run:
-        return LlmRequest(dry_run=True, **common)
+        # 添付の送り先の形も入れる(送らない確認の 1 回目が、送る 2 回目と同じ添付の分け方になる。ADR-0276 決定3)
+        return LlmRequest(dry_run=True, attachment_target=settings.api_format, **common)
     cli = is_cli(settings.api_format)
     if settings.model is None and not cli:
         # CLI の形式はモデルが無くても送る(--model を付けず、CLI の既定のモデル)
@@ -1094,6 +1095,8 @@ def build_request(
         # 接続先の <リソース名> などが書き換えられていない。送らず、比較は完走する(画面にも CLI にも同じに効く)
         return LlmRequest(unavailable="placeholder_base_url", **common)
     add_look_rules = client_factory is None and look_rules
+    # 添付の送り先の形は、既定の作り方のときだけ入れる(client_factory を渡したとき=外の実装・テストの偽物は None=文字の添付だけ)
+    attachment_target = settings.api_format if client_factory is None else None
     if client_factory is None:
         client_factory = _default_factory(
             settings.api_format,
@@ -1111,7 +1114,7 @@ def build_request(
         return LlmRequest(unavailable="cli_not_found" if cli else "client_unavailable", **common)
     if add_look_rules:
         client = LookRulesClient(client)
-    return LlmRequest(client=client, **common)
+    return LlmRequest(client=client, attachment_target=attachment_target, **common)
 
 
 def premise_problem(settings: LlmSettings) -> str | None:

@@ -541,6 +541,20 @@ def first_not_plain(masker: Any, text: str, ancestors: Sequence[str]) -> Any:
     return None if joined.decision == "plain" else joined
 
 
+def scope_side_not_plain(masker: Any, ancestors: Sequence[str]) -> bool:
+    """スコープの名前(外側から順に空白 1 つでつないだ 1 行)だけを祖先なしで判定して、「そのまま送る」(plain)でなければ真。
+
+    秘密を示す語がスコープの名前の側にある(`snmp`・`expert-password-hash` など)とき、残りの部分のどの語が値かは分からない
+    (`usm user … auth-pass-phrase <値> authentication-protocol …` は、残りだけを見ると値より後ろの語で切れた形になり、値が形に残る。
+    `set expert-password-hash <値>` は残りが値そのもの)。このときは、残りの部分を「送らなかった行の形」や被覆率のレポートの形に出さない
+    (呼ぶ側が場所だけの形にする)。祖先が無ければ偽。判定は使い捨ての記号表(judge_alone)で行う。
+    """
+    if not ancestors:
+        return False
+    names = [a.strip() for a in ancestors]
+    return masker.judge_alone(joined_line(names[:-1], names[-1]), ()).decision != "plain"
+
+
 def _judge_function() -> Any:
     """送らない行の判定(テキスト・祖先 → 入れてよいか)。判定器は 1 つだけ作る。"""
     # llm_analyzer.masking は config_parser を読み込むため、輪を避けて呼ぶときに読む(junos._judge_function と同じ)

@@ -42,6 +42,7 @@ from driftpilot.llm_analyzer.payload import (
     _value_path,
     _name_in_block,
     secret_value_texts,
+    unseen_target,
 )
 from driftpilot.diff_engine.secret_values import CATEGORY as SECRET_VALUES
 
@@ -165,6 +166,8 @@ def _structured_row(
         line = str(masked).strip()
         before, after = (line, "") if op == "removed" else ("", line)
         return RedactedDiff(op, category, "", _PARENT_JOIN.join(shown), before, after, False)
+    if unseen_target(diff, rec):  # 対象の名前・項目に見えない文字があれば出さない(AI に送るときと同じ。REQ-422)
+        return _omitted_diff(op, category)
     if category == SECRET_VALUES:
         # 伏せる値だけが変わった行(ADR-0269)。AI に送るときと同じ判定で、同じ値は同じ記号、違う値は違う記号になる
         shown, masked_before, masked_after = secret_value_texts(diff, masker, sides, rec)

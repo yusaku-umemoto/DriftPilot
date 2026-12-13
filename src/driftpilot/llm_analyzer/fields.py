@@ -209,6 +209,19 @@ LINE_PREFIXES: dict[str, str] = {
     "interfaces.*.poe": "power inline ",
 }
 
+# 総称のパス → 頭の語を外して持つ項目の、外した語の候補(2026-12-11 の安全点検)。LINE_PREFIXES と違い、送る文は変えない。
+# 値をそのまま 1 行として判定した結果が「そのまま送る」のときに、候補の語を前に付けた行でも判定し、送れない・伏せる行なら送らない。
+# 行の頭の形(GATE_HEADS)と形の一覧(UNSENT_FORMS)は行の頭から当てるため、頭の語を外した値には当たらない
+# (例: `bfd authentication keyed-sha1 key-id 1 hex-key <値>` は bfd に `authentication … hex-key <値>` で入る)
+LINE_HEAD_CHECKS: dict[str, tuple[str, ...]] = {
+    "interfaces.*.bfd[]": ("bfd ",),
+    "bfd.options[]": ("bfd ",),
+    "interfaces.*.hsrp[]": ("standby ",),
+    "interfaces.*.ospf[]": ("ip ospf ", "ipv6 ospf "),
+    "interfaces.*.isis[]": ("isis ",),
+    "interfaces.*.tunnel[]": ("tunnel ",),
+}
+
 UNMASKED_FIELDS: dict[str, str] = {
     "global.users.*.secret_type": "暗号化の型の番号(5 / 8 / 9 など)で、値ではない",
     "global.users.*.privilege": "特権レベルの番号(0〜15)",
@@ -355,6 +368,11 @@ def line_ancestors(path: str) -> tuple[str, ...] | None:
     if path.startswith(("vendor_specific.", "static_routes.*.vendor_specific.")):
         return ()
     return None
+
+
+def line_head_checks(path: str) -> tuple[str, ...]:
+    """頭の語を外して持つ項目の、外した語の候補(LINE_HEAD_CHECKS)。無ければ空。"""
+    return LINE_HEAD_CHECKS.get(path, ())
 
 
 def line_prefix(path: str) -> str:

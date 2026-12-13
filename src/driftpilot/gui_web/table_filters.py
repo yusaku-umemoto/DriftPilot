@@ -11,7 +11,7 @@ compare_api.py の CompareApi から、値と処理を出したもの。利用�
 """
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from driftpilot.gui_web.call_errors import BadRequest
@@ -90,7 +90,8 @@ class TableFilters:
         # 構造化比較の表で隠している「同じ変更」(REQ-389 / ADR-0255)。隠した鍵の集まりと、だけ表示の鍵(隠すとだけ表示は同時に持たない)。
         # メモリだけに持ち、設定・ui-state.json・保存・報告書・出力には書かない。新しい結果・クリアで消える(窓が作り直す)
         self._same_hidden: frozenset[SameKey] = frozenset()
-        self._same_only: SameKey | None = None
+        # だけ表示で残す鍵の集まり(表の右クリックは鍵 1 つの集まり。一覧と詳細の 1 件は、その件の行の鍵の集まり。REQ-409)。None は「だけ表示」でない
+        self._same_only: frozenset[SameKey] | None = None
         # 結果の表の列の絞り込み(REQ-391 / ADR-0256)。構造化比較は列の鍵 → 選んだ表示の文字の集まり(絞っていない列は入れない。
         # カテゴリのチップもカテゴリの列の絞り込み)、単純比較は印の列で選んだ値の鍵の集まり(絞っていなければ None)。
         # メモリだけに持ち、設定・ui-state.json・保存・報告書・出力には書かない。新しい結果・クリアで消える
@@ -186,7 +187,26 @@ class TableFilters:
         target = self._same_target(view, index)
         if target is not None and self._same_only is None:
             self._same_hidden = frozenset()
-            self._same_only = target[0]
+            self._same_only = frozenset({target[0]})
+
+    def same_hidden_set(self, view: OutcomeView | None) -> frozenset[int]:
+        """同じ変更で隠している構造化比較の行の番号(隠していなければ空)。一覧と詳細が、隠れた件を決めるのに使う(REQ-409)。"""
+        return frozenset(self._same_skip(view) or ())
+
+    def same_only_active(self) -> bool:
+        """「同じ変更だけ表示」をしているか。"""
+        return self._same_only is not None
+
+    def hide_keys(self, keys: Collection[SameKey]) -> None:
+        """鍵の集まりを、隠す鍵に足す(だけ表示の間・集まりが空のときは何もしない。一覧と詳細の 1 件の「同じ変更を隠す」。REQ-409)。"""
+        if keys and self._same_only is None:
+            self._same_hidden = self._same_hidden | frozenset(keys)
+
+    def only_keys(self, keys: Collection[SameKey]) -> None:
+        """隠す鍵を空にして、鍵の集まりだけを残す(だけ表示の間・集まりが空のときは何もしない。一覧と詳細の 1 件の「同じ変更だけ表示」。REQ-409)。"""
+        if keys and self._same_only is None:
+            self._same_hidden = frozenset()
+            self._same_only = frozenset(keys)
 
     # --- 結果の表の列の絞り込み(REQ-391 / ADR-0256) ---
 

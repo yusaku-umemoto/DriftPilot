@@ -6,7 +6,8 @@
 - 引用符は `"` だけ。`\\"` では閉じない。引用符の中の `;`・`{`・`}`・`#`・`[`・`]`・`/*` は区切りにしない。行の終わりまでに閉じなければ止める
 - 最初の空白でない字が `#` の行(`##` も `#` 1 つも)は木に入れない。引用符の外で、行頭か空白の後ろにある
   `#` から行末までは落とす(`ge-0/0/0#1` のような語の中の `#` は落とさない)
-- 注釈 `/* … */`(引用符の外。複数行も可)は木に入れない。閉じなければ止める
+- 注釈 `/* … */`(引用符の外。複数行も可)は木に入れない。閉じなければ止める。注釈の始まり `/*` は、行頭か空白の後ろにあるときだけ
+  (`#` と同じ。`member ge-*/*/*;`・`xe-0/0/* {` のような語の中の `/*` は注釈ではなく語の字)
 - 掃除して空になった行は飛ばす。`replace:`・`protect:` だけの行は木に入れない(次の行の頭に付く印として外す)
 - 行頭の `replace: `・`protect: ` は外す。`inactive: `・`delete: `・`insert ` は外さない(読むかどうかは写しの側が決める)
 - 画面の印の行(`{master:0}`・`{backup:1}` などと、設定モードの `[edit]`・`[edit …]`)は木に入れない。行頭のページャーの印
@@ -20,6 +21,9 @@
 - 行の途中に引用符の外の `{`・`}`・`;` がある行(1 行に 2 つ以上の文)は止める
 - `[ a b ]` を含む葉は、前の語と各要素の組にした葉に展開する(要素の昇順。行番号は元の行)。`[` は語の頭のときだけ開き、`]` は開いたリストの語の終わりの
   ときだけ閉じ。語の中の `a[1]` はリストではなく語のまま(PAN-OS の set・XML と同じ文にする。2026-12-09)
+- `[` を開いたまま終わる行(`{`・`;` で終わらず、`[` が `]` より 1 つ多い行)は、`]` で閉じる行まで、後ろの行を空白 1 つでつないで 1 つの文として読む
+  (画面の幅で折り返した `export [ A B` / `C D ];` と、要素を 1 行ずつ書いた `source-address [` / `A` / `]` の形。行番号は `[` の行)。
+  つなぐ行に引用符の外の `{`・`}`・`;`・`[` があれば(閉じの行の終わりの `;` を除く)つながずに止める。MAX_LIST_LINES 行までに閉じなければ止める
 
 組んだ木は B型・D型と同じ FlatTree / FlatNode。見出しも葉も scope_id は使わない。
 形が崩れていれば BraceStructureError で止める。推測で閉じない(切り詰められたログを黙って読まない)。
@@ -38,7 +42,7 @@ from driftpilot import i18n
 from driftpilot.config_parser.flat_tree import DuplicateLine, FlatNode, FlatTree
 
 # 組み立ての規則の版。規則を変えたら上げる
-TREE_VERSION = "brace-tree-v3"
+TREE_VERSION = "brace-tree-v4"
 
 _QUOTE = '"'
 _REPLACE = "replace: "
@@ -57,6 +61,8 @@ _SCREEN_MARK = re.compile(
 _PAGER = re.compile(r"^\s*-{2,}\(more(?: [0-9]{1,3}%)?\)-{2,}[\s\x08]*")
 # 見出しの入れ子の深さの上限。超えたら BraceStructureError("deep")(下流の再帰で RecursionError を出さないため)
 MAX_DEPTH = 200
+# 複数行の `[ … ]` でつなぐ後ろの行の上限。超えたら BraceStructureError("list")(閉じていない `[` でファイルの終わりまで読まないため)
+MAX_LIST_LINES = 500
 
 
 class BraceStructureError(ValueError):
@@ -147,7 +153,7 @@ def _clean_lines(text: str, multiline: Callable[[str], str] | None = None) -> li
                 quoted = True
                 out.append(ch)
                 index += 1
-            elif raw.startswith("/*", index):
+            elif raw.startswith("/*", index) and (not out or out[-1].isspace()):
                 in_comment = True
                 comment_line = line_no
                 out.append(" ")
@@ -296,6 +302,30 @@ def _leaf_texts(
     return [f"{head} {element}" for element in sorted(elements)]
 
 
+def _count(delims: list[tuple[int, str]], mark: str) -> int:
+    return sum(1 for _, ch in delims if ch == mark)
+
+
+def _join_list(lines: list[tuple[int, str]], index: int, line: str) -> tuple[str, int] | None:
+    """`[` を開いたまま終わった行に、`]` で閉じる行までをつなぐ。(つないだ行, 次に読む位置)を返す。つなげなければ None。
+
+    つなぐ行は、引用符の外に `{`・`}`・`[` を持たず、`;` は閉じの行の終わりにだけあってよい。
+    """
+    joined = line
+    for position in range(index, min(len(lines), index + MAX_LIST_LINES)):
+        part = lines[position][1]
+        body = part[:-1] if part.endswith(";") else part
+        if any(ch in "{};[" for _, ch in _outside(body)):
+            return None
+        joined = f"{joined} {part}"
+        delims = _outside(joined)
+        if _count(delims, "[") == _count(delims, "]"):
+            return joined, position + 1
+        if part.endswith(";"):
+            return None
+    return None
+
+
 def build_brace_tree(text: str, platform: str, *, multiline: Callable[[str], str] | None = None) -> FlatTree:
     """`{ }` の形の config(1区間)を、`{ }` の対で木にする。空行は飛ばす。字下げは見ない。
 
@@ -312,8 +342,15 @@ def build_brace_tree(text: str, platform: str, *, multiline: Callable[[str], str
         line_no, line = lines[index]
         index += 1
         delims = _outside(line)
-        if sum(1 for _, ch in delims if ch == "[") != sum(1 for _, ch in delims if ch == "]"):
-            raise BraceStructureError("list", line_no)
+        if _count(delims, "[") != _count(delims, "]"):
+            # `[` を開いたまま終わった行は、`]` で閉じる行までをつないで 1 つの文にする(折り返し・要素を 1 行ずつ書いた形)
+            joined = None
+            if _count(delims, "[") == _count(delims, "]") + 1 and not line.endswith(("{", ";", "}")):
+                joined = _join_list(lines, index, line)
+            if joined is None:
+                raise BraceStructureError("list", line_no)
+            line, index = joined
+            delims = _outside(line)
         parent = stack[-1][0] if stack else None
         container = parent if parent is not None else tree
         key_base = id(container)
