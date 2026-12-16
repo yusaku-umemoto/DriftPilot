@@ -17,7 +17,12 @@ from driftpilot.config_parser.tree import duplicate_path
 from driftpilot.diff_engine.compare import compare
 from driftpilot.diff_engine.normalization import NormalizationRule, builtin_rules, load_rules
 from driftpilot.diff_engine.raw import RawCompareResult, compare_raw
-from driftpilot.diff_engine.safety import changed_tree_lines, check_empty_categories, check_tree_mismatch
+from driftpilot.diff_engine.safety import (
+    changed_tree_lines,
+    check_empty_categories,
+    check_tree_mismatch,
+    tree_unified_diff,
+)
 from driftpilot.diff_engine.secret_values import secret_value_diffs
 from driftpilot.diff_engine.show import ShowCompareResult, compare_show
 from driftpilot.diff_engine.types import CompareResult, Diff, DuplicateLineError, SafetyWarning, Side
@@ -53,8 +58,11 @@ def compare_configs(before_text: str, after_text: str, platform: str | None = No
     aligned_before, aligned_after, before_renames, after_renames = align_interface_names(before_ir, after_ir, platform)
     diffs = compare(aligned_before, aligned_after)
     tree_diffs = compare(before_ir, after_ir) if before_renames or after_renames else diffs
+    # 木の差分とその変わった行は、ここで 1 回だけ作り、伏せる値の差分と安全網3の両方に渡す(同じ2本の木で同じ結果になるため)
+    tree_diff = tree_unified_diff(before_tree, after_tree)
+    changed = changed_tree_lines(before_tree, after_tree, tree_diff=tree_diff)
     # 伏せる値だけが変わった行(IR は値を持たない)も差分にする(ADR-0269)。木の差分との突き合わせでも説明できる行にする
-    secrets = secret_value_diffs(changed_tree_lines(before_tree, after_tree), diffs)
+    secrets = secret_value_diffs(changed, diffs)
     if secrets:
         diffs, tree_diffs = [*diffs, *secrets], [*tree_diffs, *secrets]
     warnings = [
@@ -68,7 +76,7 @@ def compare_configs(before_text: str, after_text: str, platform: str | None = No
         *_conflict_warnings(after_text, platform, "after"),
         *check_empty_categories(before_tree, before_ir, "before"),
         *check_empty_categories(after_tree, after_ir, "after"),
-        *check_tree_mismatch(before_tree, after_tree, tree_diffs),
+        *check_tree_mismatch(before_tree, after_tree, tree_diffs, tree_diff=tree_diff, changed=changed),
     ]
     return CompareResult(
         diffs=diffs,

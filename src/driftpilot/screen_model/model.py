@@ -8,13 +8,14 @@
 import copy
 import hashlib
 import json
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import driftpilot.inline_marks as inline_marks
 from driftpilot.batch_io import (
@@ -26,32 +27,25 @@ from driftpilot.batch_io import (
     write_records,
 )
 from driftpilot.core import (
-    AUTO_PLATFORM,
-    CONFIG_PLATFORMS,
     DEFAULT_MAX_TOTAL_DIFFS,
     DEFAULT_RAW_OPTIONS,
     MAX_PATTERNS,
     RAW_CONTEXT_DEFAULT,
     RAW_CONTEXT_MAX,
-    STAGES,
-    SHOW_OUTSIDE_TABLE_REASONS,
     CompareCancelled,
     CompareOutcome,
     CompareRequest,
-    config_platform_used,
     Conversation,
     MultiCompareOutcome,
     MultiStatus,
     PairResult,
     RawOptionProblem,
     RawOptions,
-    RawOptionsRecord,
     Replacement,
     SideInput,
     SideSelection,
     Unpaired,
     analyze_all,
-    analyze_compared,
     NO_DISABLED,
     RawDisabled,
     check_raw_options,
@@ -66,12 +60,15 @@ from driftpilot.core import (
     pair_by_hand,
     restore_excluded,
     partner_candidates,
-    run_compare,
     wants_all,
     whole_candidates,
     whole_sections,
 )
+if TYPE_CHECKING:
+    from driftpilot.core import RawOptionsRecord
 from driftpilot.core import unpair as unpair_pair
+from driftpilot.core.batch import run_compare
+from driftpilot.platform_names import AUTO_PLATFORM, CONFIG_PLATFORMS
 # 全体の答えを組に配る部品は core に置いた(一括比較の保存からも使う。REQ-240 §4)。今までどおりここからも読める
 from driftpilot.core import IN_WHOLE, whole_holder, whole_pair_results  # noqa: F401
 # ApprovedPromptClient / PromptNotApproved は一括比較と共有するため llm_analyzer に移した(ここからも読める。REQ-27)
@@ -84,7 +81,6 @@ from driftpilot.llm_analyzer import (
     PromptNotApproved,  # noqa: F401 - 移す前と同じく screen_model.model からも読める
 )
 # 答えの読み取りは画面の側からはここ(と batch_model)を通して使う(gui の境界。REQ-204)
-from driftpilot.llm_analyzer.analyze import single_template_source, whole_template_source
 # 参考の添付(ADR-0276。REQ-411)。承認の照合に入れる SHA-256 の並びと、送り先に合わせた分け方
 from driftpilot.llm_analyzer.attachments import Attachment, digests as attachment_digests, plan_attachments
 from driftpilot.llm_analyzer.client import accepts_files
@@ -97,9 +93,10 @@ from driftpilot.llm_analyzer.redact import (  # noqa: F401 - RedactError は窓�
     redact_result,
     redact_text,
 )
+from driftpilot.llm_analyzer.follow_up import check_question
 from driftpilot.llm_analyzer.prompt import DEFAULT_PROMPT_TEMPLATE, template_for
 from driftpilot.llm_constants import DEFAULT_MAX_PROMPT_CHARS
-from driftpilot.llm_settings import LlmSettings, SettingsError, current_premise, load_settings, premise_text_problem
+from driftpilot.llm_settings import LlmSettings, SettingsError, current_premise, load_settings
 from driftpilot.llm_settings import build_request as build_llm_request
 from driftpilot.messages import (
     SMODEL_TEXTS,
@@ -242,7 +239,7 @@ from driftpilot.report_output import (
     render_html,
     render_pairs_csv,
 )
-from driftpilot.segmentation.input_forms import InputDecodeError, InputNote, normalize_text, read_config_input
+from driftpilot.segmentation.input_forms import InputDecodeError, InputNote, normalize_input, normalize_text
 from driftpilot.storage import (
     JOB_KEY,
     PAIRED_BY_HAND_KEY,
@@ -314,6 +311,7 @@ def progress_percent(stage: str | PairProgress, *, with_llm: bool = False) -> in
     done・並びに無い工程・知らない工程は None(「直前の値のまま」の意味。100% にはしない)。
     まとめての比較(PairProgress): (index − 1) ÷ total × 100 を切り捨てる。
     """
+    from driftpilot.core import STAGES
     if isinstance(stage, PairProgress):
         if stage.total <= 0:
             return None
@@ -356,16 +354,44 @@ class SideSource:
         return len(self.text.splitlines())
 
 
+# 前に読んだファイルの、バイト列と読んだ結果(絶対パスごと)。比較の窓は比べるたびにファイルを読み直す(ADR-0261)ので、
+# バイト列が前と同じなら、形を戻す処理(normalize_input)をやり直さずに前の SideSource をそのまま返す。
+# - 結果は (絶対パス, バイト列) だけで決まる: normalize_input はバイト列のほかに何も読まない(設定・環境・言語を見ない)。
+#   表示名とパスは絶対パスから作る。読めない誤りは覚えない(毎回作る)
+# - SideSource は凍った値(中は文字とタプル)で、使う側は書き換えないので、同じ物を返してよい
+# - 持つのは比較の窓の両側の分(_READ_MEMO_SIZE 個)まで。新しく読んだら、いちばん前に使った物から捨てる
+#   (ファイルを選び直すと、前のファイルの分は次に読んだときに押し出される)。窓とワーカーのスレッドから呼ぶのでロックの中で触る
+_READ_MEMO_SIZE = 2
+_read_memo: OrderedDict[Path, tuple[bytes, SideSource]] = OrderedDict()
+_read_memo_lock = threading.Lock()
+
+
 def read_file(path: str | Path) -> SideSource:
-    """CLI と同じ入口で読む(ADR-0138 決定1)。表示名はパスの文字列(CLI と同じく、選んだパスをそのまま名前にする)。"""
+    """CLI と同じ入口で読む(ADR-0138 決定1)。表示名はパスの文字列(CLI と同じく、選んだパスをそのまま名前にする)。
+
+    ファイルは毎回読む。中身(バイト列)が前に読んだときと同じなら、前に返した SideSource をそのまま返す(_read_memo)。
+    """
     p = Path(path).absolute()
     try:
-        read = read_config_input(p)
-    except InputDecodeError as exc:
-        raise InputReadError(unreadable_utf8(p, exc.hints)) from exc
+        data = p.read_bytes()  # CLI の read_config_input と同じ読み方(バイト列で読んでから形を戻す)
     except OSError as exc:
         raise InputReadError(unreadable(p, exc)) from exc
-    return SideSource(text=read.text, name=str(p), path=p, notes=read.notes)
+    with _read_memo_lock:
+        known = _read_memo.get(p)
+        if known is not None and known[0] == data:
+            _read_memo.move_to_end(p)
+            return known[1]
+    try:
+        read = normalize_input(data)
+    except InputDecodeError as exc:
+        raise InputReadError(unreadable_utf8(p, exc.hints)) from exc
+    source = SideSource(text=read.text, name=str(p), path=p, notes=read.notes)
+    with _read_memo_lock:
+        _read_memo[p] = (data, source)
+        _read_memo.move_to_end(p)
+        while len(_read_memo) > _READ_MEMO_SIZE:
+            _read_memo.popitem(last=False)
+    return source
 
 
 def pasted(text: str, side: Side) -> SideSource:
@@ -735,6 +761,7 @@ def _structured_rows(outcome: CompareOutcome) -> list[StructuredRow]:
 
 def _outside_table(outcome: CompareOutcome) -> bool:
     """show を単純比較で出した理由が「表に出ない行が変わった」か。理由の文は比べたときの言語で入るので、日英どちらの文も見る(ADR-0200)。"""
+    from driftpilot.core import SHOW_OUTSIDE_TABLE_REASONS
     show = outcome.show
     return (
         show is not None
@@ -1879,6 +1906,7 @@ def analysis_template(outcome: CompareOutcome | MultiCompareOutcome, llm: LlmReq
     「show かどうか」は AI の解析と同じ関数(single_template_source・whole_template_source)で決める(窓の側に別の決め方を作らない)。
     まとめての結果は、送る組(outcome.llm_chosen。無ければすべて)の本文に入る組で見る。
     """
+    from driftpilot.llm_analyzer.analyze import single_template_source, whole_template_source
     if isinstance(outcome, MultiCompareOutcome):
         _positions, sections, unchanged = whole_sections(outcome, outcome.llm_chosen)
         source = whole_template_source(llm, sections, unchanged)
@@ -1979,16 +2007,21 @@ def approve(
     edit: InstructionEdit | None = None,
     *,
     attachments: Sequence[Attachment] | None = None,
+    shown_files: Sequence[Attachment] | None = None,
 ) -> LlmRequest:
     """プレビューで「送信する」を押したときの要求。承認した内容(preview.payload)以外は送らない。
 
-    edit(送る前の確認で直した指示。REQ-266)があれば、承認する文は直した後の文(edit.text)で、core が組み立て直した差分と
-    直した指示でつないだ文と1字でも違えば送らない。edit が無ければ今と同じ。
+    edit(送る前の確認で直した部分。指示・質問・差分・全文。REQ-266・REQ-431)があれば、承認する文は直した後の文(edit.text)で、
+    core が組み立て直した文が確認に出した文(edit.shown)と違う、または直した部分をつないだ文が edit.text と違えば送らない。
+    直した差分・全文は、マスキングの判定に通さず打ったまま送る(ADR-0284 決定3)。edit が無ければ今と同じ。
     添付(ADR-0276 決定5。REQ-411)があるときは、確認で見せた、ファイルのままの添付の SHA-256 の並びも承認に入れる。
     承認に入れる並びは、確認を作ったときの添付(with_attachments が送らない 1 回目 plan.first に入れた物)から作る。
     attachments は「送る直前の今の添付の並び」で、送る要求の添付にだけ入れる(省くと plan.send の添付)。
     そのため、確認の後に添付を足す・外す・中身を変えると、承認と合わず changed_after_approval で送らない。
     添付が無いときは、今と同じ(承認するのは文だけ)。
+    shown_files は確認を作ったときに analyze が知らせた(LlmRequest.on_attachments)、確認で見せた送るファイル(REQ-438 / ADR-0288)。
+    100 ページを超える PDF は、差分と質問で選んだページだけの PDF を送るので、承認の SHA-256 の並びは plan.first の添付からは作れない
+    (差分を持たない)。渡されたときは、その SHA-256 の並びを承認に入れる。渡さなければ今の計算のまま。
     """
     if plan.send is None or plan.send.client is None or preview.payload is None:
         raise ValueError(SMODEL_TEXTS["no_plan_or_preview"])
@@ -1999,7 +2032,10 @@ def approve(
     if shown or now:
         # 送る添付の分け方は analyze と同じ関数(送り先の形と、接続が口を持つか)で決める。見せた添付が無くても、
         # 今の添付があれば空の並びを承認に入れる(見せていない添付は照合で止まる)
-        files = plan_attachments(shown, request.attachment_target, accepts_files=accepts_files(request.client)).files
+        if shown_files is not None:
+            files = tuple(shown_files)
+        else:
+            files = plan_attachments(shown, request.attachment_target, accepts_files=accepts_files(request.client)).files
         approved_files = attachment_digests(files)
         request = replace(request, attachments=now)
     text = preview.payload if edit is None else edit.text
@@ -2308,6 +2344,7 @@ def analyze_screen(
     1つのコマンドの結果は run_compare の最後の工程と同じ判断で解析する(analyze_compared)。工程の境目(解析の前と後)で
     中止の印を見る(send_approved と同じ順)。llm が無ければ結果をそのまま返す。
     """
+    from driftpilot.core import analyze_compared
     if llm is None:
         return outcome
     _enter("llm", on_progress, should_cancel)
@@ -2336,6 +2373,7 @@ def analyze_pair_screen(
     pairs[position] の llm だけを入れ替える。全体の答え(outcome.llm・llm_pairs)は外す(この答えは組の行に入る)。
     request は使わない(組ごとの要求は PairResult.request)。llm が無ければ結果をそのまま返す。工程の境目で中止の印を見る。
     """
+    from driftpilot.core import analyze_compared
     if llm is None:
         return outcome
     _enter("llm", on_progress, should_cancel)
@@ -3298,10 +3336,11 @@ def attachments_sent_multi(outcome: MultiCompareOutcome, held: int | None) -> Mu
 def _raw_report_rules(outcome: CompareOutcome, words: Sequence[str], *, masked: bool = True) -> ReportRawRules | None:
     """報告書に出す、その組を比べた単純比較の設定(REQ-363)。既定の設定(記録が無い)なら None。
 
-    式と置き換える文字は、追加の質問と同じ判定(premise_text_problem。語は初期の語を足したもの)に通し、断られた欄は EXPORT_RAW_WITHHELD にする
+    式と置き換える文字は、追加の質問と同じ判定(check_question。語は初期の語を足したもの)に通し、断られた欄は EXPORT_RAW_WITHHELD にする
     (種類・当たった行の数・ほかの欄は出す)。置き換える文字が空か空白だけのときは、判定に通さずそのまま出す(空の文は断られるため)。
     並びは無視する行 → 置き換え(記録の options の順)。当たった行の数は rule_hits の同じ位置(無い・足りなければ None)。
     """
+    from driftpilot.llm_analyzer.masking import normalize_words
     record = outcome_raw_options(outcome)
     if record is None:
         return None
@@ -3311,8 +3350,9 @@ def _raw_report_rules(outcome: CompareOutcome, words: Sequence[str], *, masked: 
         # 伏せずに出すときは式と置き換える文字をそのまま出す(判定に通さない。ADR-0257 決定2)
         if not masked or not text.strip():
             return text
-        # premise_text_problem は check_question に normalize_words(words) を渡す(長さの上限は質問の 4000 字。式は 200 字までに確かめ済み)
-        return EXPORT_RAW_WITHHELD if premise_text_problem(text, words) is not None else text
+        # 報告書の出力は ADR-0287 の範囲の外(利用者が AI へ書いた文ではない)。今までどおり check_question で見る
+        # (長さの上限は質問の 4000 字。式は 200 字までに確かめ済み)
+        return EXPORT_RAW_WITHHELD if check_question(text, normalize_words(words)) is not None else text
 
     def hit(key: str, index: int) -> tuple[int, int] | None:
         found = record.rule_hits.get(key) if record.rule_hits is not None else None
@@ -3369,6 +3409,7 @@ def compare_report(
 
     masked が偽なら秘密の行を伏せずに出す(ADR-0257。既定は伏せる)。
     """
+    from driftpilot.core import config_platform_used
     pair = pair_report(
         "", outcome, words, turns=turns, first_request=first_request,
         # inp は ScreenInput(platform を持つ)。機種を持たない簡単な入力でも動くよう、無ければ機種なしとして扱う
@@ -3403,6 +3444,7 @@ def multi_report(
     first_requests は同じ組の番号ごとの最初の依頼の文(ADR-0179 決定1。turns と同じ形)。
     全体を AI に送ったときは保存と同じく、最初の組に全体の答え、ほかの組は in_whole(whole_pair_results。ADR-0152 決定10)。
     """
+    from driftpilot.core import config_platform_used
     turns = turns or {}
     first_requests = first_requests or {}
     view = multi_view(outcome)

@@ -15,7 +15,8 @@ import { confirm, notice, panel } from "./dialog.js";
 import { make, text } from "./dom.js";
 import { bindTail, showTail } from "./path_tail.js"; // ファイルの名前の欄は後ろを見せる（REQ-211 §4）
 import { bindColumnWidths, makeGrip } from "./column_width.js"; // 3 つの表（2 つの一覧と出力）の列の幅の境目（REQ-365・REQ-381）
-import { composingEnter, findKeyAction, isMacPlatform } from "./find_bar.js"; // 探すのキー（Ctrl+F・⌘F・F3・⌘G と、変換中の Enter の守り。REQ-396）
+// 探すのキー（Ctrl+F・⌘F・F3・⌘G と、変換中の Enter の守り。REQ-396）と、打つのをやめてから探すまでの待ち（比較の窓の「探す」と同じ）
+import { composingEnter, FIND_DELAY_MS, findKeyAction, isMacPlatform } from "./find_bar.js";
 import { copyText } from "./answer_copy.js"; // コピー（クリップボードが使えないときは選択のコピー）
 import { bindLogAsk } from "./log_ask.js"; // AI の欄（質問・確認・送信・会話。REQ-382）
 import "./drop.js"; // ファイルのドロップを印の要素へ送る（REQ-205 / ADR-0147）
@@ -694,9 +695,31 @@ function showCurrentHit() {
   elementFor(hit.line)?.scrollIntoView({ block: "center", inline: "nearest" });
 }
 
-// 次へ・前へ（当たりの先頭と最後はつなぐ）。今の当たりの印を付け替える
+// 「探す」の欄に打ったとき。打つのをやめて FIND_DELAY_MS たってから 1 回だけ探す（続けて打ったときに、打つたびに全部の行を探さない）
+let findTimer = null;
+
+function scheduleFind() {
+  clearTimeout(findTimer);
+  findTimer = setTimeout(() => {
+    findTimer = null;
+    runFind(true);
+  }, FIND_DELAY_MS);
+}
+
+// 待っている探し直しがあれば、すぐ探して最初の当たりへ移る（Enter・F3・次へ・前へのとき。比較の窓の「探す」と同じ）。探したら true
+function flushFind() {
+  if (findTimer === null) {
+    return false;
+  }
+  clearTimeout(findTimer);
+  findTimer = null;
+  runFind(true);
+  return true;
+}
+
+// 次へ・前へ（当たりの先頭と最後はつなぐ）。今の当たりの印を付け替える。待っている探し直しがあれば、それだけをする
 function stepFind(step) {
-  if (hits.length === 0) {
+  if (flushFind() || hits.length === 0) {
     return;
   }
   const before = hits[currentHit].line;
@@ -1181,7 +1204,7 @@ bindTail($("file-name"));
 $("open").addEventListener("click", async () => handle(await call("browse")));
 $("paste").addEventListener("click", () => pasteLog());
 $("export").addEventListener("click", () => exportDevices());
-$("find").addEventListener("input", () => runFind(true));
+$("find").addEventListener("input", () => scheduleFind());
 $("find").addEventListener("keydown", (event) => {
   // 日本語の変換を確定する Enter（isComposing が真・keyCode 229）では動かさない（REQ-396 §5）
   if (event.key === "Enter" && !composingEnter(event)) {
@@ -1205,7 +1228,7 @@ document.addEventListener(
       $("find").select();
       return;
     }
-    if (hits.length === 0) {
+    if (hits.length === 0 && findTimer === null) {
       return;
     }
     event.preventDefault();

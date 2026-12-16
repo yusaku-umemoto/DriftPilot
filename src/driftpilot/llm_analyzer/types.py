@@ -147,16 +147,16 @@ class LlmRequest:
     # 指示文のひな形(利用者ごとの設定ファイルの [llm].prompt_template。None なら既定の文。ADR-0075)
     prompt_template: str | None = None
     # 利用者が解析の前に打った文(比較の画面の AI の面。REQ-206 / ADR-0148 決定6)。指示文の後ろに見出しを付けて足す。
-    # None なら足さない(CLI・一括比較・wx・自動送信は足さない)。入口が check_question で確かめてから入れる
+    # None なら足さない(CLI・一括比較・wx・自動送信は足さない)。入口が check_typed_text で確かめてから入れる
     extra_instruction: str | None = None
     # 変更後の全文も送る(比較の窓の「差分＋全文を送る」。ADR-0158)。偽なら今と同じ文。CLI・一括比較・wx・自動送信は付けない。
     # show の比較でも足す(ADR-0182 決定2)
     include_after_text: bool = False
-    # 秘密語を伏せて送る(比較の窓の AI の面の「秘密語を伏せて送る」。ADR-0270 決定2)。偽なら伏せずに送る(PlainMasker)。
+    # 秘密語を伏せて送る(比較の窓の AI の面の「秘密語を伏せて送る」。ADR-0270 決定2)。偽なら何も止めずに送る(PlainMasker。ADR-0287)。
     # CLI・一括比較・wx・自動送信は真のまま
     mask_secrets: bool = True
     # 利用者が毎回付ける前提の文(llm-premise.txt。ADR-0172)。None なら付けない。入口が設定から入れ(build_request)、
-    # core が check_question で確かめてから、指示文と打った文の間に入れる。表示しない(中身を repr に出さない)
+    # core が check_typed_text で確かめてから、指示文と打った文の間に入れる。表示しない(中身を repr に出さない)
     premise: str | None = field(default=None, repr=False)
     # 届いたところから答えの文字を受け取る(比較の窓。ADR-0157 決定5)。None なら今の ask で最後にまとめて受け取る。
     # 比べるとき・表示するときには使わない
@@ -170,11 +170,11 @@ class LlmRequest:
     # 組み立てた送る文を、指示・差分・全文の部分に区切って受け取る(比較の窓の送信前の確認。REQ-266)。
     # 比べるとき・表示するときには使わない。結果(LlmAnalysis)には入れない。受け取り口の失敗は握りつぶす
     on_prompt_parts: "Callable[[PromptParts], None] | None" = field(default=None, compare=False, repr=False)
-    # 送信前の確認で直した指示(この1回の送信だけ。REQ-266)。None なら承認した文をそのまま送る(今と同じ)。
-    # 表示しない(中身を repr に出さない)
+    # 送信前の確認で直した部分(指示・質問・差分・全文。この1回の送信だけ。REQ-266・REQ-431)。None なら承認した文をそのまま送る(今と同じ)。
+    # 直した差分・全文はマスキングの判定に通さず、打ったまま送る(ADR-0284 決定3)。表示しない(中身を repr に出さない)
     instruction_edit: InstructionEdit | None = field(default=None, repr=False)
     # 表示中の差分への質問(比較の窓・AI の窓。REQ-312 / ADR-0218 決定1〜4)。None なら今と同じ文。
-    # question は利用者の質問の文(入口が check_question で確かめてから入れる。表示しない)。あれば最初から入っている
+    # question は利用者の質問の文(入口が check_typed_text で確かめてから入れる。表示しない)。あれば最初から入っている
     # 「質問」のひな形で送り(prompt_template は使わない)、extra_instruction とは同時に持てない
     question: str | None = field(default=None, repr=False)
     # 送る差分の種類(payload.source_of の prefer)。None なら今の決まり

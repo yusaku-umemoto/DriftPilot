@@ -11,8 +11,10 @@
   2 つの形は、一覧を作らない前の版が準備したときのために残す）
 - 「--update-started <started-ok>」「--update-failed <last-failed.log>」のときは、画面を開いて起動の知らせを出す
 - ほかの引数のときは今と同じ（引数は読まない）
-- --update-started のとき以外は、画面を開く前に古い準備のフォルダーと控えを消す（driftpilot.update.prepare.cleanup_stale。
-  消せなくても止めない）。--update-started のときは入れ替えの最中の控えを消さないように飛ばす（次の起動で消える）
+- --update-started のとき以外は、画面を開く前に、入れ替えの途中の記録（swap.json）があれば古い版か新しい版の丸ごとにし
+  （driftpilot.update.prepare.recover_interrupted。記録が無ければ apply を読まない。2026-12-16）、古い準備のフォルダーと控えを消す
+  （driftpilot.update.prepare.cleanup_stale。消せなくても止めない）。--update-started のときは入れ替えの最中なので、どちらも飛ばす
+  （次の起動で行う）。どちらも画面の部品・比較の部品を読まない（REQ-440）
 - 入れ替える側が残した失敗の知らせの印（failed-notice）があれば消し、引数が無いときは --update-failed と同じ知らせを出す
 - driftpilot.update は関数の中で読む（先頭で読むのは gui_web だけ。PyInstaller は関数の中の import もたどる）
 """
@@ -21,7 +23,14 @@ import subprocess
 import sys
 from collections.abc import Callable
 
-from driftpilot import gui_web
+# 配る形（PyInstaller）で子プロセスとして起動されたときは、画面の部品（gui_web・webview）を読む前に、子プロセスの仕事をして終わる
+# （ADR-0291）。配る形でなければ呼ばない（開発の起動と画面の起動では multiprocessing を読まない。REQ-440）
+if getattr(sys, "frozen", False):
+    import multiprocessing
+
+    multiprocessing.freeze_support()
+
+from driftpilot import gui_web  # noqa: E402
 
 TITLE = "DriftPilot"
 FLAG_APPLY = "--apply-update"
@@ -58,6 +67,16 @@ def show_error(text: str, platform: str | None = None) -> None:
                 capture_output=True,
             )
     except (OSError, AttributeError, subprocess.SubprocessError):
+        pass
+
+
+def _recover_interrupted() -> None:
+    """入れ替えの途中で止まった跡があれば片づける（配った物で動いているときだけ。例外は捨てる）。"""
+    try:
+        from driftpilot.update import prepare
+
+        prepare.recover_interrupted()
+    except Exception:  # noqa: BLE001 - 片づけられなくても画面は開く（記録は残るので次の起動でまた試す）
         pass
 
 
@@ -102,6 +121,7 @@ def main(show: Callable[[str], None] = show_error, argv: list[str] | None = None
     elif len(args) == 2 and args[0] == FLAG_FAILED:
         launch["update_failed"] = args[1]
     if "update_started" not in launch:
+        _recover_interrupted()
         _cleanup_stale()
     failed = _take_failed_notice()  # 入れ替える側が残した印（起動し直せなかったときも、手で起動したときに知らせる）
     if failed is not None and not launch:

@@ -144,7 +144,21 @@ F5_BASH_PROMPT = re.compile(
 )
 
 LOGIN = re.compile(r"^(Login|Username|Password)\s*:\s*$", re.IGNORECASE)
+# ログインの行(LOGIN)を区間の終わりにする場所(ADR-0012 決定2 の 4)。コマンドの出力の中にたまたまある行
+# (banner の中の `Password:` だけの行など)で区間を閉じると、その後ろの出力が「コマンド不明」の区間に移り、黙って比べなくなる。
+# そこで、コマンドのある区間の中のログインの行は、次の空でない行を見てから決める(split_log の body_line・flush)。
+# - 次の空でない行が、区切りになるプロンプトの行・別のログインの行・ファイルの終わりなら、今までどおり区間の終わり(行は捨てる)
+# - 次の空でない行がプロンプトの形(_looks_like_prompt。別の機器へ渡った後の、採っていないプロンプト。ADR-0194)なら、今までどおり区間の終わり
+# - それ以外は本文の行として残す(見分けが付かないときは、比べる範囲から外さない側に倒す)
+# コマンドの無い区間(ログの頭・空のプロンプトの後の入り直し)のログインの行は、今までどおりすぐに区間の終わりにする
+# パスワードの語の行(`Password:`)は、区切ったときも捨てずに後ろの区間の本文の先頭に残す(打ち込んだ値が次の行に見えていると、
+# 行を捨てると文脈が消え、マスキングの「秘密語の行と次の行を組にして送らない」決まりが効かないため。2026-12-16)。
+# 捨てるのは、次の空でない行が区切りになるプロンプトの行・別のログインの行・ファイルの終わりのとき(値は見えていない)だけ。
+# 次の行がプロンプトの形でも捨てない(`P@ss#` のような値はプロンプトの形に見えるため)。`Username:`・`Login:` の行は今までどおり
 BARE_COMMAND = re.compile(r"^(show|get|display|dir|more|cat)\b.*$", re.IGNORECASE)
+
+# LOGIN のうち、区切っても行を残す語(上の説明)
+_PASSWORD_WORD = "password"
 
 # 出力の前置き行(決定2c)。本文から外してメタデータに移す
 PREAMBLE = (
@@ -821,6 +835,22 @@ def _display_command(raw: str) -> str:
     return " ".join(raw.split())
 
 
+def _looks_like_prompt(line: str) -> bool:
+    """ログインの行の次の行が、プロンプトの形か(採っていない別の機器のプロンプトも含む。LOGIN の説明)。
+
+    一般の候補(上限つき)か長いホスト名の形で、ホスト名が空でなく頭が文字か数字、後ろが空かコマンドの形のとき真。
+    """
+    for pattern in (CANDIDATE, LONG_PROMPT):
+        m = pattern.match(line)
+        if m is None or (pattern is CANDIDATE and not _within_limit(m.group("prefix"))):
+            continue
+        host = _host(m.group("prefix"))
+        rest = m.group("rest").strip()
+        if host and _host_head_ok(host) and (not rest or COMMAND_SHAPED.match(rest)):
+            return True
+    return False
+
+
 def _plain_base_rest(line: str, bases_by_length: list[str]) -> str | None:
     """行が `<B>#` か `<B>>` で始まり、その次が空白か行の終わりなら、後ろの部分を返す。当たらなければ None。
 
@@ -913,9 +943,17 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
     pline: str | None = None  # 今の区間を始めたプロンプトの行(REQ-380)
     quiet: str | None = None  # 今の区間のコマンドから外した出力の無いコマンドの文字(ADR-0263。REQ-401)
     buf: list[str] = []
+    # 決めるのを待っているログインの行の buf の中の位置と、それがパスワードの語か(LOGIN の説明)
+    pending_login: int | None = None
+    pending_password = False
 
     def flush() -> None:
-        nonlocal cmd, buf, pline, quiet
+        nonlocal cmd, buf, pline, quiet, pending_login
+        if pending_login is not None:
+            # 次がプロンプトの行・ログインの行・ファイルの終わり: 今までどおり、ログインの行で区間を閉じたのと同じにする
+            # (ログインの行の後ろは空の行だけなので、本文の末尾の空行として落ちる)
+            del buf[pending_login]
+            pending_login = None
         name, body, started, dropped = cmd, buf, pline, quiet
         cmd, buf, pline, quiet = None, [], None, None
         if name is None:
@@ -926,9 +964,34 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
                 name, body = _display_command(body[head]), body[head + 1 :]
         sections.append((name, body, started, dropped))
 
+    def body_line(line: str) -> None:
+        """本文の行を足す。待っているログインの行があれば、この行(空でないとき)で区切りか本文かを決める(LOGIN の説明)。"""
+        nonlocal buf, pending_login, pending_password
+        if pending_login is not None and line.strip():
+            if _looks_like_prompt(line):
+                # 別の機器のプロンプトの形: 今までどおり、ログインの行で区間を閉じ、後ろの行は新しい区間に入れる。
+                # パスワードの語の行は捨てずに、新しい区間の先頭に残す(この行が打ち込んだ値のこともある)
+                tail = buf[pending_login if pending_password else pending_login + 1 :]
+                del buf[pending_login:]
+                pending_login = None
+                flush()
+                buf = tail
+            else:
+                # コマンドの出力の中の行と見て、ログインの行を本文に残す
+                pending_login = None
+        buf.append(line)
+
     for line in lines:
-        if LOGIN.match(line.strip()):
-            flush()
+        login = LOGIN.match(line.strip())
+        if login:
+            password = login.group(1).lower() == _PASSWORD_WORD
+            if cmd is None or pending_login is not None:
+                flush()
+                if not password:
+                    continue
+            # コマンドのある区間の中の行と、区切った後のパスワードの語の行は、次の空でない行で決める
+            pending_login, pending_password = len(buf), password
+            buf.append(line)
             continue
         if hw_hosts is not None:
             hw_rest = _huawei_rest(line, hw_hosts)
@@ -940,7 +1003,7 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
                     cmd, quiet = c, dropped or None
                 continue
             if rule != "manual":
-                buf.append(line)
+                body_line(line)
                 continue
             # 手で渡された括弧だけのプロンプト(`[RTX1210]`・`[Expert@gw:0]`)は、Huawei の形でない行(`[RTX1210] > show …`)を
             # 今までどおり頭の一致で区切る(ほかの機種の結果を変えない)
@@ -954,7 +1017,7 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
                     cmd, quiet = c, dropped or None
                 continue
             if rule != "manual":
-                buf.append(line)
+                body_line(line)
                 continue
             # 手で渡された F5 の形のプロンプトは、F5 の形でない行(や別のホスト名の行)を今までどおり頭の一致で区切る(ほかの機種の結果を変えない)
         hit = next((p for p in by_length if line.startswith(p)), None)
@@ -990,7 +1053,7 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             if c:
                 cmd, quiet = c, dropped or None
             continue
-        buf.append(line)
+        body_line(line)
     flush()
 
     # 各区間の後ろで最初にコマンドのある区間のコマンド(本文の有無は問わない。ADR-0237 決定1)

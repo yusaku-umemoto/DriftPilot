@@ -31,7 +31,6 @@ from driftpilot.batch_io import (
     write_text_file,
 )
 from driftpilot.core import (
-    AUTO_PLATFORM,
     DEFAULT_MAX_TOTAL_DIFFS,
     AutoPlatform,
     BatchLlmPreview,
@@ -41,9 +40,7 @@ from driftpilot.core import (
     JobResult,
     ManifestError,
     analyze_all,
-    analyze_compared,
     approved_payloads,
-    config_platform_used,
     final_results,
     job_pair_results,
     llm_preview,
@@ -69,7 +66,6 @@ from driftpilot.core import (
     MultiCompareOutcome,
     RawOptions,
     attach_whole_answer,
-    llm_inputs,
     options_to_plain,
     whole_outcome,
 )
@@ -492,6 +488,7 @@ def _auto_row_platform(result: JobResult, fallback: str) -> str:
     まとめて比べた組(ADR-0178 決定2)は、config のコマンドの組ごとの文が 1 つならその文、2 つ以上なら「自動: 複数」、
     config のコマンドの組が無ければ「自動: config なし」。
     """
+    from driftpilot.core import AUTO_PLATFORM
     outcome = result.outcome
     if result.job.platform != AUTO_PLATFORM:
         return fallback
@@ -543,6 +540,7 @@ def command_rows(result: JobResult, words: Sequence[str] | None) -> tuple[BatchC
     (waiting_reason と同じ。伏せられないなら出さない)。数は結果のある行だけ 1 区間の組と同じ値、無い行は —。
     1 区間の組(multi が無い)は空。
     """
+    from driftpilot.core import AUTO_PLATFORM
     if result.multi is None:
         return ()
     auto = result.job.platform == AUTO_PLATFORM
@@ -680,6 +678,7 @@ def batch_report(results: Sequence[JobResult], words: Sequence[str], *, masked: 
     並びと AI の答えは保存と同じ(job_pair_results。全体の答えは最初のコマンドの組、ほかは「全体の答えに含む」)。相手なしの区間は入れない。
     masked が偽(ADR-0257)なら、ファイル名・組の名前・コマンドを判定に通さず、差分の行も伏せずに出す(既定は伏せる)。
     """
+    from driftpilot.core import config_platform_used
     pairs: list[ReportPair] = []
     for result in results:
         job = result.job
@@ -823,6 +822,7 @@ def returned_result(
     - まとめて比べた結果: AI の値(llm・llm_pairs)を空にした結果に、attach_whole_answer で前の全体の答えを付ける(全体の本文が
       送った文と同じときだけ)。付けられなければ空のまま。全体を表す結果は whole_outcome で作る(JobResult の形は core の一括実行と同じ)
     """
+    from driftpilot.core import llm_inputs
     before = previous.outcome.llm
     answer = before if before is not None and before.status == "done" and before.transmitted else None
     if isinstance(outcome, MultiCompareOutcome):
@@ -904,6 +904,7 @@ def rebuilt_payloads(first: Sequence[JobResult], llm: LlmRequest, job_ids: Colle
     返すのは、組の id → 送る文(作れなければ None)。作り方は core の _run_one と同じ(まとめて比べた組は analyze_all を
     全体の上限なしで、1 区間の組は analyze_compared)。比較のやり直しとファイルの読み直しはしない(1段目の結果を使う)。
     """
+    from driftpilot.core import analyze_compared
     rebuilt: dict[str, str | None] = {}
     for result in first:
         if result.job.id not in job_ids:

@@ -34,6 +34,13 @@ os.replace で置き換える(途中で落ちても壊れたファイルを残�
 
 まとめたファイルの書き出し・取り込み(profile_bundle。ADR-0082・REQ-119)は、読むときの決まり(profile_from_item)と
 送り方の書き方(wire_json)をここから使い、取り込んだプロファイルは add_imported_profiles で1回で足す(キーは無いまま)。
+
+版をまたいで同じファイルを使うとき(2026-12 設計側の決定。新旧の版を並べて使う・版を下げる):
+- 知らないキー(ファイルの一番外・各件の中)は読み飛ばし、書き直すときにそのまま残す(LlmProfiles.extra・LlmProfile.extra)
+- 知らない api_format(文字)の件は「使えない件」として脇に持つ(LlmProfiles.unusable)。一覧に出さず、書き直すときに元の形のまま
+  元の位置に残す。ほかの件は今までどおり使える。名前・id・環境変数の名前の続きの重なりは、使えない件とも見る
+- 使用中(active)が使えない件なら、active が一覧に無いときと同じく、ファイル全体を読めない(SettingsError。文はその件の api_format)。
+  使えない接続の代わりに別の接続へ黙って送らないため
 """
 
 import hashlib
@@ -43,7 +50,7 @@ import tempfile
 import urllib.parse
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +105,29 @@ CUSTOM_FILE_MARK = "driftpilot_custom_http_json"
 CUSTOM_FILE_VERSION = 1
 
 _UNSET: Any = object()  # update_profile で「渡していない」を None と区別する
+# 今の版が知っている各件のキー(ほかのキーは LlmProfile.extra に入れて、書き直すときに残す)
+_ITEM_KEYS = frozenset(
+    {
+        "id",
+        "name",
+        "api_format",
+        "model",
+        "base_url",
+        "auth_header",
+        "max_output_tokens",
+        "wire_names",
+        "thinking",
+        "thinking_param",
+        "query",
+        "custom",
+        "cli_path",
+        "timeout_seconds",
+        "env_suffix",
+        "cli_effort",
+    }
+)
+# 今の版が知っている一番外のキー(ほかのキーは LlmProfiles.extra に入れて、書き直すときに残す)
+_TOP_KEYS = frozenset({"schema_version", "active", "profiles"})
 # 送る上限(max_output_tokens)に書ける最も大きな値。今の AI の出力の上限より十分に大きく、桁の打ち間違いに気づける値
 MAX_OUTPUT_TOKENS_LIMIT = 1_000_000
 # 接続先(base_url)を使う形式。CLI の2形式と custom-http-json は base_url を使わない(custom の url は custom_problem が見る)
@@ -140,12 +170,22 @@ class LlmProfile:
     timeout_seconds: int | None = None
     env_suffix: str | None = None
     cli_effort: str | None = None
+    # ファイルの件にあった、今の版の知らないキーと値(ファイルの順)。書き直すときにそのまま残す。比べない・表示しない
+    extra: tuple[tuple[str, Any], ...] = field(default=(), compare=False, repr=False)
 
 
 @dataclass(frozen=True)
 class LlmProfiles:
+    """profiles は今の版が使える件(ファイルの順)。
+
+    unusable は今の版が使えない件(知らない api_format)の (ファイルの中の位置, 元の表)。一覧に出さず、書き直すときに残す。
+    extra はファイルの一番外の、今の版の知らないキーと値。どちらも比べない・表示しない。
+    """
+
     active: str
     profiles: tuple[LlmProfile, ...]
+    unusable: tuple[tuple[int, dict[str, Any]], ...] = field(default=(), compare=False, repr=False)
+    extra: tuple[tuple[str, Any], ...] = field(default=(), compare=False, repr=False)
 
     @property
     def active_profile(self) -> LlmProfile:
@@ -368,7 +408,33 @@ def _profile(item: Any, index: int, path: Path) -> LlmProfile:
         raise SettingsError(_err("where_not_object", where=where))
     if not is_profile_id(item.get("id")):
         raise SettingsError(_err("id_form", where=where))
-    return replace(profile_from_item(item, where), id=item["id"])
+    extra = tuple((k, v) for k, v in item.items() if k not in _ITEM_KEYS)
+    return replace(profile_from_item(item, where), id=item["id"], extra=extra)
+
+
+def _is_unusable(item: Any) -> bool:
+    """今の版が使えない件(api_format が文字で、今の版の知らない値)。形の違い(文字でない・無い)は今までどおり誤り。"""
+    return isinstance(item, dict) and isinstance(item.get("api_format"), str) and item["api_format"] not in API_FORMATS
+
+
+def _unusable_item(item: dict[str, Any], index: int, path: Path) -> dict[str, Any]:
+    """使えない件の、今の版でも確かめられる形(id と名前)だけを確かめる。ほかの欄は、その形式を知る版に任せる。"""
+    where = f"{path}: profiles[{index}]"
+    if not is_profile_id(item.get("id")):
+        raise SettingsError(_err("id_form", where=where))
+    name = item.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise SettingsError(_err("where_name", where=where))
+    return item
+
+
+def _hidden_names(profiles: "LlmProfiles") -> tuple[tuple[str, str | None], ...]:
+    """使えない件の (名前の鍵, 環境変数の名前の続き)。足す・直すときに、使えない件とも重ならないようにする。"""
+    found = []
+    for _, item in profiles.unusable:
+        suffix = item.get("env_suffix")
+        found.append((_name_key(item["name"]), suffix if isinstance(suffix, str) else None))
+    return tuple(found)
 
 
 def profile_from_item(item: Any, where: str) -> LlmProfile:
@@ -421,22 +487,23 @@ def profile_from_item(item: Any, where: str) -> LlmProfile:
     )
 
 
-def _check_unique(profiles: list[LlmProfile], path: Path) -> None:
+def _check_unique(profiles: list[tuple[int, str, str, str | None]], path: Path) -> None:
+    """(ファイルの中の位置, id, 名前, 環境変数の名前の続き)の並びで、id・名前・名前の続きの重なりを断る(使えない件も含めて)。"""
     ids: set[str] = set()
     names: set[str] = set()
     suffixes: set[str] = set()
-    for index, profile in enumerate(profiles):
-        if profile.id in ids:
+    for index, profile_id, name, env_suffix in profiles:
+        if profile_id in ids:
             raise SettingsError(_err("dup_id", path=path, index=index))
-        if _name_key(profile.name) in names:
+        if _name_key(name) in names:
             raise SettingsError(_err("dup_name", path=path, index=index))
-        if profile.env_suffix is not None and profile.env_suffix in suffixes:
+        if env_suffix is not None and env_suffix in suffixes:
             # 同じキーが2つの接続先へ送られないように断る(ADR-0077 決定1)
             raise SettingsError(_err("dup_env_suffix", path=path, index=index))
-        ids.add(profile.id)
-        names.add(_name_key(profile.name))
-        if profile.env_suffix is not None:
-            suffixes.add(profile.env_suffix)
+        ids.add(profile_id)
+        names.add(_name_key(name))
+        if env_suffix is not None:
+            suffixes.add(env_suffix)
 
 
 def load_profiles(path: Path) -> LlmProfiles | None:
@@ -468,12 +535,29 @@ def _profiles_of(data: dict[str, Any], path: Path) -> LlmProfiles:
     items = data.get("profiles")
     if not isinstance(items, list) or not items:
         raise SettingsError(_err("profiles_array", path=path))
-    profiles = [_profile(item, i, path) for i, item in enumerate(items)]
-    _check_unique(profiles, path)
+    profiles: list[LlmProfile] = []
+    unusable: list[tuple[int, dict[str, Any]]] = []
+    keys: list[tuple[int, str, str, str | None]] = []
+    for i, item in enumerate(items):
+        if _is_unusable(item):
+            kept = _unusable_item(item, i, path)
+            unusable.append((i, kept))
+            suffix = kept.get("env_suffix")
+            keys.append((i, kept["id"], kept["name"], suffix if isinstance(suffix, str) else None))
+        else:
+            profile = _profile(item, i, path)
+            profiles.append(profile)
+            keys.append((i, profile.id, profile.name, profile.env_suffix))
+    _check_unique(keys, path)
     active = data.get("active")
+    for i, item in unusable:
+        if active == item["id"]:
+            # 使用中が使えない件: active が一覧に無いときと同じく、ファイル全体を読めない(別の接続へ黙って送らない)
+            raise SettingsError(_err("where_api_format", where=f"{path}: profiles[{i}]", choices=_choices(API_FORMATS)))
     if not isinstance(active, str) or active not in {p.id for p in profiles}:
         raise SettingsError(_err("active_id", path=path))
-    return LlmProfiles(active=active, profiles=tuple(profiles))
+    extra = tuple((k, v) for k, v in data.items() if k not in _TOP_KEYS)
+    return LlmProfiles(active=active, profiles=tuple(profiles), unusable=tuple(unusable), extra=extra)
 
 
 # --- 書く(設定画面用。REQ-43) ---
@@ -501,6 +585,8 @@ def _profile_json(p: LlmProfile) -> dict[str, Any]:
         item["env_suffix"] = p.env_suffix
     if p.cli_effort is not None:
         item["cli_effort"] = p.cli_effort
+    for key, value in p.extra:
+        item.setdefault(key, value)  # 読んだときの知らないキーは残す(今の版の欄とは重ならない)
     return item
 
 
@@ -525,11 +611,14 @@ def wire_json(wire: WireOptions) -> dict[str, Any]:
 
 
 def _to_json(profiles: LlmProfiles) -> dict[str, Any]:
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "active": profiles.active,
-        "profiles": [_profile_json(p) for p in profiles.profiles],
-    }
+    """使えない件は元の表のまま、読んだときの位置に戻す(件を足す・消した後は、位置を並びの長さまでに詰める)。"""
+    items = [_profile_json(p) for p in profiles.profiles]
+    for index, item in profiles.unusable:
+        items.insert(min(index, len(items)), item)
+    data: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "active": profiles.active, "profiles": items}
+    for key, value in profiles.extra:
+        data.setdefault(key, value)
+    return data
 
 
 def _write(path: Path, profiles: LlmProfiles) -> None:
@@ -572,10 +661,16 @@ def _require_profile(profiles: LlmProfiles, profile_id: str, path: Path) -> LlmP
     return profile
 
 
-def _checked(profile: LlmProfile, others: tuple[LlmProfile, ...], path: Path) -> LlmProfile:
+def _checked(
+    profile: LlmProfile,
+    others: tuple[LlmProfile, ...],
+    path: Path,
+    hidden: tuple[tuple[str, str | None], ...] = (),
+) -> LlmProfile:
     """書く前の検査。名前は前後の空白を除き、空と重複(大文字・小文字を区別しない)を断る。
 
     環境変数の名前の続きは大文字にし、ほかのプロファイルと同じ値を断る(ADR-0077 決定1)。
+    hidden は使えない件の (名前の鍵, 名前の続き)(_hidden_names)。それとも重ねない(重ねると、その形式を知る版が読めなくなる)。
     """
     if not isinstance(profile.name, str) or not profile.name.strip():
         raise SettingsError(_err("name_required", path=path))
@@ -595,9 +690,13 @@ def _checked(profile: LlmProfile, others: tuple[LlmProfile, ...], path: Path) ->
     _check_cli_effort(profile.api_format, profile.cli_effort, f"{path}: ")
     env_suffix = _checked_env_suffix(profile.env_suffix, f"{path}: ")
     name = profile.name.strip()
-    if any(_name_key(o.name) == _name_key(name) for o in others if o.id != profile.id):
+    if any(_name_key(o.name) == _name_key(name) for o in others if o.id != profile.id) or any(
+        key == _name_key(name) for key, _ in hidden
+    ):
         raise SettingsError(_err("name_duplicate", path=path))
-    if env_suffix is not None and any(o.env_suffix == env_suffix for o in others if o.id != profile.id):
+    if env_suffix is not None and (
+        any(o.env_suffix == env_suffix for o in others if o.id != profile.id) or any(s == env_suffix for _, s in hidden)
+    ):
         raise SettingsError(_err("env_suffix_duplicate", path=path))
     return replace(
         profile,
@@ -655,6 +754,7 @@ def add_profile(
         ),
         profiles.profiles,
         path,
+        _hidden_names(profiles),
     )
     _write(path, replace(profiles, profiles=(*profiles.profiles, profile)))
     return profile
@@ -670,7 +770,7 @@ def add_imported_profiles(path: Path, profiles: tuple[LlmProfile, ...]) -> tuple
     added: list[LlmProfile] = []
     for profile in profiles:
         fresh = replace(profile, id=uuid.uuid4().hex, cli_path=None, env_suffix=None)
-        added.append(_checked(fresh, (*current.profiles, *added), path))
+        added.append(_checked(fresh, (*current.profiles, *added), path, _hidden_names(current)))
     _write(path, replace(current, profiles=(*current.profiles, *added)))
     return tuple(added)
 
@@ -678,11 +778,12 @@ def add_imported_profiles(path: Path, profiles: tuple[LlmProfile, ...]) -> tuple
 def duplicate_profile(path: Path, profile_id: str, *, name: str) -> LlmProfile:
     """複製する。新しい id で形式・モデル・接続先・送り方の値・定義・CLI の欄を写す。キーは写さない(保管庫には触らない)。
 
-    環境変数の名前の続きも写さない(同じ値は断るため。ADR-0077)。
+    環境変数の名前の続きも写さない(同じ値は断るため。ADR-0077)。今の版の知らないキー(extra)も写さない(意味が分からないため)。
     """
     profiles = _require(path)
     source = _require_profile(profiles, profile_id, path)
-    profile = _checked(replace(source, id=uuid.uuid4().hex, name=name, env_suffix=None), profiles.profiles, path)
+    fresh = replace(source, id=uuid.uuid4().hex, name=name, env_suffix=None, extra=())
+    profile = _checked(fresh, profiles.profiles, path, _hidden_names(profiles))
     _write(path, replace(profiles, profiles=(*profiles.profiles, profile)))
     return profile
 
@@ -724,7 +825,7 @@ def update_profile(
         )
         if v is not _UNSET
     }
-    profile = _checked(replace(current, **changes), profiles.profiles, path)
+    profile = _checked(replace(current, **changes), profiles.profiles, path, _hidden_names(profiles))
     _write(path, replace(profiles, profiles=tuple(profile if p.id == profile_id else p for p in profiles.profiles)))
     return profile
 

@@ -72,7 +72,7 @@ Set the before and after files (**Browse…**, **Paste…**, or drag and drop) a
 - **Simple compare** — the familiar side-by-side line diff. The screenshot shows it with "Show differences only".
 - **Lines not structured** — lines DriftPilot could not read into its structure, so nothing is dropped silently.
 
-**Insert prompt** (optional) puts the preset question into the input box. When you send it, the differences go to the AI you set up, with secrets masked, and the answer appears next to the result. You can also type your own question about the differences shown.
+**Prepared questions** in the **+** menu of the input box (optional) puts a preset question into the box. When you send it, the differences go to the AI you set up, with secrets masked, and the answer appears next to the result. You can also type your own question about the differences shown.
 
 ### Batch compare
 
@@ -204,8 +204,10 @@ Run `driftpilot --help` to see all commands, or read the [command-line guide](do
 
 ## Status
 
-Version 0.2.16 (preview). The UI and output formats may still change. Bug reports and sample configs that DriftPilot reads badly are welcome in [Issues](https://github.com/yusaku-umemoto/DriftPilot/issues) — please replace real addresses, hostnames and secrets with example values first.
+Version 0.2.17 (preview). The UI and output formats may still change. Bug reports and sample configs that DriftPilot reads badly are welcome in [Issues](https://github.com/yusaku-umemoto/DriftPilot/issues) — please replace real addresses, hostnames and secrets with example values first.
 
 ## License
 
 [Apache License 2.0](LICENSE). Licenses of third-party components bundled in the prebuilt apps are listed in `THIRD_PARTY_LICENSES.txt` inside each distribution.
+
+The character artwork, the icons, and the character names (Rudy, Mirarin, Pyunta) are not covered by the Apache License. You may redistribute them unmodified together with DriftPilot, but you may not modify them or use them for anything else. See [NOTICE](NOTICE).

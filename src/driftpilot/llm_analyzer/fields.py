@@ -11,10 +11,10 @@ IR に項目が増えたときの伏せ漏れを防ぐため、名前に secret 
 3つの一覧のどれかに必ず入っていることをテストで確かめる(tests/test_llm_masking.py)。
 """
 
+from driftpilot.compare_parts import config_parser_first
 import types
 from typing import Any, Union, get_args, get_origin, get_type_hints, is_typeddict
 
-from driftpilot.config_parser.ir import IR
 
 MASKED_FIELDS: dict[str, str] = {
     "global.users.*.secret": "パスワードのハッシュ(password の行では戻せる型か平文。nopassword では None)",
@@ -317,6 +317,8 @@ _SEQ_KEYED_ENTRIES = frozenset({"acls.*.entries", "ipv6_acls.*.entries", "mac_ac
 
 def ir_field_paths() -> list[str]:
     """IR の型から、全項目の総称のパスを列挙する(フィールドの分類の検査に使う)。"""
+    config_parser_first()
+    from driftpilot.config_parser.ir import IR
     out: list[str] = []
 
     def walk(tp: Any, path: str) -> None:

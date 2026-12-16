@@ -1430,6 +1430,7 @@ class SettingsApi(Api):
             sent_for = self._selected
             client = start.plan.client
             cli = start.plan.cli
+            api_format = start.plan.api_format
             config_path = start.config_path
             sending_view = self._render()
         outcome: tuple[str, str] | None = None
@@ -1442,7 +1443,7 @@ class SettingsApi(Api):
             except Exception as exc:  # noqa: BLE001 - 型名だけを出す(wx の ConnectionCheckWorker と同じ)
                 outcome = (llm_check_failed(type(exc).__name__), "failed")
             else:
-                text, ok = connection_check_outcome(result, config_path, cli=cli)
+                text, ok = connection_check_outcome(result, config_path, cli=cli, api_format=api_format)
                 outcome = (text, "ok" if ok else "failed")
                 shape = result.response_shape
         finally:

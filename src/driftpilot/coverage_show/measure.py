@@ -15,13 +15,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from ntc_templates.parse import ParsingException, parse_output
+from ntc_templates.parse import ParsingException
 from textfsm import TextFSMError
 from textfsm.clitable import CliTableError
 
 from driftpilot import i18n
 from driftpilot.coverage_report.measure import INDEX_NAME, INPUT_TEXTS, NO_PROMPT, InputError
 from driftpilot.coverage_show.commands import SHOW_COMMANDS, match_command
+from driftpilot.compare_parts import diff_engine_first
+
+diff_engine_first()  # 先読みと同時でも行き詰まらないよう、中の部品の前にパッケージを読む(compare_parts)
+from driftpilot.diff_engine.show import parse_template_rows  # noqa: E402
 from driftpilot.format_detect import DetectSettings, Verdict, load_settings, sniff
 from driftpilot.segmentation import split_log
 
@@ -210,10 +214,10 @@ def template_status(platform: str, command: str, text: str) -> TemplateStatus:
 
     parse_output が ParsingException なら none(index に組がない)。CliTableError / TextFSMError、
     または非空の本文から1行も取れなければ extract_failed(compare_show は raw に落とす)。それ以外は structured。
-    省略形の解決は parse_output に任せる。
+    省略形の解決は parse_output に任せる。読むのは compare_show と同じ parse_template_rows(parse_output と同じ結果)。
     """
     try:
-        rows = parse_output(platform=platform, command=command, data=text)
+        rows = parse_template_rows(platform, command, text)
     except ParsingException:
         return "none"
     except (CliTableError, TextFSMError):

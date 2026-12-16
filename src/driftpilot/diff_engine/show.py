@@ -5,13 +5,17 @@
 
 import bisect
 import itertools
+import os
 import re
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Literal
 
+from ntc_templates import parse as ntc_parse
 from ntc_templates.parse import ParsingException, parse_output
-from textfsm import TextFSMError
+from textfsm import TextFSM, TextFSMError, clitable, texttable
 from textfsm.clitable import CliTableError
 
 from driftpilot import i18n
@@ -46,6 +50,84 @@ _TEXTS_EN = {
     "no_rows": "No rows could be extracted from the {side} output with the template",
 }
 _T = i18n.choose(_TEXTS_JA, _TEXTS_EN)
+
+
+# --- ntc-templates の読み取り(比較・被覆率・状態の要約で共通) ---
+#
+# ntc-templates の parse_output は、呼ぶたびにテンプレートのファイルを開いて TextFSM に解釈し直す。
+# 同じテンプレートを何度も使う一括比較では、この解釈が時間の多くを占める。そこで、(機種, コマンド) から
+# 索引の行を引いた結果と、テンプレートごとの TextFSM を覚えて、Reset してから使い回す。
+# TextFSM は読み取りの途中の状態を持つので、使い回すのはスレッドごと(窓と一括比較は別のスレッドで同時に動く)。
+# 結果は parse_output と同じ形(列の名前を小文字にした辞書の並び)。覚えた道を使えないときは parse_output に任せる。
+
+# スレッドごとの TextFSM。fsms は (テンプレートの置き場所, テンプレートのファイル名) → TextFSM
+_THREAD_FSMS = threading.local()
+
+
+@lru_cache(maxsize=4096)
+def _template_name(template_dir: str, platform: str, command: str) -> str | None:
+    """索引で (機種, コマンド) に当たるテンプレートのファイル名。当たらない・複数に分かれるなら None。
+
+    parse_output の中の CliTable.ParseCmd と同じ引き方(索引は CliTable がクラスの変数に覚える)。
+    索引の読み取りの例外はそのまま上へ出す(覚えない。呼ぶ側が parse_output に任せる)。
+    """
+    index = clitable.CliTable("index", template_dir).index
+    row = index.GetRowMatch({"Command": command, "Platform": platform})
+    if not row:
+        return None  # 索引に無い組。parse_output が ParsingException(今と同じ文)にする
+    names = index.index[row]["Template"]
+    if ":" in names:
+        return None  # 複数のテンプレートの表をつなぐ組は、つなぎ方ごと parse_output に任せる
+    return names
+
+
+def _reusable_fsm(platform: str, command: str) -> TextFSM | None:
+    """使い回す TextFSM(Reset 済み)。覚えた道を使えないときは None。
+
+    ここで起きた例外は全部 None にして、parse_output に同じ入力で呼び直させる(同じ例外の種類と文がそのまま出る)。
+    textfsm・ntc-templates の版が変わって、ここで頼っている名前が無くなったときも同じ(速くならないだけで、結果は変わらない)。
+    """
+    try:
+        # 置き場所の決め方(環境変数 NTC_TEMPLATES_DIR → 同梱)は parse_output と同じにしたいので、公開されていない
+        # _get_template_dir を呼ぶ。名前が無くなれば AttributeError で parse_output の道に落ちる
+        template_dir = ntc_parse._get_template_dir()
+        name = _template_name(template_dir, platform, command)
+        if name is None:
+            return None
+        fsms = getattr(_THREAD_FSMS, "fsms", None)
+        if fsms is None:
+            fsms = _THREAD_FSMS.fsms = {}
+        fsm = fsms.get((template_dir, name))
+        if fsm is None:
+            # 開き方は CliTable._TemplateNamesToFiles と同じ(文字コードを指定しない)。違えると読める文字が変わりうる
+            with open(os.path.join(template_dir, name)) as handle:
+                fsm = TextFSM(handle)
+            fsms[(template_dir, name)] = fsm
+        fsm.Reset()  # 前の読み取りの行・Filldown の値・状態を捨てる(新しく作った TextFSM と同じ状態にする)
+        return fsm
+    except Exception:  # 覚えた道を使わず、parse_output に同じ入力で同じ例外を出させる
+        return None
+
+
+def parse_template_rows(platform: str, command: str, data: str) -> list[dict[str, Any]]:
+    """ntc-templates の parse_output(platform=, command=, data=)と同じ結果を返す。速くするため TextFSM を使い回す。
+
+    例外も parse_output と同じ(索引に無い組は ParsingException、テンプレートの Error は TextFSMError)。
+    """
+    fsm = _reusable_fsm(platform, command)
+    if fsm is None:
+        return parse_output(platform=platform, command=command, data=data)
+    records = fsm.ParseText(data)  # テンプレートの Error などの例外は、parse_output のときと同じものがそのまま出る
+    try:
+        # 値の文字列への直し方(List の値の中の辞書など)を parse_output と同じにするため、CliTable と同じく TextTable に入れてから読む
+        table = texttable.TextTable()
+        table.header = fsm.header
+        for record in records:
+            table.Append(record)
+        header = [name.lower() for name in table.header]
+        return [dict(zip(header, row)) for row in table]
+    except Exception:  # textfsm の版が変わって TextTable の使い方が合わなくなったときは、今の道で読み直す
+        return parse_output(platform=platform, command=command, data=data)
 
 
 @dataclass
@@ -531,8 +613,8 @@ def compare_show(
     if not platform or not command:
         return fallback(_T["no_platform_command"])
     try:
-        rows_before = parse_output(platform=platform, command=command, data=before)
-        rows_after = parse_output(platform=platform, command=command, data=after)
+        rows_before = parse_template_rows(platform, command, before)
+        rows_after = parse_template_rows(platform, command, after)
     except (ParsingException, CliTableError, TextFSMError) as exc:
         # テンプレートなし(index に組がない)もここに来る
         return fallback(_T["ntc_failed"].format(error=exc))

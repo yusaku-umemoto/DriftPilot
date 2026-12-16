@@ -16,6 +16,9 @@ builtin-default とみなす(ファイルは書き換えない。次に保存す
 
 書く関数は設定画面(screen_model/settings_model.py)が使う。どれもファイルを読み直してから直し、同じフォルダの一時ファイルに
 書いて os.replace で置き換える(llm_profiles と同じ書き方。途中で落ちても壊れたファイルを残さない)。UTF-8・改行 \\n。
+
+版をまたいで同じファイルを使うとき(2026-12 設計側の決定。llm_profiles と同じ): 知らないキー(ファイルの一番外・各件の中)は
+読み飛ばし、書き直すときにそのまま残す(PromptProfiles.extra・PromptProfile.extra)。
 """
 
 import hashlib
@@ -25,7 +28,7 @@ import re
 import tempfile
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +55,9 @@ RETIRED_BUILTIN_IDS = ("builtin-review", "builtin-security")
 _USER_ID = re.compile(r"[0-9a-f]{32}")
 
 _UNSET: Any = object()  # update_prompt_profile で「渡していない」を区別する
+# 今の版が知っているキー(ほかのキーは extra に入れて、書き直すときに残す)
+_ITEM_KEYS = frozenset({"id", "name", "template"})
+_TOP_KEYS = frozenset({"schema_version", "active", "profiles"})
 
 
 def _err(key: str, **values: object) -> str:
@@ -74,6 +80,8 @@ class PromptProfile:
     builtin: bool = False
     # 最初から入っているものだけが持つ、もう一方の言語の名前(ADR-0190。名前で探す・重なりを見るときに、表示名と同じに扱う)
     other_names: tuple[str, ...] = ()
+    # ファイルの件にあった、今の版の知らないキーと値(ファイルの順)。書き直すときにそのまま残す。比べない・表示しない
+    extra: tuple[tuple[str, Any], ...] = field(default=(), compare=False, repr=False)
 
 
 # 最初から入っている3つの名前(id → (日本語, 英語))。英語の版のソースに日本語を置けないので、messages_en ではなくここに置く(REQ-258)。
@@ -102,11 +110,15 @@ BUILTIN_IDS = tuple(p.id for p in BUILTIN_PROFILES)
 
 @dataclass(frozen=True)
 class PromptProfiles:
-    """使用中の id と、利用者のプロファイル(ファイルの順)。digest は読んだファイルのバイト列の sha256(無ければ None)。"""
+    """使用中の id と、利用者のプロファイル(ファイルの順)。digest は読んだファイルのバイト列の sha256(無ければ None)。
+
+    extra はファイルの一番外の、今の版の知らないキーと値(書き直すときに残す。比べない・表示しない)。
+    """
 
     active: str = BUILTIN_DEFAULT_ID
     profiles: tuple[PromptProfile, ...] = ()
     digest: str | None = None
+    extra: tuple[tuple[str, Any], ...] = field(default=(), compare=False, repr=False)
 
     def all(self) -> tuple[PromptProfile, ...]:
         """最初から入っている3つを先に、その後に利用者のプロファイルをファイルの順で。"""
@@ -191,7 +203,8 @@ def _profile(item: Any, index: int, path: Path) -> PromptProfile:
     if not isinstance(profile_id, str) or _USER_ID.fullmatch(profile_id) is None:
         # builtin- の id は最初から入っているものだけ(ファイルの profiles には書けない)
         raise SettingsError(_err("id_form", where=where))
-    return replace(prompt_from_item(item.get("name"), item.get("template"), where), id=profile_id)
+    extra = tuple((k, v) for k, v in item.items() if k not in _ITEM_KEYS)
+    return replace(prompt_from_item(item.get("name"), item.get("template"), where), id=profile_id, extra=extra)
 
 
 def prompt_from_item(name: Any, template: Any, where: str) -> PromptProfile:
@@ -254,19 +267,25 @@ def load_prompt_profiles(path: Path) -> PromptProfiles:
         active = BUILTIN_DEFAULT_ID
     if not isinstance(active, str) or active not in {*BUILTIN_IDS, *(p.id for p in profiles)}:
         raise SettingsError(_err("active_id", path=path))
-    return PromptProfiles(active=active, profiles=tuple(profiles), digest=hashlib.sha256(raw).hexdigest())
+    extra = tuple((k, v) for k, v in data.items() if k not in _TOP_KEYS)
+    return PromptProfiles(active=active, profiles=tuple(profiles), digest=hashlib.sha256(raw).hexdigest(), extra=extra)
 
 
 # --- 書く(設定画面用。REQ-116 §3) ---
 
 
 def _to_json(profiles: PromptProfiles) -> dict[str, Any]:
-    """最初から入っている3つは書かない(active にだけ id が入る)。"""
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "active": profiles.active,
-        "profiles": [{"id": p.id, "name": p.name, "template": p.template} for p in profiles.profiles],
-    }
+    """最初から入っている3つは書かない(active にだけ id が入る)。読んだときの知らないキーは、件の中・一番外にそのまま残す。"""
+    items = []
+    for p in profiles.profiles:
+        item: dict[str, Any] = {"id": p.id, "name": p.name, "template": p.template}
+        for key, value in p.extra:
+            item.setdefault(key, value)
+        items.append(item)
+    data: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "active": profiles.active, "profiles": items}
+    for key, value in profiles.extra:
+        data.setdefault(key, value)
+    return data
 
 
 def _write(path: Path, profiles: PromptProfiles) -> None:

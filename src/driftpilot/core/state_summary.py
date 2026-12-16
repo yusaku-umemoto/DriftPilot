@@ -18,10 +18,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal
 
-from ntc_templates.parse import ParsingException, _get_template_dir, parse_output
-from textfsm import TextFSMError, clitable
-from textfsm.clitable import CliTableError
 
+from driftpilot.compare_parts import diff_engine_first
 from driftpilot.core.compare_all import MultiCompareOutcome, PairResult
 from driftpilot.raw_keys import (
     DEFAULT_RAW_OPTIONS,
@@ -213,12 +211,19 @@ def target_kind(command: str | None) -> TargetSpec | None:
 
 
 def _parse_rows(platform: str, command: str, text: str) -> list[dict[str, Any]]:
-    """ntc-templates で表に読む(誤りは ParsingException・CliTableError・TextFSMError)。差し替えて確かめるための 1 か所。"""
-    return parse_output(platform=platform, command=command, data=text)
+    """ntc-templates で表に読む(誤りは ParsingException・CliTableError・TextFSMError)。差し替えて確かめるための 1 か所。
+
+    比較と同じ parse_template_rows(parse_output と同じ結果。テンプレートの解釈を使い回す)で読む。
+    """
+    diff_engine_first()
+    from driftpilot.diff_engine.show import parse_template_rows
+    return parse_template_rows(platform, command, text)
 
 
 @lru_cache(maxsize=1)
 def _template_index() -> Any:
+    from textfsm import clitable
+    from ntc_templates.parse import _get_template_dir
     return clitable.CliTable("index", _get_template_dir()).index
 
 
@@ -472,6 +477,9 @@ def _read_platform(
     replacements: CompiledReplacements,
 ) -> PairReading | None:
     """1 つの機種で読む。読めなかった(読みの誤り・0 行・見出しの列が無い・鍵が重なった・空)ときは None。"""
+    from ntc_templates.parse import ParsingException
+    from textfsm.clitable import CliTableError
+    from textfsm import TextFSMError
     try:
         rows_before = _parse_rows(platform, command, before)
         rows_after = _parse_rows(platform, command, after)

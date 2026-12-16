@@ -26,7 +26,6 @@ from typing import Any
 from driftpilot.gui_web.bridge import _failure
 from driftpilot.llm_analyzer import LLMClient, LLMConnectionError, LLMResponseError, normalize_newlines
 from driftpilot.llm_analyzer.follow_up import check_question, prompt_too_long
-from driftpilot.llm_analyzer.masking import Masker, has_unseen_char, normalize_words
 from driftpilot.llm_analyzer.payload import FULL_TEXT_OMITTED, build_after_text
 from driftpilot.llm_analyzer.rule_suggestion import KINDS, build_rule_prompt, check_rule, read_rule_answer
 from driftpilot.llm_constants import DEFAULT_MAX_PROMPT_CHARS
@@ -250,6 +249,7 @@ class RuleAi:
         使用中のプロファイルの接続先かモデル・上限が違えば送らない。秘密の語が違えば、今の語で送る文を _compose で作り直し、
         断られるか確認の文と 1 字でも違えば送らない(同じなら送ってよい)。設定を読めないときは、理由の文(_prepare と同じ)。
         """
+        from driftpilot.llm_analyzer.masking import normalize_words
         if pending.basis is None:
             return REREAD_NOT_SENT["secret_words"]  # 起きないはずの形。確かめられないので送らない
         try:
@@ -292,6 +292,7 @@ class RuleAi:
         _prepare(確認を作る)と _reread(承認の直前に作り直す)が同じ道を通る(REQ-371)。
         max_prompt_chars は送る文全体の上限(_prepare は読んだ設定の値、_reread は読み直した値。ADR-0259 決定3)。
         """
+        from driftpilot.llm_analyzer.masking import Masker
         refusal = check_question(description, words, max_chars=MAX_DESCRIPTION_CHARS)
         if refusal is not None:
             return RULE_AI_DESCRIPTION_REFUSED.get(refusal, RULE_AI_DESCRIPTION_REFUSED["unsent"])
@@ -316,6 +317,7 @@ class RuleAi:
         self, pasted: str, description: str, kind: str, selection: str | None = None
     ) -> tuple[str | None, _Pending | None, dict[str, Any] | None]:
         """(送れない理由の文, 確認を待つもの, 確認の中身)。ロックの中で呼ぶ。"""
+        from driftpilot.llm_analyzer.masking import has_unseen_char, normalize_words
         try:
             settings = load_settings(**self._where, read_prompt=False)
         except SettingsError as exc:

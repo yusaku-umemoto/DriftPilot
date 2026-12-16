@@ -48,7 +48,7 @@ alias driftpilot=/Applications/DriftPilot.app/Contents/MacOS/driftpilot-cli
 
 | 項目 | 決まり |
 |---|---|
-| `compare`・`batch` の終了コード | `0` 差分なし・`1` 差分あり・`2` エラー（文は標準エラー）・`3` 選択待ち（ファイルに複数のコマンドの出力があり、どれを比べるか選ぶ必要がある。[端末のログ](#複数のコマンドが入った端末のログ)を見てください）。`batch` は全部の組のうち一番重い状態を返します（2 > 3 > 1 > 0） |
+| `compare`・`batch` の終了コード | `0` 差分なし・`1` 差分あり・`2` エラー（文は標準エラー）・`3` 選択待ち（ファイルに複数のコマンドの出力があり、どれを比べるか選ぶ必要がある。[端末のログ](#複数のコマンドが入った端末のログ)を見てください）。`batch` は全部の組のうち一番重い状態を返します（2 > 3 > 1 > 0）。片側にしかないファイルがあるときは、ほかが差分なしでも `1` です（集計の後に、片側だけの数を出します）。Ctrl+C で止めたときは `130` です |
 | `llm-check` の終了コード | `0` つながった・`1` 送ったが失敗した・`2` 送らなかった（モデルやキーが無い、確認で止めた） |
 | `selfcheck` の終了コード | `0` すべて OK・`1` 欠けているものがある |
 | 標準出力 | 結果だけ（文字か JSON）。パイプやリダイレクトにそのまま使えます |
@@ -57,7 +57,7 @@ alias driftpilot=/Applications/DriftPilot.app/Contents/MacOS/driftpilot-cli
 | ファイル | `--save`・`--output`・`--summary`・`--write-manifest`（表のコマンドの `--output`）を付けたときだけ書きます。**既にあるファイルは上書きしません**（終了コード 2 で止まります。表のコマンド `patterns`・`show-commands`・`mask-patterns` だけは `--force` で上書きできます。`/dev/null` も「既にあります」になるので、捨てるときは `--quiet` と標準出力のリダイレクトを使います）。`--save DIR` のフォルダーは先に作っておきます |
 | 入力 | ファイルだけ（標準入力の `-` は使えません）。UTF-8（BOM の有無を問わず）・BOM 付きの UTF-16・Shift_JIS（cp932）を読みます。BOM の無い UTF-16 は、ほかの形で読めず、UTF-16 の確かな形のときだけ読み、注意で知らせます。おかしな形で写した文字も、比べる前に戻します（RTF、HTML の `<pre>`、行番号や全行に同じ印が付いたもの、共通の字下げ、端末で折り返された FortiGate の行）。戻したときは注意で知らせます |
 | 既定の比較 | `--mode both`（構造化比較と単純比較）・`--kind config`・Cisco 系の読み方。FortiGate・Si-R などを見分けるには `--platform auto` を付けます |
-| 結果の秘密 | 文字・JSON の結果と保存したファイルには、パスワードなどの元の値がそのまま入ります。config と同じように扱ってください。伏せるのは AI に送る中身だけです |
+| 結果の秘密 | 文字・JSON の結果と保存したファイルには、パスワードなどの元の値がそのまま入ります。config と同じように扱ってください。マスキングするのは AI に送る中身だけです |
 
 一番短い使い方:
 
@@ -202,7 +202,7 @@ driftpilot compare before.cfg after.cfg --platform auto --format json \
 ```bash
 mkdir -p results
 driftpilot compare before.cfg after.cfg --save results/
-# 標準エラー: 注意: 比較結果を results/20261203-221448_compare.json に保存しました。入力の設定値を伏せずにそのまま含みます。…
+# 標準エラー: 注意: 比較結果を results/20261203-221448_compare.json に保存しました。入力の設定値をマスキングせずにそのまま含みます。…
 ```
 
 ## 単純比較のオプション
@@ -439,6 +439,7 @@ driftpilot batch pairs.yaml --output results.jsonl --summary summary.json --save
 | `--summary PATH` | 集計を JSON で書く（下） |
 | `--save DIR` | 組ごとの結果を 1 つずつファイルに保存する（フォルダーは先に作る） |
 | `--quiet` | 集計を標準エラーに出さない |
+| `--jobs N` | 別のプロセスで、N 組まで同時に比べる（既定 1 = 1 組ずつ。CPU の数と組の数は超えない）。出る物と終了コードは `--jobs 1` と同じで、行は組のファイルの順のまま。`--llm`・`--llm-dry-run` と一緒のときは使わない |
 | AI のオプション | `--llm`・`--llm-dry-run`・`--llm-max-diffs N`・`--llm-max-total-diffs N`・`--llm-profile`・`--llm-prompt-profile`・`--llm-no-premise`（[AI での解析](#ai-での解析)） |
 
 JSON Lines の各行には、`job`（`id`・`label`・`index`）・`settings`（`mode`・`kind`・`platform` など）・`inputs`・`result`（`compare --format json` と同じ形）・`tools` があります。組ごとの状態を並べる例:
@@ -480,7 +481,7 @@ driftpilot batch pairs.yaml --quiet \
 [llm]
 model = "gpt-4o-mini"
 base_url = "https://api.openai.com/v1"      # OpenAI 互換の接続先
-# extra_secret_words = ["site-token"]       # 伏せる語を足す（この語を含む行を伏せる）
+# extra_secret_words = ["site-token"]       # 秘密語を足す（この語を含む行をマスキングする）
 # max_diffs = 100                           # 1 組あたりの上限
 # max_total_diffs = 1000                    # 全部の組の合計の上限
 # max_prompt_chars = 600000                 # AI に送る文の上限（文字。100,000〜2,000,000）
@@ -500,7 +501,7 @@ driftpilot llm-check --yes      # 聞かない（スクリプトではこちら�
 
 ### 下見してから送る
 
-必ず先に下見してください。`--llm-dry-run` は、伏せた後に送る中身をそのまま出し、何も送りません（モデルやキーが無くても使えます）。
+必ず先に下見してください。`--llm-dry-run` は、マスキング後に送る中身をそのまま出し、何も送りません（モデルやキーが無くても使えます）。
 
 ```bash
 driftpilot compare cisco/before.cfg cisco/after.cfg --llm-dry-run
@@ -520,7 +521,7 @@ AI 解析: 未実施(送信内容の確認だけです(--llm-dry-run)。送信�
 === ここまで ===
 ```
 
-SNMP のコミュニティ名が `<secret:1>`・`<secret:2>` に伏せられています。確かめたら送ります。
+SNMP のコミュニティ名が `<secret:1>`・`<secret:2>` にマスキングされています。確かめたら送ります。
 
 ```bash
 driftpilot compare before.cfg after.cfg --platform auto --llm
@@ -538,17 +539,17 @@ driftpilot compare before.cfg after.cfg --platform auto --llm
 
 `batch` では、`--confirm` を付けない `--llm` は集計を出すだけです。`--confirm` を付けると組ごとに送ります。`--llm-max-total-diffs N` を超えると、全部送りません。
 
-伏せるもの: 秘密の語（パスワード・鍵・SNMP のコミュニティなど）がある行の値を `<secret:N>` にします。同じ値は同じ番号になります。安全に伏せられない行は送りません。`driftpilot mask-patterns` で表の全部が出ます。
+マスキングするもの: 秘密の語（パスワード・鍵・SNMP のコミュニティなど）がある行の値を `<secret:N>` にします。同じ値は同じ番号になります。安全にマスキングできない行は送りません。`driftpilot mask-patterns` で表の全部が出ます。
 
 ## そのほかのコマンド
 
 | コマンド | 働き |
 |---|---|
 | `selfcheck` | 同梱の部品とデータがそろっているかを確かめる。ネットワークを使わず、何も書きません。`--format json` もあります |
-| `mask-patterns` | AI に送る前に伏せるものの表を出す（`--format markdown\|json`・`--output PATH`） |
+| `mask-patterns` | AI に送る前にマスキングするものの表を出す（`--format markdown\|json`・`--output PATH`） |
 | `patterns` | config の読み方が対応しているものを出す（`--platform fortinet` などで、その機種の読み方） |
 | `show-commands` | 比べ方を知っている show コマンドの表を出す |
-| `coverage`・`coverage-show`・`mask-coverage` | 自分の config を、読み方・テンプレート・伏せる表がどれだけ読めるかを測る（実機の config を手元で確かめる用。くわしくは `--help`） |
+| `coverage`・`coverage-show`・`mask-coverage` | 自分の config を、読み方・テンプレート・マスキングの表がどれだけ読めるかを測る（実機の config を手元で確かめる用。くわしくは `--help`） |
 | `gui` | 画面を開く（ソースから入れたとき） |
 
 `selfcheck` の出力:
@@ -596,7 +597,7 @@ driftpilot pilot-call config-facts --request request.json # 1 つの config を�
 ```
 
 - 標準出力は 1 行に 1 つの JSON です。受け付けると `accepted`、最後に `result` か `error` を出します
-- `compare` は、`output_dir`（空のフォルダー）に 2 つのファイルを書きます。`result.json` は伏せていない結果、`masked_payload.txt` は AI に渡せるように伏せた差分です
+- `compare` は、`output_dir`（空のフォルダー）に 2 つのファイルを書きます。`result.json` はマスキングしていない結果、`masked_payload.txt` は AI に渡せるようにマスキングした差分です
 - 終了コードは `0` 差分なし・`1` 差分あり・`2` エラー・`3` 選択待ち・`130` 止めた
 - 標準入力を閉じると止まります。終わるまで開いたままにしてください
 - `records-list`・`records-export`・`records-delete`・`records-import` は、更新に失敗したときの記録を扱います

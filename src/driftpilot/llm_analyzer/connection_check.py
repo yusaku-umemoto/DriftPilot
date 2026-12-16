@@ -27,6 +27,7 @@ CheckKind = Literal[
     "not_found",
     "rate_limited",
     "connection",
+    "redirect",
     "error",
     "no_key",
     "no_model",
@@ -37,11 +38,13 @@ CheckKind = Literal[
 # 送らずに終わった分類(placeholder_base_url は接続先に <リソース名> などの目印が残っているとき。REQ-100 §5。
 # cli_not_found は CLI の形式で CLI のプログラムが見つからないとき。REQ-102)
 NOT_SENT: frozenset[str] = frozenset({"no_key", "no_model", "unavailable", "placeholder_base_url", "cli_not_found"})
+# 転送(3xx。REQ-433)。どの接続も転送には従わないので、転送の応答は送った後の失敗。接続先の URL の誤りを疑う
+REDIRECT_STATUS_CODES = range(300, 400)
 
 
 @dataclass(frozen=True)
 class ConnectionCheckResult:
-    """接続テストの結果。応答の本文は入れない。status_code は error のときだけ(分かれば)。
+    """接続テストの結果。応答の本文は入れない。status_code は error と redirect のときだけ(分かれば)。
 
     response_shape は custom-http-json で応答の JSON が読めたときの形の木(名前と型だけ)。ほかは None。
     """
@@ -73,6 +76,8 @@ def _from_status(status_code: int | None) -> ConnectionCheckResult:
         return ConnectionCheckResult("not_found")
     if status_code == 429:
         return ConnectionCheckResult("rate_limited")
+    if status_code is not None and status_code in REDIRECT_STATUS_CODES:
+        return ConnectionCheckResult("redirect", status_code)
     return ConnectionCheckResult("error", status_code)
 
 

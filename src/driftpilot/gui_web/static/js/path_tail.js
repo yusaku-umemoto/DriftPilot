@@ -64,13 +64,19 @@ export function namePathCell(value, start = false) {
 }
 
 // root の中の .pilot-path のうち、切れているものに data-clipped="true" を付ける（隠れている行は幅が 0 なので外す）。
+// 先に全部の箱の幅を読み、その後で全部の印を書く（読むと書くを箱ごとに交互にすると、書いた後の読みのたびにレイアウトをやり直すため）。
+// 印が変えるのは「…」（箱の上に重ねる絶対位置の ::before）と中の寄せ方だけで、箱と中の幅は変わらないので、読む順を変えても判定は同じ
 export function fitPaths(root) {
-  for (const box of root.querySelectorAll(".pilot-path")) {
+  const boxes = Array.from(root.querySelectorAll(".pilot-path"));
+  const clipped = boxes.map((box) => {
     const inner = box.firstElementChild;
-    if (inner !== null && box.clientWidth > 0 && inner.scrollWidth > box.clientWidth) {
+    return inner !== null && box.clientWidth > 0 && inner.scrollWidth > box.clientWidth;
+  });
+  boxes.forEach((box, index) => {
+    if (clipped[index]) {
       box.dataset.clipped = "true";
     } else {
       delete box.dataset.clipped;
     }
-  }
+  });
 }

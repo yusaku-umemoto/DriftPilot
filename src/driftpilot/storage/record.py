@@ -9,26 +9,27 @@
 
 import copy
 import dataclasses
+import functools
 import hashlib
 import json
 import os
 import re
 import types
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, TypedDict, Union, get_args, get_origin, get_type_hints, is_typeddict
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict, Union, get_args, get_origin, get_type_hints, is_typeddict
 
 import driftpilot
-from driftpilot.config_parser import platforms
-from driftpilot.config_parser.family_hint import AUTO_PLATFORM
+if TYPE_CHECKING:
+    from driftpilot.config_parser import registry
+    from driftpilot.diff_engine import NormalizationRule
+from driftpilot.compare_parts import diff_engine_first
+from driftpilot.platform_names import AUTO_PLATFORM
 from driftpilot.core import SCHEMA_VERSION, CompareOutcome, CompareRequest
-from driftpilot.core.compare import effective_rules
-from driftpilot.core.types import SIDES, Conversation, KindChoice, Mode
+from driftpilot.core.types import SIDES, Conversation, KindChoice, Mode, bind_diff_types
 from driftpilot.coverage_report import FOLD_VERSION
-from driftpilot.diff_engine import NormalizationRule
-from driftpilot.diff_engine.normalization import builtin_rules, select_rules
 from driftpilot.messages import STORE_TEXTS as _T
 from driftpilot.raw_keys import RawOptionsError, options_from_plain, options_to_plain
 from driftpilot.segmentation import Exposure
@@ -58,6 +59,8 @@ RESULT_RAW_OPTIONS_KEY = "options"
 # REQ-242 で足した result の項目(ADR-0179 決定2)。AI の答えがあり、やり取りのどれかに値があるときだけ書く
 # (答えが無い保存・やり取りの無い保存は今と1文字も変えない)。版を据え置いたため、無い保存も読む(None)
 CONVERSATION_KEY = "conversation"
+# 保存の turns の中の、会話に足した差分の件の種類(REQ-434 / ADR-0285 決定8)。kind の無い件は今までの {question, answer}
+ADDED_DIFF_KIND = "added_diff"
 # REQ-281 で足した result.show の項目(ADR-0200)。表で比べたときも単純比較を流し、説明できなかった行の数を持つ。
 # 版を据え置いたため、これが無い保存(REQ-281 より前)も 0 として読む(show の組は method が structured か raw のまま)
 SHOW_UNEXPLAINED_KEY = "unexplained_lines"
@@ -78,6 +81,11 @@ LINE_HITS_KEY = "line_hits"  # result.raw.options.line_hits(行ごとに当た�
 DEFAULT_LABEL = "compare"
 _UNSAFE_LABEL = re.compile(r"[^A-Za-z0-9._-]")
 _MISSING = object()
+# 保存の形の版(2026-12 設計側の決定)。SCHEMA_VERSION("1")は 0.2.16 までの公開した版が読める形。
+# "2" は、"1" しか知らない公開済みの版(0.2.16 以前)が形の誤りで断る物を含む保存だけに書く(required_schema_version)。
+# 今の版は両方を読み、ほかの値("3" 以上・無い・文字でない)は版の違いとして断る(ADR-0017 決定5)
+EXTENDED_SCHEMA_VERSION = "2"
+READABLE_SCHEMA_VERSIONS = (SCHEMA_VERSION, EXTENDED_SCHEMA_VERSION)
 
 
 # メタ情報の形。読み込みでは result と同じく型ヒントに従って検査し、欠けた項目・型の違いを拒否する。
@@ -148,14 +156,16 @@ class StorageFormatError(StorageError):
 
 
 class UnsupportedSchemaVersion(StorageError):
-    """版が現在のものと違う。変換せずに拒否する(決定5)。"""
+    """版が今の版の読める版(READABLE_SCHEMA_VERSIONS)でない。変換せずに拒否する(決定5)。"""
 
     def __init__(self, where: str, found: Any) -> None:
         self.where = where
         self.found = found
-        self.expected = SCHEMA_VERSION
+        self.expected = SCHEMA_VERSION  # 今の版が "1" で書く形の版(読める版の全部は readable)
+        self.readable = READABLE_SCHEMA_VERSIONS
         shown = _T["none_label"] if found is _MISSING else repr(found)
-        super().__init__(_T["version_mismatch"].format(where=where, shown=shown, expected=repr(SCHEMA_VERSION)))
+        expected = ", ".join(repr(v) for v in READABLE_SCHEMA_VERSIONS)
+        super().__init__(_T["version_mismatch"].format(where=where, shown=shown, expected=expected))
 
 
 class StoredRecord(NamedTuple):
@@ -218,6 +228,9 @@ def _effective_rule_ids(request: CompareRequest, outcome: CompareOutcome) -> lis
 
     ルールは core と同じく、要求に無ければ同梱の機種のルール。config では --platform を機種として渡す(REQ-22)。
     """
+    diff_engine_first()
+    from driftpilot.diff_engine.normalization import select_rules
+    from driftpilot.core.compare import effective_rules
     if outcome.kind is None:
         return None
     platform = _used_platform(request, outcome) if outcome.kind == "config" else None
@@ -229,6 +242,8 @@ def _effective_rule_ids(request: CompareRequest, outcome: CompareOutcome) -> lis
 
 def _rules_fingerprint(request: CompareRequest, effective_ids: list[str] | None) -> str | None:
     """要求のルールの指紋。要求に無いときは、同梱のルールが選ばれたときだけ同梱のルールの指紋(A型・B型は None のまま)。"""
+    diff_engine_first()
+    from driftpilot.diff_engine.normalization import builtin_rules
     if request.rules is not None:
         return rules_fingerprint(request.rules)
     return rules_fingerprint(builtin_rules()) if effective_ids else None
@@ -254,6 +269,7 @@ def _config_platform(request: CompareRequest, outcome: CompareOutcome) -> str | 
     show と判定された結果や、種類が決まる前に止まった auto の結果は A型の表(今までどおり)。
     表が無い機種(fujitsu_srs)はエラーの結果なので、A型の表にする。
     """
+    from driftpilot.config_parser import platforms
     kind = outcome.kind or (request.kind if request.kind != "auto" else None)
     platform = _used_platform(request, outcome)
     if kind != "config" or platform not in platforms.FLAT_PLATFORMS:
@@ -269,10 +285,41 @@ def _used_platform(request: CompareRequest, outcome: CompareOutcome) -> str | No
 
 
 def _package_version(name: str) -> str | None:
+    """入っているパッケージの版。無ければ None。
+
+    プロセスの中で変わらないので、名前ごとに 1 回だけ読む(一括比較では保存の 1 行ごとに呼ばれ、メタデータを
+    探す時間が積もるため)。覚える鍵に読む関数(metadata.version)も入れるので、テストが差し替えれば読み直す。
+    """
+    return _read_package_version(name, metadata.version)
+
+
+@functools.lru_cache(maxsize=32)
+def _read_package_version(name: str, read: Callable[[str], str]) -> str | None:
     try:
-        return metadata.version(name)
+        return read(name)
     except metadata.PackageNotFoundError:
         return None
+
+
+# 表の指紋の覚え。機種の名前 → ((その機種の表, A型の表), 指紋)。表は同梱のもので、利用者の設定や環境変数では変わらない
+_FINGERPRINTS: dict[str | None, tuple[tuple[object, object], registry.PatternsFingerprint]] = {}
+
+
+def _patterns_fingerprint(platform: str | None) -> registry.PatternsFingerprint:
+    """platforms.patterns_fingerprint(platform) と同じ値。表が同じものの間は 1 回だけ計算して覚える。
+
+    指紋は platforms.FLAT_PLATFORMS のその機種の表(B型以降)か registry.ALL_PATTERNS(A型)だけから決まる。
+    覚えるときにその 2 つを持ち、同じもの(is)のときだけ覚えた値を返す。テストが表を差し替えれば計算し直す
+    (持っている間は差し替える前の表が消えないので、別の表を同じものと取り違えない)。
+    """
+    from driftpilot.config_parser import platforms, registry
+    tables = (platforms.FLAT_PLATFORMS.get(platform or ""), registry.ALL_PATTERNS)
+    hit = _FINGERPRINTS.get(platform)
+    if hit is not None and hit[0][0] is tables[0] and hit[0][1] is tables[1]:
+        return hit[1]
+    value = platforms.patterns_fingerprint(platform)
+    _FINGERPRINTS[platform] = (tables, value)
+    return value
 
 
 def _path(source_paths: Mapping[str, str | os.PathLike[str] | None], side: str) -> str | None:
@@ -329,7 +376,7 @@ def build_record(
             "command": seg.selected.command if seg and seg.selected else None,
             "default_exposure": exposure.state if exposure else None,
         }
-    fp = platforms.patterns_fingerprint(_config_platform(request, outcome))
+    fp = _patterns_fingerprint(_config_platform(request, outcome))
     effective_ids = _effective_rule_ids(request, outcome)
     settings: dict[str, Any] = {
         "mode": request.mode,
@@ -367,7 +414,7 @@ def build_record(
         del result[CONVERSATION_KEY]  # 答えが無い・やり取りの無い保存は今と1文字も変えない(auto_platform と同じ)
     else:
         result[CONVERSATION_KEY] = conversation
-    return {
+    record = {
         "schema_version": SCHEMA_VERSION,
         "saved_at": saved_at.isoformat(timespec="seconds"),
         "inputs": inputs,
@@ -382,6 +429,35 @@ def build_record(
         "contains_config_values": True,
         "result": result,
     }
+    _stamp_schema_version(record)
+    return record
+
+
+def required_schema_version(record: Mapping[str, Any]) -> str:
+    """保存(build_record の形の dict。一括比較の行も同じ)を書くときの schema_version。
+
+    "1" しか知らない公開済みの版(0.2.16 以前)が形の誤りで断る物を含むときだけ EXTENDED_SCHEMA_VERSION("2")。
+    含まなければ SCHEMA_VERSION("1")のまま(古い版でも開ける保存を、開けなくしない)。
+    今その物に当たるのは、result.conversation.turns の種類のある件(足した差分 added_diff。REQ-434)だけ。
+
+    0.2.16 の読み方が断る形を足したら、ここに足す。断るのは、0.2.16 の型に無い Literal の値・0.2.16 が必須として読む欄の欠けや型の違い・
+    settings.raw_options の知らないキー・turns の question と answer の無い件など(知らないキーは、ほかの所では読み飛ばす)。
+    tests/test_saved_record_versions.py が、0.2.16 が読める形の一覧(tests/saved_record_v1.py)の外の物を "1" で書くと落ちる。
+    """
+    result = record.get("result")
+    conversation = result.get(CONVERSATION_KEY) if isinstance(result, Mapping) else None
+    turns = conversation.get("turns") if isinstance(conversation, Mapping) else None
+    if isinstance(turns, list) and any(isinstance(turn, Mapping) and "kind" in turn for turn in turns):
+        return EXTENDED_SCHEMA_VERSION
+    return SCHEMA_VERSION
+
+
+def _stamp_schema_version(record: dict[str, Any]) -> None:
+    """最上位と result の schema_version を、中身に合う版(required_schema_version)にする。キーの並びは変えない。"""
+    version = required_schema_version(record)
+    record["schema_version"] = version
+    if isinstance(result := record.get("result"), dict) and "schema_version" in result:
+        result["schema_version"] = version
 
 
 def conversation_plain(outcome: CompareOutcome) -> dict[str, Any] | None:
@@ -401,10 +477,19 @@ def _plain_conversation(conversation: Conversation | None, answered: bool) -> di
         return None
     if conversation.first_request is None and conversation.profile is None and not conversation.turns:
         return None
+    # 足した差分(REQ-434)は、その質問の件の直前に種類 added_diff の 1 件として入れる。足した差分が無ければ今と同じバイト
+    added: dict[int, list[tuple[str, str]]] = {}
+    for position, title, text in conversation.added:
+        added.setdefault(position, []).append((title, text))
+    turns: list[dict[str, Any]] = []
+    for index, (question, answer) in enumerate(conversation.turns):
+        for title, text in added.get(index, ()):
+            turns.append({"kind": ADDED_DIFF_KIND, "title": title, "text": text})
+        turns.append({"question": question, "answer": answer})
     return {
         "first_request": conversation.first_request,
         "profile": conversation.profile,
-        "turns": [{"question": question, "answer": answer} for question, answer in conversation.turns],
+        "turns": turns,
     }
 
 
@@ -414,7 +499,8 @@ def resaved_record(
     """開いた保存(読み込んだ dict)を保存し直す中身(REQ-242 §4)。元の dict は変えずに写しを返す。
 
     替えるのは最上位の saved_at(同じ場所に入れる)と result.conversation(conversation_plain と同じ決まりで、置き換えるか、
-    足すか、消す)だけ。ほかのキー・値・並びはそのまま残す。答えがあるかは保存の result.llm で決める。
+    足すか、消す)と、それに合わせた schema_version(required_schema_version)だけ。ほかのキー・値・並びはそのまま残す。
+    答えがあるかは保存の result.llm で決める。
     attachments_sent が真(開いた後の続けての質問でファイルのままの添付を渡した。REQ-423)なら、result.llm に
     attachments_sent: true を足す(真偽だけ。偽のときは足さず、開いた保存の印はそのまま残る)。
     """
@@ -432,6 +518,8 @@ def resaved_record(
         result.pop(CONVERSATION_KEY, None)
     else:
         result[CONVERSATION_KEY] = plain
+    # 版は替えた中身に合わせ直す(足した差分を足せば "2"、無くなれば "1")。今の版が読めた保存は、ほかの所に 0.2.16 が断る物を持たない
+    _stamp_schema_version(copied)
     return copied
 
 
@@ -494,16 +582,21 @@ def load_raw(path: str | os.PathLike[str]) -> tuple[Any, StoredRecord]:
 
 def from_record(record: Any) -> StoredRecord:
     """build_record の形の dict を読む。版を最初に確かめ、違えば組み立てずに拒否する。"""
+    # 結果の型の注釈(差分の部品の型)は TYPE_CHECKING の下にある。組み立てで実行時に読み解くので、先に結び付ける(ADR-0290)。
+    # 保存した結果を組み立てる入口はここだけ(load・load_raw もここを通る)
+    bind_diff_types()
     if not isinstance(record, dict):
         raise StorageFormatError(_T["file_not_object"])
     found = record.get("schema_version", _MISSING)
-    if found != SCHEMA_VERSION or type(found) is not str:
+    if type(found) is not str or found not in READABLE_SCHEMA_VERSIONS:
         raise UnsupportedSchemaVersion("schema_version", found)
     result = record.get("result")
     if isinstance(result, dict):
         found = result.get("schema_version", _MISSING)
-        if found != SCHEMA_VERSION or type(found) is not str:
+        if type(found) is not str or found not in READABLE_SCHEMA_VERSIONS:
             raise UnsupportedSchemaVersion("result.schema_version", found)
+        # "2" は保存の印(0.2.16 以前の版に断らせるため)。組み立てる結果は今の版の結果の形なので、結果の版は SCHEMA_VERSION にする
+        result = {**result, "schema_version": SCHEMA_VERSION}
     missing = [k for k in RECORD_KEYS if k not in record]
     if missing:
         raise StorageFormatError(_T["file_missing_items"].format(names=", ".join(missing)))
@@ -591,14 +684,34 @@ def _read_conversation(value: Any) -> Any:
     if not isinstance(turns, list):
         raise _fail(f"{where}.turns", _T["not_array"])
     pairs = []
+    added: list[list[Any]] = []
+    waiting: list[Any] | None = None  # 直前に読んだ足した差分の件。直後に質問の件が来るときだけ受ける
     for index, turn in enumerate(turns):
         if not isinstance(turn, dict):
             raise _fail(f"{where}.turns[{index}]", _T["not_object"])
+        if "kind" in turn:
+            # 足した差分の件(REQ-434)。ほかの種類は形の誤り。題と文は文字で、直後が質問の件のときだけ受ける
+            if turn["kind"] != ADDED_DIFF_KIND:
+                raise _fail(f"{where}.turns[{index}].kind", _T["unexpected_value"].format(value=turn["kind"]))
+            if waiting is not None:
+                raise _fail(f"{where}.turns[{index}]", _T["unexpected_value"].format(value=ADDED_DIFF_KIND))
+            absent = [name for name in ("title", "text") if name not in turn]
+            if absent:
+                raise _fail(f"{where}.turns[{index}]", _T["missing_items"].format(names=", ".join(absent)))
+            if not isinstance(turn["title"], str) or not isinstance(turn["text"], str):
+                raise _fail(f"{where}.turns[{index}]", _T["not_str"])
+            waiting = [len(pairs), turn["title"], turn["text"]]
+            continue
         absent = [name for name in ("question", "answer") if name not in turn]
         if absent:
             raise _fail(f"{where}.turns[{index}]", _T["missing_items"].format(names=", ".join(absent)))
+        if waiting is not None:
+            added.append(waiting)
+            waiting = None
         pairs.append([turn["question"], turn["answer"]])
-    return {**value, "turns": pairs}
+    if waiting is not None:
+        raise _fail(f"{where}.turns[{len(turns) - 1}]", _T["missing_items"].format(names="question"))
+    return {**value, "turns": pairs, "added": added}
 
 
 def _fill_llm_mask_secrets(result: dict[str, Any]) -> dict[str, Any]:

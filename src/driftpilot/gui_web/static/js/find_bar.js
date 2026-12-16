@@ -76,18 +76,35 @@ function escapePattern(query) {
   return query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// value の中の query の当たり（[始まり, 終わり] を前から順に。重ならない）。大文字と小文字は区別せず、式ではなくそのままの文字。空の文字は当たりなし。
-// ログビューアーの findHits と同じ探し方
-export function findRanges(value, query) {
-  const found = [];
-  if (typeof value !== "string" || typeof query !== "string" || query === "" || value === "") {
-    return found;
+// query の当たりを探す関数 (value) => 当たり を返す。当たりの形と探し方は findRanges と同じ。
+// 式は query ごとに 1 回だけ作り、表のセルごとに使い回す（セルごとに作ると、とても大きい表で探すのが遅いため）。
+// g の付いた式の exec は、次に探し始める位置を式の lastIndex に残す。探し始める前に 0 に戻し、当たりが無くなるまで回す
+// （最後に null を返すとき exec が lastIndex を 0 に戻すので、次のセルは頭から探す）。query は空でないので当たりの長さは 1 以上で、
+// lastIndex は当たるたびに進む（同じ位置で止まらない）
+export function rangeFinder(query) {
+  if (typeof query !== "string" || query === "") {
+    return () => [];
   }
   const pattern = new RegExp(escapePattern(query), "gi");
-  for (const match of value.matchAll(pattern)) {
-    found.push([match.index, match.index + match[0].length]);
-  }
-  return found;
+  return (value) => {
+    const found = [];
+    if (typeof value !== "string" || value === "") {
+      return found;
+    }
+    pattern.lastIndex = 0;
+    let match = pattern.exec(value);
+    while (match !== null) {
+      found.push([match.index, match.index + match[0].length]);
+      match = pattern.exec(value);
+    }
+    return found;
+  };
+}
+
+// value の中の query の当たり（[始まり, 終わり] を前から順に。重ならない）。大文字と小文字は区別せず、式ではなくそのままの文字。空の文字は当たりなし。
+// ログビューアーの findHits と同じ探し方。同じ query で何度も探すときは rangeFinder を使う
+export function findRanges(value, query) {
+  return rangeFinder(query)(value);
 }
 
 // いくつかの文字の部品（文字の長さの並び。違う文字の印の span の中の文字など）をつなげた文字の中の [start, end) が、
@@ -260,6 +277,7 @@ export function createFindBar({ overlayOpen, shownTable, getTexts, dataSource = 
   // データの表から、query の当たりを集める（描いていない行も。位置の順）
   function collectData(data, query) {
     const found = [];
+    const find = rangeFinder(query);
     const total = data.count();
     for (let pos = 0; pos < total && !capped; pos += 1) {
       const cells = data.cells(pos);
@@ -269,7 +287,7 @@ export function createFindBar({ overlayOpen, shownTable, getTexts, dataSource = 
       const key = data.key(pos);
       let nth = 0;
       for (let column = 0; column < cells.length && !capped; column += 1) {
-        for (const [start, end] of findRanges(cells[column], query)) {
+        for (const [start, end] of find(cells[column])) {
           if (found.length >= MAX_HITS) {
             capped = true;
             break;
@@ -295,6 +313,7 @@ export function createFindBar({ overlayOpen, shownTable, getTexts, dataSource = 
       return collectData(source, query);
     }
     const highlight = canHighlight();
+    const find = rangeFinder(query);
     const rows = Array.from(table.tBodies[0].rows);
     rows.forEach((tr, pos) => {
       if (capped || !visibleRow(tr)) {
@@ -303,7 +322,7 @@ export function createFindBar({ overlayOpen, shownTable, getTexts, dataSource = 
       const key = tr.dataset.index !== undefined ? `i${tr.dataset.index}` : `p${pos}`;
       let nth = 0;
       for (const cell of tr.cells) {
-        const ranges = findRanges(cell.textContent, query);
+        const ranges = find(cell.textContent);
         if (ranges.length === 0) {
           continue;
         }

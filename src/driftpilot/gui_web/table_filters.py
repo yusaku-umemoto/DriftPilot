@@ -2,7 +2,8 @@
 
 compare_api.py の CompareApi から、値と処理を出したもの。利用者に見える動きは変えない。
 
-- 持つ値は 5 つだけ: _column_filters・_raw_mark_filter・_raw_text_filter・_same_hidden・_same_only。
+- 持つ値は 7 つだけ: _column_filters・_raw_mark_filter・_raw_text_filter・_same_hidden・_same_only・_raw_same_hidden・_raw_same_only
+  (後ろの 2 つは単純比較の「同じ変更」。構造化比較のものとは別に持つ。REQ-443 / ADR-0292)。
   窓・ロック・今の結果・表の番号は持たない。結果(OutcomeView か None)と rows_revision は、要る操作の引数で受け取る
 - ロックは窓(CompareApi)が取る。この部品は compare_api・session・threading・webview を読まない
 - 窓の値(表示中のカテゴリ _shown・1 行だけの対象 _shown_row)は窓が合わせる。部品は「合わせる必要があるか」を戻り値で伝える
@@ -23,6 +24,7 @@ from driftpilot.messages import (
     COMPARE_COL_TARGET_ITEM,
     COMPARE_FILTER_OVER,
     COMPARE_FILTER_RAW_BLOCKED,
+    COMPARE_FILTER_RAW_SAME_BLOCKED,
     COMPARE_FILTER_RAW_VALUES,
     GUI_WEB_TEXTS,
     compare_filtered,
@@ -45,7 +47,12 @@ from driftpilot.screen_model.column_filters import (
 )
 from driftpilot.screen_model.model import OutcomeView, category_counts
 from driftpilot.screen_model.same_changes import (
+    RawSameKey,
     SameKey,
+    raw_same_counts,
+    raw_same_counts_of,
+    raw_same_hidden_rows,
+    raw_same_keys,
     same_change_keys,
     same_counts_of,
     same_hidden_rows,
@@ -99,6 +106,10 @@ class TableFilters:
         self._raw_mark_filter: frozenset[str] | None = None
         # 単純比較の「文字で絞る」(REQ-395 / ADR-0260 決定1)の今の文字(空なら絞っていない)。_raw_mark_filter と同じ扱い
         self._raw_text_filter: str = ""
+        # 単純比較の表で隠している「同じ変更」(REQ-443 / ADR-0292)。構造化比較の _same_hidden・_same_only とは別に持つ(片方を戻しても、もう片方は変わらない)。
+        # 隠した鍵の集まりと、だけ表示の鍵 1 つ(隠すとだけ表示は同時に持たない)。メモリだけに持ち、新しい結果・クリアで消える
+        self._raw_same_hidden: frozenset[RawSameKey] = frozenset()
+        self._raw_same_only: RawSameKey | None = None
 
     def _state(self) -> tuple[Any, ...]:
         return (
@@ -107,6 +118,8 @@ class TableFilters:
             self._raw_text_filter,
             self._same_hidden,
             self._same_only,
+            self._raw_same_hidden,
+            self._raw_same_only,
         )
 
     def __eq__(self, other: object) -> bool:
@@ -119,7 +132,8 @@ class TableFilters:
     def __repr__(self) -> str:
         return (
             f"TableFilters(column_filters={self._column_filters!r}, raw_mark_filter={self._raw_mark_filter!r}, "
-            f"raw_text_filter={self._raw_text_filter!r}, same_hidden={self._same_hidden!r}, same_only={self._same_only!r})"
+            f"raw_text_filter={self._raw_text_filter!r}, same_hidden={self._same_hidden!r}, same_only={self._same_only!r}, "
+            f"raw_same_hidden={self._raw_same_hidden!r}, raw_same_only={self._raw_same_only!r})"
         )
 
     # --- 隠している「同じ変更」(REQ-389 / ADR-0255) ---
@@ -130,8 +144,9 @@ class TableFilters:
         self._same_only = None
 
     def reset(self) -> None:
-        """「同じ変更」と列の絞り込みの 5 つの値を全部戻す。"""
+        """「同じ変更」(構造化比較・単純比較)と列の絞り込みの 7 つの値を全部戻す。"""
         self.reset_same()
+        self.reset_raw_same()
         self._column_filters = {}
         self._raw_mark_filter = None
         self._raw_text_filter = ""
@@ -208,20 +223,89 @@ class TableFilters:
             self._same_hidden = frozenset()
             self._same_only = frozenset(keys)
 
+    # --- 単純比較の表の「同じ変更」(REQ-443 / ADR-0292。構造化比較のものとは別に持つ) ---
+
+    def reset_raw_same(self) -> None:
+        """単純比較の表で隠している「同じ変更」を全部戻す(表の上の「戻す」・新しい結果・クリア。構造化比較の隠し方には触らない)。"""
+        self._raw_same_hidden = frozenset()
+        self._raw_same_only = None
+
+    def raw_same_hiding(self) -> bool:
+        """単純比較の表で「同じ変更」を隠している(か、だけ表示をしている)か。"""
+        return bool(self._raw_same_hidden) or self._raw_same_only is not None
+
+    def _raw_same_target(self, view: OutcomeView | None, index: Any) -> RawSameKey | None:
+        """index の行の鍵。結果が無い・番号が範囲の外・鍵の無い行・同じ鍵の行が 1 行だけなら None。番号の型が違えば BadRequest。"""
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise BadRequest
+        if view is None or not 0 <= index < len(view.raw_rows):
+            return None
+        keys = raw_same_keys(view.raw_rows)
+        key = keys[index]
+        if key is None or sum(1 for other in keys if other == key) < 2:
+            return None
+        return key
+
+    def hide_same_raw(self, view: OutcomeView | None, index: Any) -> bool:
+        """index の行と同じ変更を隠す(何回でも重ねられる。だけ表示の間は何もしない)。変えたら True。"""
+        key = self._raw_same_target(view, index)
+        if key is None or self._raw_same_only is not None:
+            return False
+        self._raw_same_hidden = self._raw_same_hidden | {key}
+        return True
+
+    def only_same_raw(self, view: OutcomeView | None, index: Any) -> bool:
+        """index の行と同じ変更だけを表示する(隠す鍵の集まりは空になる。だけ表示の間は何もしない)。変えたら True。"""
+        key = self._raw_same_target(view, index)
+        if key is None or self._raw_same_only is not None:
+            return False
+        self._raw_same_hidden = frozenset()
+        self._raw_same_only = key
+        return True
+
+    def raw_same_view(self, view: OutcomeView | None, rows_revision: int) -> dict[str, Any] | None:
+        """view の raw_same_changes。隠していなければ None。
+
+        {rows_revision(どの表に対する値か), only(だけ表示か), text(表の上の文。構造化比較と同じ文)}。
+        隠す行の番号は column_filters.raw.hidden(印の列 ∪ 文字 ∪ 同じ変更)に入る。
+        """
+        if view is None or not self.raw_same_hiding():
+            return None
+        count, kinds = raw_same_counts_of(view.raw_rows, self._raw_same_hidden, self._raw_same_only)
+        if count == 0:
+            return None
+        only = self._raw_same_only is not None
+        return {
+            "rows_revision": rows_revision,
+            "only": only,
+            "text": compare_same_only(count) if only else compare_same_hidden(count, kinds),
+        }
+
+    def raw_same_counts(self, view: OutcomeView | None) -> list[int]:
+        """単純比較の行ごとの、同じ変更の行の数 N(raw_rows と同じ数・同じ順。鍵の無い行は 0)。結果が無ければ空。"""
+        return [] if view is None else raw_same_counts(view.raw_rows)
+
     # --- 結果の表の列の絞り込み(REQ-391 / ADR-0256) ---
 
     def raw_filtering(self) -> bool:
-        """単純比較の表を絞っているか(印の列、または文字。REQ-395 §2)。"""
+        """単純比較の表を絞っているか(印の列、または文字。REQ-395 §2)。同じ変更で隠しているかは raw_same_hiding。"""
         return self._raw_mark_filter is not None or self._raw_text_filter != ""
 
-    def raw_hidden_rows(self, view: OutcomeView | None) -> list[int]:
-        """単純比較で隠す行の番号(昇順。印の列 ∪ 文字)。
+    def raw_hiding(self) -> bool:
+        """単純比較の表で行を隠しているか(印の列・文字・同じ変更のどれか)。「差分のみ表示」を使えない・隠した行を飛ばす・送らない、を決める。"""
+        return self.raw_filtering() or self.raw_same_hiding()
 
-        窓に返す hidden・表示中の差分への質問・前の差分/次の差分・選んだ行の確かめは、全部ここを通す(REQ-395 §2)。
+    def raw_hidden_rows(self, view: OutcomeView | None) -> list[int]:
+        """単純比較で隠す行の番号(昇順。印の列 ∪ 文字 ∪ 同じ変更)。
+
+        窓に返す hidden・表示中の差分への質問・前の差分/次の差分・選んだ行の確かめは、全部ここを通す(REQ-395 §2・REQ-443 §5)。
         """
         if view is None:
             return []
-        return raw_hidden(view.raw_rows, self._raw_mark_filter, self._raw_text_filter)
+        hidden = set(raw_hidden(view.raw_rows, self._raw_mark_filter, self._raw_text_filter))
+        if self.raw_same_hiding():
+            hidden.update(raw_same_hidden_rows(view.raw_rows, self._raw_same_hidden, self._raw_same_only))
+        return sorted(hidden)
 
     def chip(self) -> str | None:
         """カテゴリの列を 1 つだけに絞っているときのそのカテゴリ(チップ)。絞っていない・2 つ以上なら None。"""
@@ -349,8 +433,8 @@ class TableFilters:
         {rows_revision(どの表に対する値か), structured, raw}。structured は絞っていなければ None:
         {hidden(列の絞り込みで隠す行の番号。カテゴリの列も含む), active(絞っている列の鍵), chip(カテゴリを 1 つだけ選んでいるときのその値),
         chips_none(カテゴリを 2 つ以上選んでいるか), text(表の上の文)}。raw は絞っていなければ None:
-        {hidden(隠す行の番号。印の列 ∪ 文字), text, blocked_reason(差分のみ表示・無視した行…が使えない理由), query(「文字で絞る」の今の文字。
-        空なら文字では絞っていない。REQ-395)}。
+        {hidden(隠す行の番号。印の列 ∪ 文字 ∪ 同じ変更), text(印の列・文字で絞っていないときは null。REQ-443), blocked_reason(差分のみ表示・
+        無視した行…が使えない理由), query(「文字で絞る」の今の文字。空なら文字では絞っていない。REQ-395)}。
         """
         if view is None:
             return None
@@ -367,19 +451,24 @@ class TableFilters:
                 "text": compare_filtered([labels[column] for column in active]),
             }
         raw = None
-        if self.raw_filtering():
+        if self.raw_hiding():
             hidden = self.raw_hidden_rows(view)
-            names = []
-            if self._raw_mark_filter is not None:
-                names.append(GUI_WEB_TEXTS["compare.raw.col.mark"])
-            if self._raw_text_filter != "":
-                names.append(GUI_WEB_TEXTS["compare.raw.filter.text"])
-            # 当たる行が 0 の文は、文字で絞っているときだけ足す(印だけで 0 行のときの今の動きは変えない)
-            none_visible = self._raw_text_filter != "" and len(hidden) >= len(view.raw_rows)
+            filtering = self.raw_filtering()
+            text: str | None = None
+            if filtering:
+                names = []
+                if self._raw_mark_filter is not None:
+                    names.append(GUI_WEB_TEXTS["compare.raw.col.mark"])
+                if self._raw_text_filter != "":
+                    names.append(GUI_WEB_TEXTS["compare.raw.filter.text"])
+                # 当たる行が 0 の文は、文字で絞っているときだけ足す(印だけで 0 行のときの今の動きは変えない)
+                none_visible = self._raw_text_filter != "" and len(hidden) >= len(view.raw_rows)
+                text = compare_filtered_no_match(names) if none_visible else compare_filtered(names)
+            # 同じ変更だけで隠しているときは、絞り込みの 1 行(すべて解除)は出さない(text が null)。表の上の「戻す」の 1 行は raw_same_changes
             raw = {
                 "hidden": hidden,
-                "text": compare_filtered_no_match(names) if none_visible else compare_filtered(names),
-                "blocked_reason": COMPARE_FILTER_RAW_BLOCKED,
+                "text": text,
+                "blocked_reason": COMPARE_FILTER_RAW_BLOCKED if filtering else COMPARE_FILTER_RAW_SAME_BLOCKED,
                 "query": self._raw_text_filter,
             }
         if structured is None and raw is None:
@@ -395,8 +484,8 @@ class TableFilters:
         return skipped
 
     def raw_skip(self, view: OutcomeView | None, raw: Any) -> tuple[int, ...] | None:
-        """表示中の差分への質問で送らない行の差分の位置(印の列・文字の絞り込みで隠した行の差分。無ければ None)。"""
-        if view is None or not self.raw_filtering():
+        """表示中の差分への質問で送らない行の差分の位置(印の列・文字・同じ変更で隠した行の差分。無ければ None)。"""
+        if view is None or not self.raw_hiding():
             return None
         hidden = set(self.raw_hidden_rows(view))
         skip = raw_skip_positions(view.raw_rows, hidden, raw.diffs)

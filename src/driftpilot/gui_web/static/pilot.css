@@ -810,9 +810,9 @@ body {
 }
 
 /*
- * AI の面の入力欄の枠（.pilot-chat-input。REQ-364）。入力欄の中の右下に、マイクのボタン（ADR-0233 決定3 / REQ-341）と
- * 送信のボタン（.pilot-chat-send）を並べる。入力欄の右の余白は、ボタンの下に文字が隠れないよう、ボタンの幅の分を取る。
- * マイクが使えないとき（hidden）は形を持たず、余白は送信のボタン 1 つ分。録音中は赤い印（警告の色 --pilot-color-danger）と
+ * AI の面の入力欄の枠（.pilot-chat-input。REQ-364）。入力欄の中の右下に、「＋」のボタン（REQ-434 決定9。送信のボタンは下の送る行へ移した）と
+ * マイクのボタン（ADR-0233 決定3 / REQ-341）を並べる。入力欄の右の余白は、ボタンの下に文字が隠れないよう、ボタンの幅の分を取る。
+ * マイクが使えないとき（hidden）は形を持たず、余白は「＋」1 つ分。録音中は赤い印（警告の色 --pilot-color-danger）と
  * 音量の棒・経過の秒を出す。色はどれも変数（ダークモードでも切り替わる）。音量の棒の幅は JS が CSSOM で入れる
  */
 .pilot-chat-input {
@@ -936,6 +936,248 @@ body {
 
 .pilot-ai-ask {
   margin-left: auto;
+}
+
+/*
+ * AI の欄の見直し（REQ-434 / ADR-0285）。新しい色の変数は作らず、今の変数だけを使う（ライトもダークも切り替わる）。
+ * 質問の対象の行・送る行・「＋」のメニュー・前のやり取りのたたみ・足した差分の吹き出し・入力欄の高さ。
+ */
+
+/* 質問の対象: 「質問の対象」（補助の色）と太字の名前。右端に、いつもと違う送り方のときだけの印（全文も送る・マスキングなし） */
+.pilot-ai-target-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pilot-space-1) var(--pilot-space-2);
+  min-width: 0;
+}
+
+.pilot-ai-target-label {
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-ai-target-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pilot-ai-target-row > #ai-mark-full,
+.pilot-ai-target-row > #ai-mark-full[hidden] + #ai-mark-unmasked {
+  margin-left: auto;
+}
+
+.pilot-ai-mark.pilot-ai-mark--warning {
+  color: var(--pilot-color-warning-text);
+  background: var(--pilot-color-warning-bg);
+}
+
+/* 右クリックで選んだ 1 行の印（題と「×」）と、その下の − と + の行（等幅） */
+.pilot-ai-target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--pilot-space-1);
+  min-width: 0;
+  padding: 0 0 0 var(--pilot-space-2);
+  border: 1px solid var(--pilot-color-info-border);
+  border-radius: var(--pilot-radius);
+  background: var(--pilot-color-info-bg);
+  color: var(--pilot-color-info-text);
+  font-weight: 600;
+}
+
+.pilot-ai-target-clear {
+  align-self: center;
+  width: calc(var(--pilot-control-height) - var(--pilot-space-2));
+  height: calc(var(--pilot-control-height) - var(--pilot-space-2));
+  color: inherit;
+}
+
+.pilot-ai-target-clear > svg {
+  width: 14px;
+  height: 14px;
+}
+
+.pilot-ai-target-lines {
+  margin: 0;
+  padding: var(--pilot-space-1) var(--pilot-space-2);
+  list-style: none;
+  border: 1px solid var(--pilot-color-border);
+  border-radius: var(--pilot-radius);
+  background: var(--pilot-color-surface);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-ai-target-line {
+  display: flex;
+  gap: var(--pilot-space-2);
+  min-width: 0;
+}
+
+.pilot-ai-target-op,
+.pilot-ai-target-no {
+  flex: none;
+  color: var(--pilot-color-text-muted);
+}
+
+.pilot-ai-target-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 入力欄の高さは JS（ai_compose.js）が文に合わせる。上限を超えたときだけ中でスクロールする */
+.pilot-chat-input > textarea.pilot-input {
+  box-sizing: border-box;
+  overflow-y: hidden;
+}
+
+.pilot-chat-input > textarea.pilot-input[data-scrolls="true"] {
+  overflow-y: auto;
+}
+
+/* 帯 1 本（マスキングなし・添付がそのまま届くときだけ）。余白は入力欄の並びの隙間に任せる */
+#ai-band {
+  margin: 0;
+}
+
+/* 送る行: 左に「送信設定 ▾」、右に送るボタン 1 つ。狭いときはボタンのまとまりを次の行へ送る */
+.pilot-ai-send-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--pilot-space-2);
+}
+
+.pilot-ai-send-settings {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pilot-ai-send-settings > summary {
+  color: var(--pilot-color-text-muted);
+  cursor: pointer;
+}
+
+.pilot-ai-send-settings > .pilot-radio,
+.pilot-ai-send-settings > .pilot-note {
+  margin-top: var(--pilot-space-1);
+}
+
+.pilot-ai-send-row > .pilot-ai-ask {
+  flex: none;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* 「＋」のメニュー（入力欄の右下から上へ開く）。使用中の項目に ✓。押せない項目は薄くして理由を添える */
+.pilot-plus-menu {
+  position: absolute;
+  right: var(--pilot-space-1);
+  bottom: calc(100% + var(--pilot-space-1));
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-width: 14em;
+  max-width: 100%;
+  padding: var(--pilot-space-1);
+  border: 1px solid var(--pilot-color-border);
+  border-radius: var(--pilot-radius);
+  background: var(--pilot-color-bg);
+  color: var(--pilot-color-text);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
+}
+
+.pilot-plus-item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--pilot-space-2);
+  padding: var(--pilot-space-1) var(--pilot-space-2);
+  border: none;
+  border-radius: var(--pilot-radius);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pilot-plus-item:hover:not(:disabled),
+.pilot-plus-item:focus-visible {
+  background: var(--pilot-color-button-hover);
+}
+
+.pilot-plus-item:disabled {
+  color: var(--pilot-color-disabled-text);
+  cursor: default;
+}
+
+.pilot-plus-check {
+  flex: none;
+  width: 1em;
+}
+
+.pilot-plus-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pilot-plus-reason {
+  flex: none;
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-plus-separator {
+  height: 1px;
+  margin: var(--pilot-space-1) 0;
+  background: var(--pilot-color-border);
+}
+
+.pilot-plus-heading {
+  padding: var(--pilot-space-1) var(--pilot-space-2);
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+}
+
+/* 前のやり取りのたたみ。ボタンは文字だけの 1 行。たたんだ往復は JS が data-folded を付ける（隠すだけで、消さない） */
+.pilot-ai-fold {
+  flex: none;
+  align-self: stretch;
+  padding: var(--pilot-space-1) var(--pilot-space-2);
+  overflow: hidden;
+  border: 1px dashed var(--pilot-color-border);
+  border-radius: var(--pilot-radius);
+  background: none;
+  color: var(--pilot-color-text-muted);
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pilot-ai-fold:hover {
+  background: var(--pilot-color-button-hover);
+  color: var(--pilot-color-text);
+}
+
+[data-folded="true"] {
+  display: none !important;
+}
+
+/* 会話に足した差分の吹き出し（右。質問の吹き出しの前）。題と、送った形の差分の行（等幅。長い行は折り返す） */
+.pilot-bubble--added > .pilot-added-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.pilot-bubble--added > .pilot-added-lines {
+  margin: var(--pilot-space-1) 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--pilot-font-size-small);
 }
 
 /*
@@ -2836,9 +3078,12 @@ mark.pilot-mark {
 }
 
 /*
- * AI に送る内容の確認（ADR-0273）。窓の大きさを使い、本文は縦にスクロールする。指示の欄は文章なので折り返し、
- * 差分（config の行）は折り返さずに残りの高さをいちばん大きく使う。欄は下の端を引いて高さを変えられる。
- * 「元に戻す」「送る文をすべてコピー」は文の幅のボタンで、左に置く
+ * AI に送信する内容の確認（ADR-0273 決定 1・2・5 と ADR-0284。REQ-431）。窓の大きさを使い、本文は縦にスクロールする。
+ * 上から: 題の下の 1 行・帯・「AI への質問」・左右 2 列（左: 差分の枠、右: 添付ファイルの枠と「AI への指示」）。
+ * 窓の幅が 900px 未満のときは、右の枠を差分の枠の下に積む。
+ * 指示・質問は文章なので折り返し、差分・全文・添付の中身（config の行）は折り返さない。欄は下の端を引いて高さを変えられる。
+ * 削除と追加の色は、今の色の変数（--pilot-color-mark-removed・--pilot-color-mark-added。ダークモードでも切り替わる）だけを使う。
+ * 「送信するプロンプトを全てコピー」「元に戻す」は下の帯の左に置く（.pilot-dialog-buttons-lead）
  */
 .pilot-dialog--preview {
   width: min(1200px, calc(100vw - var(--pilot-space-4) * 2));
@@ -2849,45 +3094,216 @@ mark.pilot-mark {
   overflow-y: auto;
 }
 
-.pilot-dialog--preview .pilot-dialog-body > textarea {
+.pilot-dialog--preview .pilot-dialog-body textarea {
   flex: none;
+  box-sizing: border-box;
+  width: 100%;
   min-height: 4.5em;
   resize: vertical;
 }
 
-.pilot-dialog--preview .pilot-dialog-body > textarea.pilot-preview-instruction {
+.pilot-dialog--preview .pilot-dialog-body textarea.pilot-preview-instruction {
   height: 9.5em;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
 
-.pilot-dialog--preview .pilot-dialog-body > textarea.pilot-preview-diff {
-  flex: 1 0 auto;
+.pilot-dialog--preview .pilot-dialog-body textarea.pilot-preview-question-input {
+  height: 6em;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.pilot-dialog--preview .pilot-dialog-body textarea.pilot-preview-diff {
   height: 18em;
 }
 
-.pilot-dialog--preview .pilot-dialog-body > textarea.pilot-preview-unsent {
+.pilot-dialog--preview .pilot-dialog-body textarea.pilot-preview-full {
+  height: 18em;
+}
+
+.pilot-dialog--preview .pilot-dialog-body textarea.pilot-preview-attachment-text {
+  height: 8em;
+}
+
+.pilot-dialog--preview .pilot-dialog-body textarea.pilot-preview-unsent {
   height: 7em;
 }
 
-.pilot-dialog--preview .pilot-dialog-body > .pilot-preview-title {
-  margin-top: var(--pilot-space-2);
+.pilot-dialog-buttons-lead {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--pilot-space-2);
+  margin-right: auto;
+}
+
+.pilot-preview-summary {
+  margin: 0;
   font-weight: 600;
 }
 
-.pilot-preview-row {
-  display: flex;
-  align-items: center;
+.pilot-preview-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
   gap: var(--pilot-space-3);
+  align-items: start;
 }
 
-.pilot-preview-note {
-  flex: 1 1 auto;
+@media (max-width: 899px) {
+  .pilot-preview-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.pilot-preview-main,
+.pilot-preview-aside {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pilot-space-2);
+  min-width: 0;
+}
+
+.pilot-preview-box,
+.pilot-preview-question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pilot-space-2);
+  min-width: 0;
+  padding: var(--pilot-space-2) var(--pilot-space-3);
+  border: 1px solid var(--pilot-color-border);
+  border-radius: var(--pilot-radius);
+  background: var(--pilot-color-surface);
+}
+
+.pilot-preview-box-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pilot-space-2);
+}
+
+.pilot-preview-box-title,
+.pilot-preview-box-subtitle {
   margin: 0;
+  font-weight: 600;
 }
 
-.pilot-preview-row > .pilot-button {
+.pilot-preview-toggle {
+  margin-left: auto;
+}
+
+/* 小さな印（マスキング後・編集済み）。色だけでなく文字でも出す */
+.pilot-preview-mark {
+  padding: 0 var(--pilot-space-2);
+  border: 1px solid var(--pilot-color-border);
+  border-radius: var(--pilot-radius);
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-preview-mark--edited {
+  border-color: var(--pilot-color-warning-border);
+  background: var(--pilot-color-warning-bg);
+  color: var(--pilot-color-warning-text);
+}
+
+.pilot-band-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pilot-space-1);
+}
+
+/* 差分のカード（見せ方だけ。送る文は変わらない）。件が多いときは見えていない分の描画を省く */
+.pilot-preview-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pilot-space-2);
+  max-height: 28em;
+  overflow: auto;
+}
+
+.pilot-preview-card {
   flex: none;
+  padding: var(--pilot-space-2);
+  border: 1px solid var(--pilot-color-border);
+  border-radius: var(--pilot-radius);
+  background: var(--pilot-color-bg);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 6em;
+}
+
+.pilot-preview-card-title {
+  font-family: var(--pilot-font-family-mono);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.pilot-preview-section-label {
+  margin-top: var(--pilot-space-1);
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-preview-line {
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.pilot-preview-line--removed {
+  background: var(--pilot-color-mark-removed);
+}
+
+.pilot-preview-line--added {
+  background: var(--pilot-color-mark-added);
+}
+
+.pilot-preview-plain,
+.pilot-preview-context-lines {
+  margin: 0;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.pilot-preview-frame {
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-preview-context > summary,
+.pilot-preview-fold > summary {
+  cursor: pointer;
+}
+
+.pilot-preview-context-lines {
+  margin-top: var(--pilot-space-1);
+}
+
+.pilot-preview-context-summary,
+.pilot-preview-fold-summary {
+  font-size: var(--pilot-font-size-small);
+}
+
+/* details は display を変えない（開け閉めの動きを保つ）。開いたときの中の欄の間だけ空ける */
+.pilot-preview-fold > textarea {
+  margin-top: var(--pilot-space-2);
+}
+
+.pilot-preview-fold--instructions {
+  padding: var(--pilot-space-2) var(--pilot-space-3);
+  border: 1px solid var(--pilot-color-border);
+  border-radius: var(--pilot-radius);
+  background: var(--pilot-color-surface);
+}
+
+.pilot-preview-fold--instructions > summary {
+  font-weight: 600;
+}
+
+.pilot-preview-attach {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pilot-space-1);
+  min-width: 0;
 }
 
 /* 大きいダイアログの中の表（一括比較の送信前の確認の、送る組の一覧。REQ-106）。残りの高さを使い、表の中でスクロールする */
@@ -3347,6 +3763,28 @@ mark.pilot-log-hit-current {
 .pilot-attach-item > .pilot-attach-remove {
   align-self: center;
   margin-left: auto;
+}
+
+/* 100 ページを超える PDF の「送るページ」の欄(REQ-438 / ADR-0288 決定3)。件の下の行に、題・小さな入力欄・状態の文を並べる */
+.pilot-attach-pages {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pilot-space-2);
+  min-width: 0;
+}
+
+.pilot-attach-pages-label,
+.pilot-attach-pages-sent {
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+}
+
+.pilot-attach-pages-input {
+  flex: 0 1 16em;
+  min-width: 8em;
+  font-size: var(--pilot-font-size-small);
 }
 
 /*

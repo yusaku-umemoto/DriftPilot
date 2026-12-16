@@ -3,9 +3,9 @@
 compare_api.py の CompareApi は、この部品を呼ぶだけにする。一覧の材料(件・組)は REQ-408 の build_structured_list が作る
 (作り方は変えない)。この部品は、画面に渡す形にすることと、一覧の絞り込み・見せ方の状態を持つことだけをする。
 
-- 持つ値は 5 つ: _mode(見せ方 "list"・"table")・_ops(操作のチップ)・_attention(「注意して見る」のチップ)・_category(区分のチップ)・_text(文字)。
+- 持つ値は 4 つ: _mode(見せ方 "list"・"table")・_ops(操作のチップ)・_category(区分のチップ)・_text(文字)。
   ほかに、文と辞書を読む先(_texts)と、一覧の材料の覚え(_cache)を持つ(値ではない)
-  絞り込み(後ろの 4 つ)はメモリだけに持ち、設定・ui-state.json・保存・報告書・出力には書かない。窓が作り直す(新しい結果・クリア)。
+  絞り込み(後ろの 3 つ)はメモリだけに持ち、設定・ui-state.json・保存・報告書・出力には書かない。窓が作り直す(新しい結果・クリア)。
   見せ方は窓の配置のファイル(ui-state.json)に覚える(書くのは窓。この部品は書かない)。作り直しでも見せ方は戻さない
 - 一覧の材料は、結果(OutcomeView)ごとに 1 回だけ作って覚える(同じ結果なら作り直さない)
 - 結果(OutcomeView か None)は、要る操作の引数で受け取る。窓・ロック・session・threading・webview は読まない
@@ -15,8 +15,8 @@ compare_api.py の CompareApi は、この部品を呼ぶだけにする。一�
 絞り込みの決まり(画面の見え方のためだけ。比較の結果・差分の数・AI に送る文の作り方は変えない):
 - 操作のチップ(追加・変更・削除)は、押した操作のどれかに当たる件(何も押していなければ全部)。まとめた件の操作は、件の行の操作で決める
   (全部追加なら追加、全部削除なら削除、それ以外は変更)
-- 「注意して見る」のチップは、押したときだけ、注意して見る件に絞る。区分のチップは 1 つだけ選べる(無ければ「すべて」)
-- 操作・注意・区分・文字は「かつ」で重ねて効く
+- 区分のチップは 1 つだけ選べる(無ければ「すべて」。「注意して見る」のチップは REQ-437 でなくした)
+- 操作・区分・文字は「かつ」で重ねて効く
 - 文字は、一覧の文と、詳細の項目の名前・変更前・変更後を、大文字小文字を区別せずに探す(単純比較の文字の絞り込みと同じ casefold)。式ではない
 """
 
@@ -89,7 +89,6 @@ class StructuredListView:
         self._mode: str = mode if mode in STRUCTURED_VIEWS else STRUCTURED_VIEW_LIST
         # 絞り込み(メモリだけ。新しい結果・クリアで消える)
         self._ops: frozenset[str] = frozenset()
-        self._attention: bool = False
         self._category: str | None = None
         self._text: str = ""
         # 文と辞書を読む先(既定は今の言語の driftpilot.messages。テストは messages_en を渡して英語を確かめる)
@@ -97,7 +96,7 @@ class StructuredListView:
         self._cache: tuple[OutcomeView, _Prepared] | None = None
 
     def _state(self) -> tuple[Any, ...]:
-        return (self._mode, self._ops, self._attention, self._category, self._text)
+        return (self._mode, self._ops, self._category, self._text)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, StructuredListView):
@@ -108,7 +107,7 @@ class StructuredListView:
 
     def __repr__(self) -> str:
         return (
-            f"StructuredListView(mode={self._mode!r}, ops={set(self._ops)!r}, attention={self._attention!r}, "
+            f"StructuredListView(mode={self._mode!r}, ops={set(self._ops)!r}, "
             f"category={self._category!r}, text={self._text!r})"
         )
 
@@ -141,12 +140,12 @@ class StructuredListView:
     def payload(self, view: OutcomeView | None) -> dict[str, Any]:
         """result の structured_list(件・組・チップ)。結果が無い・構造化比較の行が無いときは、件も組もチップも空。
 
-        items: 1 件は rows(構造化比較の行の番号)・op_key・base_op(added・changed・removed)・attention・title・where・members・
+        items: 1 件は rows(構造化比較の行の番号)・op_key・base_op(added・changed・removed)・title・where・members・
         category_key・props([{item, before, after, changed}])・same_count(まとめた件の対象の数。まとめた件でなければ 0)。
-        groups: [{key, label, items(items の番号)}]。chips: {ops: [{key, label}], attention: {label} か None, categories: [{key, label}], all: 「すべて N」の文(N は件の数)}。
+        groups: [{key, label, items(items の番号)}]。chips: {ops: [{key, label}], categories: [{key, label}], all: 「すべて N」の文(N は件の数)}。
         操作・区分のチップは、2 種類以上あるときだけ入れる(1 種類以下は空。今の表のカテゴリのチップと同じ)。
         """
-        empty: dict[str, Any] = {"items": [], "groups": [], "chips": {"ops": [], "attention": None, "categories": [], "all": ""}}
+        empty: dict[str, Any] = {"items": [], "groups": [], "chips": {"ops": [], "categories": [], "all": ""}}
         if view is None or view.source is None:
             return empty
         prepared = self._prepared(view)
@@ -158,7 +157,6 @@ class StructuredListView:
                 "rows": list(item.rows),
                 "op_key": item.op_key,
                 "base_op": prepared.base_ops[i],
-                "attention": item.attention,
                 "title": item.title,
                 "where": item.where,
                 "members": list(item.members),
@@ -179,8 +177,6 @@ class StructuredListView:
         op_counts = {op: sum(1 for base in prepared.base_ops if base == op) for op in OPS}
         kinds = [op for op in OPS if op_counts[op] > 0]
         ops = [{"key": op, "label": texts.structured_list_op_chip(op, op_counts[op])} for op in kinds] if len(kinds) >= 2 else []
-        attention_count = sum(1 for item in items if item.attention)
-        attention = {"label": texts.structured_list_attention_chip(attention_count)} if attention_count > 0 else None
         category_counts: dict[str, int] = {}
         for item in items:
             category_counts[item.category_key] = category_counts.get(item.category_key, 0) + 1
@@ -191,30 +187,27 @@ class StructuredListView:
             if len(ordered) >= 2
             else []
         )
-        return {"ops": ops, "attention": attention, "categories": categories, "all": texts.compare_filter_all(len(items))}
+        return {"ops": ops, "categories": categories, "all": texts.compare_filter_all(len(items))}
 
     # --- 絞り込み ---
 
     def reset(self) -> None:
-        """一覧の絞り込み(操作・注意・区分・文字)を全部戻す(新しい結果・クリア・別の組)。見せ方は戻さない。"""
+        """一覧の絞り込み(操作・区分・文字)を全部戻す(新しい結果・クリア・別の組)。見せ方は戻さない。"""
         self._ops = frozenset()
-        self._attention = False
         self._category = None
         self._text = ""
 
     def filtering(self) -> bool:
-        return bool(self._ops) or self._attention or self._category is not None or self._text != ""
+        return bool(self._ops) or self._category is not None or self._text != ""
 
-    def set_filters(self, view: OutcomeView | None, ops: Any, attention: Any, category: Any, text: Any) -> bool:
+    def set_filters(self, view: OutcomeView | None, ops: Any, category: Any, text: Any) -> bool:
         """一覧の絞り込みを変える。変えたら True。
 
-        ops は操作の鍵(added・changed・removed)の一覧、attention は真偽値、category は区分の鍵か None、text は文字。
-        ops・attention・category の型や値が違えば BadRequest。文字が文字でない・200 字を超える・結果が無い・
+        ops は操作の鍵(added・changed・removed)の一覧、category は区分の鍵か None、text は文字。
+        ops・category の型や値が違えば BadRequest。文字が文字でない・200 字を超える・結果が無い・
         今の一覧に無い区分のときは、何も変えず False(誤りの知らせは出さない)。
         """
         if not isinstance(ops, (list, tuple)) or any(not isinstance(op, str) or op not in OPS for op in ops):
-            raise BadRequest
-        if not isinstance(attention, bool):
             raise BadRequest
         if category is not None and not isinstance(category, str):
             raise BadRequest
@@ -226,7 +219,6 @@ class StructuredListView:
             return False
         before = self._state()
         self._ops = frozenset(ops)
-        self._attention = attention
         self._category = category
         self._text = "" if text.strip() == "" else text
         return self._state() != before
@@ -241,7 +233,6 @@ class StructuredListView:
         for i, item in enumerate(prepared.list.items):
             if (
                 (self._ops and prepared.base_ops[i] not in self._ops)
-                or (self._attention and not item.attention)
                 or (self._category is not None and item.category_key != self._category)
                 or (needle != "" and needle not in prepared.haystacks[i])
             ):
@@ -258,7 +249,7 @@ class StructuredListView:
     def view_state(
         self, view: OutcomeView | None, rows_revision: int, same_hidden: Collection[int], only: bool
     ) -> dict[str, Any]:
-        """view の structured_list。{rows_revision, mode, ops, attention, category, text, filtering, hidden, only, count_text}。
+        """view の structured_list。{rows_revision, mode, ops, category, text, filtering, hidden, only, count_text}。
 
         hidden は一覧から隠す件の番号(payload の items の番号。昇順): チップ・文字・同じ変更のどれかで隠れる件。隠していなければ空。
         same_hidden は同じ変更で隠している構造化比較の行の番号、only は「同じ変更だけ表示」をしているか(どちらも table_filters が持つ)。
@@ -276,7 +267,6 @@ class StructuredListView:
             "rows_revision": rows_revision,
             "mode": self._mode,
             "ops": [op for op in OPS if op in self._ops],
-            "attention": self._attention,
             "category": self._category,
             "text": self._text,
             "filtering": self.filtering(),

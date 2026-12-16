@@ -29,17 +29,7 @@ from driftpilot.batch_io import (
     pairing_manifest,
     write_manifest,
 )
-from driftpilot.core import (
-    AUTO_PLATFORM,
-    KINDS,
-    MODES,
-    AutoPlatform,
-    CompareRequest,
-    Job,
-    ManifestError,
-    choose_platform,
-    parse_manifest,
-)
+from driftpilot.core import KINDS, MODES, AutoPlatform, CompareRequest, Job, ManifestError, parse_manifest
 from driftpilot.llm_analyzer import file_name_refused
 from driftpilot.messages import smb_unknown_key
 from driftpilot.messages import (
@@ -161,6 +151,7 @@ class EditableBatch:
         return PreparedBatch(jobs, rules, pair_rows(jobs), unpaired)
 
     def _shown_job(self, job: Job) -> Job:
+        from driftpilot.core import AUTO_PLATFORM
         if job.id in self.auto_platform:
             job = replace(job, platform=AUTO_PLATFORM)
         if job.id in self.written:
@@ -193,6 +184,7 @@ def from_manifest_file(path: str | Path) -> EditableBatch:
     id の無い job には位置の id(parse_manifest の既定と同じ)を書いて持つ。platform: auto の組は自動の組にする
     (job に書いても defaults に書いても同じ)。読めない・断られたら ManifestError。
     """
+    from driftpilot.core import AUTO_PLATFORM
     data = load_manifest_data(path)
     auto: set[str] = set()
     if isinstance(data, dict) and isinstance(data.get("jobs"), list):
@@ -278,6 +270,7 @@ def _set_job_platform(data: dict, auto: set[str], job: dict, value: str, hand: s
 
     hand は手で機種を選んだ組(REQ-368 §4)。「自動」なら外し、それ以外なら入れる。
     """
+    from driftpilot.core import AUTO_PLATFORM
     job_id = job["id"]
     job.pop("platform", None)
     if value == AUTO_PLATFORM:
@@ -454,6 +447,7 @@ def prepare_with_auto(prepare: Callable[[Job], CompareRequest], auto_ids: Collec
 
     ほかの組の要求は変えない。JobInputError はそのまま通す。AI の 1 段目と 2 段目も同じ包みを通る。
     """
+    from driftpilot.core import AUTO_PLATFORM
     auto = frozenset(auto_ids)
 
     def prepared(job: Job) -> CompareRequest:
@@ -482,6 +476,7 @@ def judge_for_save(
 
     ファイルを読むので、呼ぶ側はロックの外で呼ぶ。判定の決まりは REQ-209 の choose_platform のまま(区間を選ぶ前の本文全体)。
     """
+    from driftpilot.core import choose_platform
     judged: dict[str, AutoPlatform | None] = {}
     for job in batch.to_prepared().jobs:
         if job.id in batch.excluded or job.id not in batch.auto_platform or job.kind != "config":
@@ -503,6 +498,7 @@ def manifest_for_save(batch: EditableBatch, base_dir: Path | None, judged: Mappi
     (CLI で同じ結果にするため)。show なら書かない。defaults.platform があって自動の組が 1 つでもあれば、defaults.platform を
     消して自動でない組の job へ写す。キーは EDITABLE_JOB_KEYS と id・path だけ(LLM は書かない)。
     """
+    from driftpilot.core import AUTO_PLATFORM
     kinds = {job.id: job.kind for job in batch.to_prepared().jobs}
     data = copy.deepcopy(batch.data)
     data["jobs"] = [job for job in data["jobs"] if job["id"] not in batch.excluded]
@@ -721,6 +717,7 @@ def settings_values(batch: EditableBatch, job_id: str | None) -> dict[str, Any]:
     機種は、選択のときの番号(platform_index。選択肢に無い名前は None)と、文字のときの値(platform)の 2 つ。
     全部の組の設定の機種と show のコマンドは「組ごとのまま」(番号 0・空の文字)から始める。
     """
+    from driftpilot.core import AUTO_PLATFORM
     if job_id is None:
         source: Mapping[str, Any] = batch.defaults
         platform_index: int | None = 0

@@ -28,6 +28,8 @@ UTF-8・字下げ 2・最後に改行 1 つ(raw-compare.json と同じ)。
   書いた値をもう片方が消さない。比較の窓の鍵と「ログを見る」の窓の鍵も互いに消さない)。今のファイルが無い・形が違うときは新しく作る。
   読みが OSError で失敗したときは書かずに OSError を出す(ほかのキーを初めの値に戻さない)。読んで足して書くまではプロセスの中のロックの中。
   形が合っていれば知らないキーも残す(後の版で足したキーを消さない)。
+  schema_version がこの版の知る値より新しい整数のファイル(後の版が書いた)は、上書きせずに黙って書かない(読むときは初めの値で動く。
+  後の版の鍵を消さないため。2026-12 設計側の決定)。古い・壊れたファイルは今までどおり新しく作る。
   範囲に当てはめるのは読むときだけ。書くときは、数・真偽値であることだけを確かめる。同じフォルダーの一時ファイルに書いて fsync し、
   os.replace で置き換える(途中で落ちても壊れたファイルを残さない。失敗したら一時ファイルを消し、元のファイルを残す)。フォルダーが無ければ作る。
   書けなければ OSError をそのまま出す(呼ぶ側が捨てる)。書ける名前でない・値の形が違うときは ValueError(書かない)。
@@ -105,6 +107,18 @@ def _parse_object(raw: bytes) -> dict[str, object] | None:
     if type(version) is not int or version != SCHEMA_VERSION:
         return None
     return data
+
+
+def _is_newer(raw: bytes) -> bool:
+    """読んだ中身が、この版の知る値より新しい schema_version(整数)の表か。例外は出さない。"""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    version = data.get("schema_version")
+    return type(version) is int and version > SCHEMA_VERSION
 
 
 def _is_number(value: object) -> bool:
@@ -190,6 +204,7 @@ def _write_layout(
     名前が writable の外・booleans の値が真偽値でない・choices の値が選べる文字のどれでもない・それ以外の値が有限の数でない(真偽値も)ときは
     ValueError(書かない)。
     書けないときは OSError(元のファイルは残り、一時ファイルは消える)。
+    今のファイルが後の版の形(_is_newer)なら、何も書かずに戻る(後の版の鍵を消さない)。
     """
     unknown = sorted(set(values) - writable)
     if unknown:
@@ -210,6 +225,8 @@ def _write_layout(
             raw: bytes | None = path.read_bytes()
         except FileNotFoundError:
             raw = None
+        if raw is not None and _is_newer(raw):
+            return  # 後の版が書いたファイル。上書きしない(この版は初めの配置で動いている)
         current = _parse_object(raw) if raw is not None else None
         data: dict[str, object] = dict(current or {"schema_version": SCHEMA_VERSION})
         data.update(values)

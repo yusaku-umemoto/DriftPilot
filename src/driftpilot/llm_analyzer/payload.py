@@ -19,38 +19,22 @@ config 全文は既定では送らない。打ち切りは伏せる処理の前�
 show の比較でも作る(ADR-0182 決定2。構造化した show でも、_Sides の変更後の行を同じ判定に通す)。
 """
 
+import copy
 import json
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+from driftpilot.compare_parts import config_parser_first, diff_engine_first
 from driftpilot import i18n
-from driftpilot.config_parser.gaia import first_not_plain, joined_line, scope_side_not_plain
-from driftpilot.config_parser.platforms import FLAT_PLATFORMS
-from driftpilot.config_parser.type_words import is_sendable_type_word
-from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
-from driftpilot.diff_engine.raw import RawOptionsRecord
-from driftpilot.diff_engine.secret_values import CATEGORY as SECRET_VALUES
-from driftpilot.diff_engine.types import Diff
+if TYPE_CHECKING:
+    from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
+    from driftpilot.diff_engine.raw import RawOptionsRecord
+    from driftpilot.diff_engine.types import Diff
+    from driftpilot.llm_analyzer.masking import LineJudgement, Masker
 from driftpilot.llm_analyzer import fields
-from driftpilot.llm_analyzer.mask_patterns import masking_fingerprint, secret_show_command
-from driftpilot.llm_analyzer.masking import (
-    PEM_BEGIN,
-    UNSEEN_SHAPE,
-    WRAPPED_SHAPE,
-    LineJudgement,
-    Masker,
-    PlainMasker,
-    ancestors_by_indent,
-    block_index,
-    has_unseen_char,
-    normalize_words,
-    pem_blocks,
-    pem_start_shape,
-    scope_label,
-    unsent_shape,
-)
 from driftpilot.llm_analyzer.rewrite_check import masked_values, rewrite_reveals_secret  # noqa: F401 - masked_values は REQ-417 のテストが読む
 from driftpilot.llm_analyzer.types import LlmSource, Unsent, UnsentKind, UnsentShape
 from driftpilot.llm_constants import DEFAULT_MAX_FULL_TEXT_CHARS
@@ -109,7 +93,15 @@ FULL_TEXT_OMITTED = _M["omitted"]
 MAX_FULL_TEXT_CHARS = DEFAULT_MAX_FULL_TEXT_CHARS
 _SIDE_LABEL = {"before": _M["side_before"], "after": _M["side_after"]}
 # リストの項目(要素の総称のパスは `<項目>[]`)
-_LIST_FIELDS = frozenset(p[:-2] for p in fields.ir_field_paths() if p.endswith("[]"))
+# IR の型(config_parser)を読むので、窓を作るまでに読まないよう、初めて使うときに 1 回だけ作る(ADR-0290)
+_list_fields: frozenset[str] | None = None
+
+
+def _list_field_names() -> frozenset[str]:
+    global _list_fields
+    if _list_fields is None:
+        _list_fields = frozenset(p[:-2] for p in fields.ir_field_paths() if p.endswith("[]"))
+    return _list_fields
 
 
 class _Drop:
@@ -212,6 +204,7 @@ class _Sides:
     (正規化ルールが `-----BEGIN` の行を書き換えても、ブロックを見失わないため)。正規化後の全行で見つかったブロックも足す。
     差分の行は、全行での位置でブロックの中かどうかを引く(差分の行だけからは求めない。本体の1行だけが差分に出ることがある)。
     割れた秘密の行のかたまり(ADR-0137)も同じブロックとして持つ。かたまりは判定に使う masker と同じ秘密語で求める。
+    masker が PlainMasker(マスキングしない)のときは、ブロックを 1 つも持たない(ADR-0287。何も止めない)。
     """
 
     def __init__(
@@ -222,21 +215,33 @@ class _Sides:
         after_source: Sequence[str] | None,
         masker: Masker,
     ) -> None:
+        from driftpilot.llm_analyzer.masking import PlainMasker, ancestors_with_blocks, block_index, pem_blocks
         self.lines = {"before": list(before), "after": list(after)}
         self.source = {
             "before": list(before if before_source is None else before_source),
             "after": list(after if after_source is None else after_source),
         }
-        self.ancestors = {s: ancestors_by_indent(v, masker) for s, v in self.source.items()}
+        # 正規化前の全行のブロックは 1 回だけ求め、祖先(ancestors_by_indent と同じ)とブロックの両方に使う
+        source_blocks = {s: block_index(v, masker) for s, v in self.source.items()}
+        self.ancestors = {s: ancestors_with_blocks(self.source[s], source_blocks[s]) for s in self.source}
         self.blocks: dict[str, dict[int, int]] = {}
         # PEM ブロックの開始位置(これ以外の開始位置は、割れた秘密の行のかたまり)
         self.pem_starts: dict[str, set[int]] = {}
+        plain = isinstance(masker, PlainMasker)  # マスキングしないときは塊を持たない(PEM も割れた秘密の行も止めない。ADR-0287)
         for side in self.lines:
-            merged = block_index(self.source[side], masker)
-            for position, start in block_index(self.lines[side], masker).items():
-                merged.setdefault(position, start)
+            if plain:
+                self.blocks[side] = {}
+                self.pem_starts[side] = set()
+                continue
+            merged = source_blocks[side]  # 祖先はもう求めたので、この辞書に足してよい
+            # 正規化の前と後が同じ行なら、後の行のブロックと PEM は前の行と同じなので求め直さない(足しても変わらない)
+            texts = [self.source[side]]
+            if self.lines[side] != self.source[side]:
+                texts.append(self.lines[side])
+                for position, start in block_index(self.lines[side], masker).items():
+                    merged.setdefault(position, start)
             self.blocks[side] = merged
-            self.pem_starts[side] = {s for t in (self.source[side], self.lines[side]) for s, _ in pem_blocks(t)}
+            self.pem_starts[side] = {s for t in texts for s, _ in pem_blocks(t)}
         # unparsed の行(字下げを除く)が PEM ブロックの中の行かどうかを、両側の全文(正規化の前と後)から引く
         self.pem_text: dict[str, tuple[str, int]] = {}
         for side, index in self.blocks.items():
@@ -264,6 +269,7 @@ class _Sides:
         return sum(1 for s in self.blocks[side].values() if s == start)
 
     def block_shape(self, side: str, start: int) -> tuple[str, str]:
+        from driftpilot.llm_analyzer.masking import PEM_BEGIN, WRAPPED_SHAPE, pem_start_shape, scope_label
         scope = scope_label(self.ancestors_at(side, start))
         if start not in self.pem_starts[side]:  # 割れた秘密の行のかたまりは、行の中身を形に残さない(ADR-0137 決定4)
             return scope, WRAPPED_SHAPE
@@ -335,7 +341,27 @@ def _name_in_block(diff: Diff, sides: _Sides, rec: _Recorder) -> bool:
 
 # 未解釈の行を 2 つの判定で通す機種: 行頭スコープ表で読む機種(FLAT_PLATFORMS の scopes が空でないもの。checkpoint_gaia・fujitsu_sir)。
 # 木の祖先が「行頭の語と添字」を切り出したものなので、秘密を示す語が祖先の側にあると祖先の中では見られない。この表で読む機種が増えれば自動で入る
-_JOINED_LINE_PLATFORMS = frozenset(name for name, flat in FLAT_PLATFORMS.items() if flat.scopes)
+# 機種の表(config_parser)は窓を作るまでに読まないため、初めて使うときに 1 回だけ作る(ADR-0290)。
+# モジュールの外からは今までの名前 _JOINED_LINE_PLATFORMS のまま読める(下の __getattr__)
+_joined_line_platforms: frozenset[str] | None = None
+
+
+def _joined_line_platform_names() -> frozenset[str]:
+    global _joined_line_platforms
+    if _joined_line_platforms is None:
+        config_parser_first()
+        from driftpilot.config_parser.platforms import FLAT_PLATFORMS
+
+        _joined_line_platforms = frozenset(name for name, flat in FLAT_PLATFORMS.items() if flat.scopes)
+    return _joined_line_platforms
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_JOINED_LINE_PLATFORMS":
+        return _joined_line_platform_names()
+    if name == "_LIST_FIELDS":
+        return _list_field_names()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def joined_line_unsent(
@@ -349,7 +375,10 @@ def joined_line_unsent(
     スコープの名前の側にある行を、祖先の中では見られずに送ってしまうのを防ぐ。
     ほかの機種(platform が上の機種でない・None)と、祖先の無い行は何もしない(今までと同じ結果)。
     """
-    if platform not in _JOINED_LINE_PLATFORMS or not parents:
+    from driftpilot.llm_analyzer.masking import scope_label
+    config_parser_first()
+    from driftpilot.config_parser.gaia import first_not_plain, joined_line, scope_side_not_plain
+    if platform not in _joined_line_platform_names() or not parents:
         return False
     ancestors = tuple(p.strip() for p in parents)
     judged = first_not_plain(masker, text, ancestors)
@@ -386,6 +415,7 @@ def _shape_outside_blocks(shape: str, ancestors: Sequence[str], sides: _Sides) -
     読み方が、秘密の列のある表の本体の行(先頭の語がコミュニティ名など)を、後ろの字下げした行の祖先にすることがある。
     送らないと決めた行の語を、形の場所に出さない(2026-12-12 のコーパスの調べの J-2)。
     """
+    from driftpilot.llm_analyzer.masking import scope_label
     if not ancestors or _block_text(ancestors[0]) not in sides.pem_text:
         return shape
     label = f"[{scope_label(ancestors)}] "
@@ -409,6 +439,7 @@ def _judge_field(
     value: str, prefix: str, ancestors: tuple[str, ...], masker: Masker, sides: _Sides, rec: _Recorder
 ) -> str | _Drop:
     """行の頭の語を外して持つ項目は、語を前に付けた元の行の形で判定し、送るときは語を外す。"""
+    from driftpilot.llm_analyzer.masking import scope_label
     judged = _judge_line(prefix + value, ancestors, masker, sides, rec, partial=True)
     if judged is _DROP or not prefix:
         return judged
@@ -430,6 +461,7 @@ def _hidden_head_secret(value: str, path: str, ancestors: tuple[str, ...], maske
     そこで、道すじの最後の行を前の段を祖先にして判定し、頭の語を外す項目(fields.LINE_HEAD_CHECKS)は語を付けた行でも判定する。
     どれかが「そのまま送る」「送る(pass)」でなければ送らない。送る側に戻すことはしない(一方通行)。
     """
+    from driftpilot.llm_analyzer.masking import scope_label
     candidates: list[tuple[str, tuple[str, ...]]] = []
     if _PATH_SEPARATOR in value:
         *parents, leaf = value.split(_PATH_SEPARATOR)
@@ -462,6 +494,8 @@ TYPE_WORD_FIELDS = frozenset({"global.users.*.secret_type", "global.enable_secre
 
 def is_type_word(value: str) -> bool:
     """型の項目の値が、決まった型の語か(1〜2 桁の数字か、方式の名前・ASA の後ろの方式の語。大文字・小文字は問わない)。"""
+    config_parser_first()
+    from driftpilot.config_parser.type_words import is_sendable_type_word
     return is_sendable_type_word(value)
 
 
@@ -480,20 +514,31 @@ def _unseen(text: str) -> bool:
 
     ASCII の印字できる文字だけの値には見えない文字が無いので、文字の種類を 1 字ずつ見ずに偽を返す(速さのため。REQ-422 §2 の 6)。
     """
+    from driftpilot.llm_analyzer.masking import has_unseen_char
     return not (text.isascii() and text.isprintable()) and has_unseen_char(text)
+
+
+def _never(text: str) -> bool:
+    """見えない文字で止めない(マスキングしないとき。ADR-0287)。"""
+    return False
 
 
 def _unseen_drop(rec: _Recorder) -> _Drop:
     """見えない文字のある値・名前を送らないと記録する。形は `<見えない文字のある行>` だけで、値・項目の名前を残さない(ADR-0142 決定2)。"""
+    from driftpilot.llm_analyzer.masking import UNSEEN_SHAPE, scope_label
     rec.line(f"[{scope_label(())}] {UNSEEN_SHAPE}")
     return _DROP
 
 
-def unseen_target(diff: Diff, rec: _Recorder) -> bool:
+def unseen_target(diff: Diff, rec: _Recorder, masker: Masker | None = None) -> bool:
     """差分の対象の名前・項目の道すじ(見出しの `カテゴリ 対象 / 項目`)に見えない文字があれば、記録して True(REQ-422 §2 の 2)。
 
     構造化比較の値・名前は行として判定しない所があるため、ここで見る(ADR-0142 の「どの入口から来ても止まる」。ADR-0281 追記の穴 7)。
+    マスキングしないとき(masker が PlainMasker)は止めない(ADR-0287)。
     """
+    from driftpilot.llm_analyzer.masking import PlainMasker
+    if isinstance(masker, PlainMasker):
+        return False
     texts = [str(diff["name"])] if diff["name"] else []
     texts += [str(part) for part in diff["path"]]
     if any(_unseen(text) for text in texts):
@@ -505,18 +550,20 @@ def unseen_target(diff: Diff, rec: _Recorder) -> bool:
 def _mask_tree(value: Any, path: str, masker: Masker, sides: _Sides, rec: _Recorder) -> Any:
     """構造化比較の値を送る形にする。送れない値は _DROP(辞書の中ならその辞書ごと、リストの要素ならその要素を外す)。
 
-    見えない文字(ADR-0142 決定1)のある文字列・辞書の鍵は送らない(REQ-422)。伏せずに送るとき(PlainMasker)も同じ。
+    見えない文字(ADR-0142 決定1)のある文字列・辞書の鍵は送らない(REQ-422)。伏せずに送るとき(PlainMasker)は止めない(ADR-0287)。
     行として判定する項目は判定(masker.judge)が見えない文字を見るので、ここでは重ねて見ない。
     """
+    from driftpilot.llm_analyzer.masking import PlainMasker
+    unseen = _never if isinstance(masker, PlainMasker) else _unseen
     if value is None:
         return None
     if path in fields.MASKED_FIELDS:
-        if isinstance(value, str) and _unseen(value):
+        if isinstance(value, str) and unseen(value):
             return _unseen_drop(rec)
         return masker.mask_value(value)
     if path in TYPE_WORD_FIELDS and isinstance(value, str) and not is_type_word(value):
         # 型の語でない値(値が先に来る形・空白のある値の 1 語目)は、値の項目と同じに伏せる
-        return _unseen_drop(rec) if _unseen(value) else masker.mask_value(value)
+        return _unseen_drop(rec) if unseen(value) else masker.mask_value(value)
     if path in _BLOCK_CHECKED_PATHS and isinstance(value, str):
         # ACL の名前を持つ行は行として判定しない(ADR-0018 決定2)ので、ブロックの行の中にあるかだけを見る
         hit = _block_hit(value, sides, partial=True)
@@ -532,7 +579,7 @@ def _mask_tree(value: Any, path: str, masker: Masker, sides: _Sides, rec: _Recor
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
-            if _unseen(str(key)):  # 鍵に見えない文字があれば、値が送れないときと同じく、その辞書ごと送らない
+            if unseen(str(key)):  # 鍵に見えない文字があれば、値が送れないときと同じく、その辞書ごと送らない
                 return _unseen_drop(rec)
             if path == "ipsec.blocks" and _key_in_block(str(key), sides, rec):
                 continue  # 塊の鍵の名前がブロックの行の中にあれば、その塊は送らない
@@ -544,7 +591,7 @@ def _mask_tree(value: Any, path: str, masker: Masker, sides: _Sides, rec: _Recor
     if isinstance(value, (list, tuple)):
         items = [_mask_tree(item, f"{path}[]", masker, sides, rec) for item in value]
         return [item for item in items if item is not _DROP]
-    if isinstance(value, str) and _unseen(value):
+    if isinstance(value, str) and unseen(value):
         return _unseen_drop(rec)
     return value
 
@@ -552,12 +599,14 @@ def _mask_tree(value: Any, path: str, masker: Masker, sides: _Sides, rec: _Recor
 def _value_path(diff: Diff, value: Any) -> str:
     base = fields.diff_base(diff["category"], diff["path"])
     # 集合として比べるリストの増減は、要素1つが値になる
-    if base in _LIST_FIELDS and not isinstance(value, (list, tuple)):
+    if base in _list_field_names() and not isinstance(value, (list, tuple)):
         return f"{base}[]"
     return base
 
 
 def _structured_line(diff: Diff, masker: Masker, sides: _Sides, rec: _Recorder, platform: str | None = None) -> str | None:
+    diff_engine_first()
+    from driftpilot.diff_engine.secret_values import CATEGORY as SECRET_VALUES
     op = diff["op"]
     if diff["category"] == "unparsed":
         line_path = diff["before"] if op == "removed" else diff["after"]
@@ -573,7 +622,7 @@ def _structured_line(diff: Diff, masker: Masker, sides: _Sides, rec: _Recorder, 
             judged = _judge_parent(parent, tuple(p.strip() for p in parents[:depth]), masker, sides, rec)
             shown.append(_M["omitted"] if judged is None else judged.strip())
         return f"[{op}] unparsed: {' > '.join([*shown, str(masked).strip()])}"
-    if unseen_target(diff, rec):
+    if unseen_target(diff, rec, masker):
         return None
     if diff["category"] == SECRET_VALUES:
         return _secret_value_line(diff, masker, sides, rec)
@@ -595,8 +644,10 @@ def secret_value_texts(
 
     親の行は見出しと同じ判定(送れない親は省略の印)。変更前と変更後の行は同じ masker で判定するので、同じ値は同じ `<secret:N>`、
     違う値は違う番号になる。送らない行は None(記録は判定が残す)。伏せる判定では「そのまま送る」行(名前の語で秘密と見た行)も、
-    値を出さないよう None にする。
+    値を出さないよう None にする。マスキングしないとき(PlainMasker)はこの分かれに入らず、行をそのまま入れる(ADR-0287)。
     """
+    from driftpilot.llm_analyzer.masking import PlainMasker, scope_label
+    plain = isinstance(masker, PlainMasker)
     parents = [p for p in (diff["name"] or "").split(" > ") if p]
     shown = []
     for depth, parent in enumerate(parents):
@@ -605,7 +656,7 @@ def secret_value_texts(
     ancestors = tuple(parents)
     texts: list[str | None] = []
     for value in (diff["before"], diff["after"]):
-        if masker.judge_alone(str(value), ancestors).decision in ("plain", "pass"):
+        if not plain and masker.judge_alone(str(value), ancestors).decision in ("plain", "pass"):
             # 伏せる判定では送る行でも、読み方が秘密として値を捨てた行。値を出さない(場所と項目の見出しだけを記録する)
             rec.line(f"[{scope_label(ancestors)}] {' > '.join(diff['path'])} …")
             texts.append(None)
@@ -651,7 +702,11 @@ def _show_gate(diff: dict[str, Any], masker: Masker) -> Any:
     AI に送る道(_show_body)と、人に渡す出力(redact。ADR-0156 決定2)の両方で使う。
     不具合の調べ(2026-12-09)の B3: 値は行の判定(masker.judge_alone)にも通し、伏せるか送らないになる値(`$6$…`・`名前: 値` など)も
     秘密の値にする。入れ子の辞書・リストは中まで見る(辞書の鍵も列の名前として見る)。返すのは一番外側の列の名前。
+    マスキングしないとき(masker が PlainMasker)は止めない(深い入れ子の上限でも止めない。ADR-0287)。
     """
+    from driftpilot.llm_analyzer.masking import PlainMasker
+    if isinstance(masker, PlainMasker):
+        return None
     rows = [r for r in (diff.get("before"), diff.get("after")) if r]
     for row in rows:
         if not isinstance(row, dict):
@@ -737,6 +792,7 @@ def _judge_rewritten(line: str, original: str, ancestors: tuple[str, ...], maske
     送らない(伏せた値が送る文か直した後の行に残る・値を取り出せない・伏せていた行が「そのまま送る」になる)。形は直す前の行の頭から秘密語までの形
     (値を含めない)。偽なら今までどおりの判定を返す。
     """
+    from driftpilot.llm_analyzer.masking import LineJudgement, scope_label, unsent_shape
     first = masker.judge_alone(original, ancestors)
     if first.decision == "unsent":
         return first
@@ -750,6 +806,7 @@ def _judge_rewritten(line: str, original: str, ancestors: tuple[str, ...], maske
 
 
 def _raw_line(side: str, index: int, masker: Masker, sides: _Sides, rec: _Recorder, *, context: bool) -> str | None:
+    from driftpilot.llm_analyzer.masking import PlainMasker
     blocks = sides.blocks[side]
     if index in blocks:
         sides.record_block((side, blocks[index]), rec, context=context)
@@ -812,6 +869,87 @@ def _raw_body(
             after_ctx.append(f"  {index + 1:5d}  {text}" if text is not None else f"  {index + 1:5d}  {_M['omitted']}")
         out += [*head, *before_ctx, *body, *after_ctx]
     return out, sent
+
+
+_CONTEXT_LINE = re.compile(r"^ {2}\s*\d+ {2}")  # 単純比較の文脈の行(変わっていない前後の行): 「  行番号  文」
+
+
+def pick_body_lines(body: str) -> tuple[str, ...]:
+    """送る差分の本文(または足す差分の本文)から、100 ページを超える PDF のページを選ぶ材料にする行だけを取り出す(REQ-438)。
+
+    変わった行だけを使う。区切りの行(=== … ===)・単純比較の見出し(@@ … @@)・親の行・文脈の行(変わっていない前後の行)・
+    判定できずに省いた印・全コマンド比較の「差分の無かったコマンド」の行は、変わっていないので材料にしない
+    (変わっていない行のページ=目次などが先頭に来たり、30 ページの上限が文脈の行で埋まったりするため)。
+    構造化・show の行と、単純比較の「+ 行番号  文」「- 行番号  文」の行は残す。pick_lines が使う行(変わった行だけ)と同じ範囲にそろえる。
+    """
+    parent_head = _M["parent"].split("{text}")[0].strip()
+    omitted = _M["omitted"]
+    kept: list[str] = []
+    for line in body.splitlines():
+        text = line.strip()
+        if (
+            not text
+            or text.startswith("===")
+            or text.startswith("@@ ")
+            or text.startswith(parent_head)
+            or text.startswith(omitted)
+            or text.startswith(WHOLE_NO_DIFF_HEAD)
+            or _CONTEXT_LINE.match(line)
+        ):
+            continue
+        kept.append(line)
+    return tuple(kept)
+
+
+def pick_lines(
+    *,
+    structured: CompareResult | None,
+    raw: RawCompareResult | None,
+    show: ShowCompareResult | None,
+    before_lines: Sequence[str],
+    after_lines: Sequence[str],
+    masker: Masker,
+    max_diffs: int,
+    before_source: Sequence[str] | None = None,
+    after_source: Sequence[str] | None = None,
+    show_command: str | None = None,
+    prefer: Literal["structured", "raw"] | None = None,
+) -> tuple[str, ...]:
+    """100 ページを超える PDF のページを手元で選ぶためだけの、単純比較の差分の行(ADR-0288 の追記。REQ-438)。
+
+    送る差分が構造化(や show の表)のときも、同じ比較の単純比較の差分(元の設定の行。例 `lan 0 vrrp group 0 preempt off`)があれば、
+    その行で引く。送る差分が単純比較のときは、本文の行をそのまま使うので空を返す。
+    ★ この行は AI に送る文に入れない(選んだページの PDF と対応の 1 行以外は何も増えない)。使うのは手元のページ選びだけ。
+    伏せる判定は、送る差分と同じ(伏せる側では伏せた後の行 = 秘密の値は <secret:N> になって引く語から外れる。送らない行は材料にしない。
+    伏せない側ではそのままの行)。使い捨ての複製の判定を使うので、送る文の <secret:N> の番号・記録は変わらない。
+    親の行は " > " でつなぐ(本文の行の形と同じ)。秘密の show コマンドの比較・差分が無い・行の取り出しに失敗したときは空。
+    """
+    from driftpilot.llm_analyzer.mask_patterns import secret_show_command
+    try:
+        found = source_of(structured, raw, show, prefer)
+        lines = _raw_result_of(raw, show)
+        if found is None or found[0] == "raw" or lines is None or not lines.diffs or secret_show_command(show_command) is not None:
+            return ()
+        local = copy.deepcopy(masker)
+        sides = _Sides(before_lines, after_lines, before_source, after_source, local)
+        rec = _Recorder()  # 使い捨て(送らなかった行の記録には足さない)
+        out: list[str] = []
+        for d in lines.diffs[:max_diffs]:
+            side = "before" if d["op"] == "removed" else "after"
+            index = (d["before_line_no"] if side == "before" else d["after_line_no"]) - 1
+            text = _raw_line(side, index, local, sides, rec, context=False)
+            if text is None:
+                continue  # 送らない判定の行(見えない文字・PEM など)は材料にしない
+            parents = sides.ancestors_at(side, index)
+            shown = [
+                judged
+                for depth, parent in enumerate(parents)
+                if (judged := _judge_parent(parent, parents[:depth], local, sides, rec)) is not None
+            ]
+            out.append(" > ".join([*shown, text]))
+        return tuple(out)
+    except Exception:  # noqa: BLE001 - 手元の材料が作れなくても解析・送信は止めない(構造化の行だけで選ぶ)
+        return ()
 
 
 def _after_text(masker: Masker, sides: _Sides, rec: _Recorder) -> AfterText:
@@ -977,12 +1115,12 @@ def source_of(
 
 def build_payload(
     *,
-    structured: CompareResult | None,
-    raw: RawCompareResult | None,
-    show: ShowCompareResult | None,
+    structured: "CompareResult | None",
+    raw: "RawCompareResult | None",
+    show: "ShowCompareResult | None",
     before_lines: Sequence[str],
     after_lines: Sequence[str],
-    masker: Masker,
+    masker: "Masker",
     max_diffs: int,
     before_source: Sequence[str] | None = None,
     after_source: Sequence[str] | None = None,
@@ -1000,6 +1138,7 @@ def build_payload(
     include_after_text が真なら、差分の本文を作った後に変更後の全文も作る(ADR-0158。show の比較でも作る。ADR-0182 決定2)。
     偽なら今と同じ結果。
     """
+    from driftpilot.llm_analyzer.mask_patterns import secret_show_command
     found = source_of(structured, raw, show, prefer)
     if found is None:
         return None
@@ -1067,6 +1206,7 @@ def build_after_text(
     判定は build_payload の全文と同じ(_Sides と _after_text をそのまま使う)。masker は差分の本文を作り直した判定器を渡す
     (同じ値は最初の送信と同じ <secret:N> になる)。
     """
+    from driftpilot.llm_analyzer.mask_patterns import secret_show_command
     if secret_show_command(show_command) is not None:
         return AfterText("", 0, len(after_lines))
     rec = _Recorder()
@@ -1279,6 +1419,8 @@ def masked_body(sections: Sequence[MaskedSection], *, extra_words: Sequence[str]
     headings が真なら、組ごとに「## 名前」の見出しを付ける(名前も秘密語の判定を通す)。本文が空の組は書かない。
     送らない組(section が None)は、見出しと省略の 1 行だけにする。先頭の行は伏せる表の指紋。
     """
+    from driftpilot.llm_analyzer.masking import Masker, normalize_words
+    from driftpilot.llm_analyzer.mask_patterns import masking_fingerprint
     masker = Masker(secret_words=normalize_words(extra_words))
     parts: list[str] = []
     not_sent = 0
@@ -1339,6 +1481,7 @@ class FactMasker:
 
     def __init__(self, lines: Sequence[str], extra_words: Sequence[str] = (), platform: str | None = None) -> None:
         # platform は読んだ機種の系統。行頭スコープ表で読む機種(checkpoint_gaia・fujitsu_sir)のときだけ、読めなかった行を 2 つの判定で通す(joined_line_unsent)
+        from driftpilot.llm_analyzer.masking import Masker, normalize_words
         self._platform = platform
         self._masker = Masker(secret_words=normalize_words(extra_words))
         self._sides = _Sides((), lines, (), lines, self._masker)

@@ -3,9 +3,12 @@
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from typing import TYPE_CHECKING
+
 from driftpilot.core import CompareRequest, Job, JobInputError, request_for
 from driftpilot.core.types import SIDES
-from driftpilot.diff_engine import NormalizationRule
+if TYPE_CHECKING:
+    from driftpilot.diff_engine import NormalizationRule
 from driftpilot.messages import BATCHIO_SIDE_LABEL
 from driftpilot.messages import BATCHIO_TEXTS as _T
 from driftpilot.messages import unreadable_utf8

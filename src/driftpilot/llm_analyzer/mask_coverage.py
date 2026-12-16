@@ -18,7 +18,7 @@ from driftpilot.llm_analyzer.mask_patterns import MASK_PATTERNS, masking_fingerp
 from driftpilot.llm_analyzer.masking import (
     WRAPPED_SHAPE,
     Masker,
-    ancestors_by_indent,
+    ancestors_with_blocks,
     block_index,
     pem_blocks,
     pem_start_shape,
@@ -82,8 +82,8 @@ class MaskCoverage:
 
 def measure_text(text: str, report: MaskCoverage, masker: Masker) -> None:
     lines = text.splitlines()
-    ancestors = ancestors_by_indent(lines, masker)
     blocks = block_index(lines, masker)
+    ancestors = ancestors_with_blocks(lines, blocks)  # ancestors_by_indent(lines, masker) と同じ(ブロックを 2 回求めない)
     pem = {index for start, end in pem_blocks(lines) for index in range(start, end + 1)}
     for index, line in enumerate(lines):
         if index in pem:

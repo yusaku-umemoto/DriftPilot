@@ -15,7 +15,11 @@
   ほかの版を含めば断る(bugfix 2026-12-09)
 - 掃除(cleanup_stale)は、配った物で動いているときだけ、10 分より古い準備のフォルダーと控えを消す。消せなくても誤りにしない。
   last-failed.log(ファイル)は消さない。古さは中のいちばん新しい物の時刻で見て、準備している DriftPilot の印
-  (preparing.json。準備の側が 60 秒ごとに触り直す)の pid が動いている間は消さない(bugfix B30)
+  (preparing.json。準備の側が 60 秒ごとに触り直す)の pid が動いている間は消さない(bugfix B30)。
+  入れ替えの途中の記録(swap.json。swap.py)が途中の段か読めないときは、何も消さない。入れ替えが済んだ記録(committed・done)の
+  ときと記録が無いときだけ、古い控えと入れる前の置き場を消す(2026-12-16)
+- 起動のときの戻し(recover_interrupted)は、記録があるときだけ apply.recover を読んで呼ぶ(記録が無ければ apply を読まない)
+- 展開した後に、入れ替える場所のボリュームの空きが、新しい中身の大きさ + 余りより少なければ止める(NotWritableError。2026-12-16)
 - 更新できなかったときの知らせの印(failed-notice)は take_failed_notice が起動のときに消して、last-failed.log の場所を返す
 
 取ってくる・展開する・起動する・待つ関数は差し替えられる(テストは偽物。本物のネットワーク・DriftPilot・hdiutil は動かさない)。
@@ -39,8 +43,9 @@ from typing import Any
 
 from driftpilot import __version__
 from driftpilot.llm_settings import portable_settings_dir
-from driftpilot.messages import UPDATE_NO_ASSET_MAC, update_is_latest, update_not_writable
+from driftpilot.messages import UPDATE_NO_ASSET_MAC, update_is_latest, update_no_space, update_not_writable
 from driftpilot.update import download as _download
+from driftpilot.update import swap as _swap
 from driftpilot.update.check import (
     INSTALL_MAC_APP,
     INSTALL_WINDOWS_ZIP,
@@ -307,11 +312,13 @@ def prepare_update(
     extract_zip: Callable[[Path, Path], Any] = _download.extract_zip,
     copy_app_from_dmg: Callable[[Path, Path], Any] = _download.copy_app_from_dmg,
     machine: str | None = None,
+    free_bytes: Callable[[Path], int] = _swap.free_bytes,
 ) -> PreparedUpdate:
     """取ってきて確かめ、展開し、plan.json を書く(REQ-253 §5)。
 
     段が変わるたびに progress(段, 取れたバイト数, 全体のバイト数) を呼ぶ。段は downloading・verifying・preparing。
     例外(「やめる」を含む)のときは準備のフォルダーを消してから上げ直す。UpdateError でない思いがけない例外は ContentError。
+    展開した後、入れ替える場所のボリュームの空き(free_bytes)が足りなければ NotWritableError(空きが足りない文)。
     """
     kind = install_kind() if kind is None else kind
     if kind not in SUPPORTED_KINDS:
@@ -358,6 +365,7 @@ def prepare_update(
             new.mkdir()
             copy_app_from_dmg(Path(package_path), new / _download.APP_NAME)
         _check_cancel(cancel)
+        _check_space(kind, target, staging, free_bytes)
         plan = {
             "from_version": __version__,
             "to_version": version,
@@ -381,6 +389,21 @@ def prepare_update(
             raise
         raise ContentError from None
     return PreparedUpdate(version, kind, target, staging, plan_path, manifest_sha256)
+
+
+def _check_space(kind: str, target: Path, staging: Path, free_bytes: Callable[[Path], int]) -> None:
+    """入れ替える場所のボリュームに、新しい中身をもう 1 つ写す空きがあるか(入れ替える側は、写し終えてから名前を変える)。
+
+    Windows は入れ替える場所、Mac は .app の親で見る。空きを調べられないときは止めない(入れ替える側がもう一度確かめる)。
+    """
+    place = Path(target) if kind == INSTALL_WINDOWS_ZIP else Path(target).parent
+    try:
+        free = free_bytes(place)
+        need = _swap.tree_size(staged_root(kind, staging)) + _swap.SPACE_MARGIN_BYTES
+    except OSError:
+        return
+    if free < need:
+        raise NotWritableError(update_no_space(str(place)))
 
 
 def staged_root(kind: str, staging: Path) -> Path:
@@ -488,12 +511,15 @@ def _stale_candidates(kind: str, target: Path, home: Path | None) -> list[Path]:
             if child.is_symlink() or not child.is_dir():
                 continue
             if VERSION_DIR.fullmatch(child.name) or (
-                kind == INSTALL_WINDOWS_ZIP and WINDOWS_BACKUP_DIR.fullmatch(child.name)
+                kind == INSTALL_WINDOWS_ZIP
+                and (WINDOWS_BACKUP_DIR.fullmatch(child.name) or _swap.WINDOWS_INCOMING_DIR.fullmatch(child.name))
             ):
                 found.append(child)
     if kind == INSTALL_MAC_APP and Path(target).parent.is_dir():
         for child in Path(target).parent.iterdir():
-            if MAC_BACKUP_APP.fullmatch(child.name) and child.is_dir() and not child.is_symlink():
+            if (
+                MAC_BACKUP_APP.fullmatch(child.name) or _swap.MAC_INCOMING_APP.fullmatch(child.name)
+            ) and child.is_dir() and not child.is_symlink():
                 found.append(child)
     return found
 
@@ -537,10 +563,15 @@ def cleanup_stale(
 ) -> list[Path]:
     """配った物で動いているときだけ、10 分より古い準備のフォルダーと控えを消す。消したものを返す。
 
+    入れ替えの途中の記録(swap.json)が途中の段(copying・committing・rolling-back)か読めないときは、何も消さない
+    (次の起動・次の更新で進めるか戻すのに要る)。入れ替えが済んだ記録(committed・done)のときは、古い控えと置き場を消し、
+    それが無くなったら記録も消す。記録が無いときは今までどおり(この手順は控えを作る前に記録を書き、控えを消した後に記録を消す)。
+
     古さは、フォルダーとそのすぐ下の物のいちばん新しい更新の時刻で見る。準備している DriftPilot の印(preparing.json)の
     pid が動いていて、印を 60 分の中で触っていれば、古くても消さない(準備の側は印を 60 秒ごとに触り直す)。
-    消すのは、準備の場所の X.Y.Z のフォルダー、Windows の _update の backup-X.Y.Z、Mac の .app の隣の
-    .DriftPilot-X.Y.Z-backup.app だけ。ファイル(last-failed.log など)と、戻せなかった控え(backup-keep-…)は消さない。
+    消すのは、準備の場所の X.Y.Z のフォルダー、Windows の _update の backup-X.Y.Z・incoming-X.Y.Z、Mac の .app の隣の
+    .DriftPilot-X.Y.Z-backup.app・.DriftPilot-X.Y.Z-incoming.app だけ。ファイル(last-failed.log・swap.json など)と、
+    戻せなかった控え(backup-keep-…)は消さない。
     消せなくても誤りにしない。is_alive は pid が動いているかを確かめる関数(省くと apply._is_alive)。
     """
     kind = install_kind() if kind is None else kind
@@ -552,6 +583,10 @@ def cleanup_stale(
     removed: list[Path] = []
     try:
         target = install_target(kind) if target is None else Path(target)
+        journal = staging_root(kind, target, home) / _swap.SWAP_JOURNAL
+        state = _swap.journal_state(journal)
+        if state == _swap.STATE_IN_PROGRESS:
+            return []  # 入れ替えの途中(か、記録が読めない)。控えも置き場も消さない
         candidates = _stale_candidates(kind, target, home)
     except (OSError, UpdateError):
         return []
@@ -566,7 +601,49 @@ def cleanup_stale(
         shutil.rmtree(path, ignore_errors=True)
         if not path.exists():
             removed.append(path)
+    if state == _swap.STATE_FINISHED:
+        _forget_finished_journal(kind, target, home, journal)
     return removed
+
+
+def _forget_finished_journal(kind: str, target: Path, home: Path | None, journal: Path) -> None:
+    """済んだ記録が指す控えと置き場が無くなっていれば、記録を消す。"""
+    body = _swap.read_journal(journal)
+    if not isinstance(body, dict) or body.get("phase") not in _swap.FINISHED_PHASES:
+        return
+    root = staging_root(kind, target, home)
+    names = body.get("backups") if isinstance(body.get("backups"), list) else []
+    to_version = body.get("to_version")
+    paths = [_swap.backup_path(kind, target, root, name) for name in names if isinstance(name, str) and name]
+    if isinstance(to_version, str) and VERSION_DIR.fullmatch(to_version):
+        paths.append(_swap.incoming_path(kind, target, root, to_version))
+    if any(path.exists() or path.is_symlink() for path in paths):
+        return
+    try:
+        _swap.remove_journal(journal)
+    except OSError:
+        pass
+
+
+def recover_interrupted(*, kind: str | None = None, target: Path | None = None, home: Path | None = None) -> str:
+    """起動のとき、入れ替えの途中の記録(swap.json)があれば、古い版か新しい版の丸ごとにする(apply.recover)。
+
+    記録が無ければ何もせず none を返す(apply を読まない。起動を重くしない)。戻したときは失敗の知らせの印を書く
+    (この後の take_failed_notice が知らせを出す)。配った物で動いているときだけ。例外は上げない(error を返す)。
+    """
+    try:
+        kind = install_kind() if kind is None else kind
+        if kind not in SUPPORTED_KINDS:
+            return "none"
+        target = install_target(kind) if target is None else Path(target)
+        journal = staging_root(kind, target, home) / _swap.SWAP_JOURNAL
+        if not journal.exists() and not journal.is_symlink():
+            return "none"
+        from driftpilot.update.apply import recover  # apply は prepare を読むので、ここで読む
+
+        return recover(kind=kind, target=target, home=home, notify=True)
+    except Exception:  # noqa: BLE001 - 戻せなくても起動は止めない(記録は残るので、次の起動・次の更新でまた試す)
+        return "error"
 
 
 def take_failed_notice(

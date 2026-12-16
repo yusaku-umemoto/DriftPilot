@@ -42,11 +42,20 @@ hiddenimports = collect_submodules("keyring")
 # pywebview の部品（js/、Windows の WebView2 の DLL）は、pywebview 自身の PyInstaller の設定（hook-webview.py）で入る
 
 
+# 配る物に入れない部品。ntc_templates/__init__.py は `from importlib import metadata` を先に試し、
+# 失敗したとき（Python 3.8 より前）だけ importlib_metadata を使う。Python 3.14 では使わないが、PyInstaller は
+# 文を見て importlib_metadata と、それを引く setuptools・pkg_resources（とその _vendor）まで入れてしまう
+# importlib_metadata はここに書かない: PyInstaller が setuptools の中の同じ名前の部品の別名にしようとして ValueError で止まる
+# (2026-12-17)。setuptools を外せば、importlib_metadata も入らない
+EXCLUDES = ["setuptools", "pkg_resources"]
+
+
 def analysis(script):
     return Analysis(
         [f"{HERE}/{script}"],
         datas=datas,
         hiddenimports=hiddenimports,
+        excludes=EXCLUDES,
         noarchive=False,
     )
 
@@ -69,7 +78,7 @@ def windows_version_info(file_name):
                 StringStruct("FileDescription", "DriftPilot"),
                 StringStruct("FileVersion", __version__),
                 StringStruct("InternalName", file_name),
-                StringStruct("LegalCopyright", "Apache-2.0"),
+                StringStruct("LegalCopyright", "Copyright 2026 Yusaku Umemoto"),
                 StringStruct("OriginalFilename", f"{file_name}.exe"),
                 StringStruct("ProductName", "DriftPilot"),
                 StringStruct("ProductVersion", __version__),

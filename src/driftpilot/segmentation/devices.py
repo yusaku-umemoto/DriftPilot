@@ -345,8 +345,8 @@ def _line_host(plain: str, known: frozenset[str], huawei: tuple[str, ...] = ()) 
     return None
 
 
-def _hosts_in_order(lines: list[str]) -> tuple[list[str], list[str], tuple[str, ...]]:
-    """(機器の名前を最初に出た順, 見分けるための行, 採った Huawei の名前を長い順)。"""
+def _hosts_in_order(lines: list[str]) -> tuple[list[str], list[str | None]]:
+    """(機器の名前を最初に出た順, 行ごとの機器の名前)。行ごとの名前は、機器のプロンプトの行ならその名前、ほかは None。"""
     plains = [_plain(line) for line in lines]
     # F5 の bash の形(`[root@bigip1:Active] config # `)は Huawei の括弧の形にも当たるので、F5 の形の行は Huawei の数えるところから除く
     not_f5 = [p for p in plains if not _f5_match(p)]
@@ -367,17 +367,14 @@ def _hosts_in_order(lines: list[str]) -> tuple[list[str], list[str], tuple[str, 
         # 長いホスト名のプロンプトは、ほかのどの形でも見つからなかったときだけ見る(ADR-0014 の追記)
         found = set(_long_hosts(rest))
     known = frozenset(found)
-    order: list[str] = []
-    for plain in plains:
-        host = _line_host(plain, known, huawei)
-        if host is not None and host not in order:
-            order.append(host)
-    return order, plains, huawei
+    hosts = [_line_host(plain, known, huawei) for plain in plains]
+    order = list(dict.fromkeys(host for host in hosts if host is not None))
+    return order, hosts
 
 
 def find_devices(text: str) -> tuple[str, ...]:
     """機器の名前を、ログに最初に出た順に返す。見つからなければ空。"""
-    order, _plains, _huawei = _hosts_in_order(_lines(text))
+    order, _hosts = _hosts_in_order(_lines(text))
     return tuple(order)
 
 
@@ -388,16 +385,17 @@ def split_by_device(text: str) -> tuple[DeviceText, ...]:
     同じ機器が何度も出てくれば、出た順に 1 つの文につなぐ。
     """
     lines = _lines(text)
-    order, plains, huawei = _hosts_in_order(lines)
+    # 行ごとの判定は、機器を見つけるときの 1 回を使い回す。前は見つけた名前(order)だけで判定し直していたが、
+    # _line_host は名前の集まりの中にある名前しか返さず、1 回目に返した名前は全部 order に入るので、
+    # order で判定し直しても全部の行で同じ答えになる
+    order, hosts = _hosts_in_order(lines)
     if not order:
         return ()
     if len(order) == 1:
         return (DeviceText(order[0], text),)
-    known = frozenset(order)
     parts: dict[str, list[str]] = {host: [] for host in order}
     current = order[0]
-    for line, plain in zip(lines, plains):
-        host = _line_host(plain, known, huawei)
+    for line, host in zip(lines, hosts):
         if host is not None:
             current = host
         parts[current].append(line)

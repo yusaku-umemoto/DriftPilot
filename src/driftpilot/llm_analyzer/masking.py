@@ -82,7 +82,7 @@ URL の引数・`Bearer <値>`・iRule の HTTP::header・`\\r\\n` の後ろの�
 
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
@@ -388,7 +388,7 @@ def scope_matches(scope: str, ancestors: Sequence[str]) -> bool:
         return not ancestors
     # 祖先の行の頭に CLI のプロンプト(`FGT # `・`R1(config)#`)が付いていても、外して比べる(不具合の調べ 2026-12-09 の B4)
     return any(
-        a == scope or a.startswith(scope + " ") or (b := _strip_prompt(a)) == scope or b.startswith(scope + " ")
+        a == scope or a.startswith(scope + " ") or (b := _ancestor_without_prompt(a)) == scope or b.startswith(scope + " ")
         for a in ancestors
     )
 
@@ -404,6 +404,15 @@ def _strip_prompt(text: str) -> str:
     if m is None or m.end() >= len(text):
         return text
     return text[m.end() :]
+
+
+@lru_cache(maxsize=4096)
+def _ancestor_without_prompt(text: str) -> str:
+    """祖先の行の `_strip_prompt`。同じ祖先の行は表の行ごと・判定する行ごとに何度も比べるので、結果を覚えておく(速さのためだけ)。
+
+    `_strip_prompt` は文字列だけで決まる(式と文字列のほかに何も読まない)ので、覚えた結果は毎回求めた結果と同じ。
+    """
+    return _strip_prompt(text)
 
 
 def scope_label(ancestors: Sequence[str]) -> str:
@@ -511,6 +520,61 @@ _GATE_HEADS_I = tuple(
 _NO_PREFIX = re.compile(r"no (?=\S)", re.IGNORECASE)
 
 
+def _any_of(entries: Sequence[tuple], flags: int = 0) -> re.Pattern[str]:
+    """表の式(各要素の 2 つ目)を `(?:式1)|(?:式2)|…` に 1 本につないだ式。前ふるいにだけ使う(速さのためだけ)。
+
+    つないだ式が文に match(fullmatch)するのは、どれかの式が同じ文に match(fullmatch)するときだけ。当たらない文は表のループを
+    飛ばしてよい。当たった文は今までどおり表を順に当てるので、返す ID・順番・場所の条件は変わらない。一覧の式に名前付きの組・
+    後方参照・式の頭の `(?i)` が入るとつなげないので、テスト(test_masking_prefilter.py)で確かめる。
+    """
+    return re.compile("|".join(f"(?:{entry[1].pattern})" for entry in entries), flags)
+
+
+@dataclass(frozen=True)
+class _Prefilters:
+    """前ふるいの式の組。それぞれ(大文字・小文字を区別する版, 問わない版)。形の一覧・形の頭・行の頭の形。"""
+
+    forms: tuple[re.Pattern[str], re.Pattern[str]]
+    heads: tuple[re.Pattern[str], re.Pattern[str]]
+    gate_heads: tuple[re.Pattern[str], re.Pattern[str]]
+
+
+def _build_prefilters() -> _Prefilters:
+    return _Prefilters(
+        (_any_of(_FORMS), _any_of(_FORMS_I, re.IGNORECASE)),
+        (_any_of(_HEADS), _any_of(_HEADS_I, re.IGNORECASE)),
+        (_any_of(_GATE_HEADS), _any_of(_GATE_HEADS_I, re.IGNORECASE)),
+    )
+
+
+# つないだ式は大きく、6 本のコンパイルに約 56 ms かかる(読み込み時に作ると CLI の起動が遅くなる)。そこで読み込み時には作らず、
+# 前ふるいを使う 4 つの関数(gate_head・_form_line_ids・_is_form_head・unsent_form)の呼び出しがこの数を超えたプロセスでだけ作る。
+# それまでは前ふるい無しの今までのループを通る(どちらの道でも結果は同じ)。
+# 決め方(2026-12-15 の実測。CPU 時間、6 回の中央値): コンパイルは 6 本の合計 約 56 ms(行の頭の形の 2 本が約 25〜38 ms ずつで
+# ほとんど。形の一覧・形の頭は 1 本 約 1 ms)。前ふるいで縮む時間は 1 回の呼び出しあたり約 6 µs(コーパスの 4,415 行、4 関数の平均)。
+# コンパイルの時間を前ふるい無しで使い切る回数(約 56 ms ÷ 6 µs ≒ 9,000 回)で作れば、どの入力でも損は高々コンパイル 1 回分で済む。
+# 測りの揺れ(6 回で元が取れる回数は 7,000〜21,000 回。中央値 約 8,900 回)を見て、少し早めの 8,000 回にした。
+_PREFILTER_AFTER = 8000
+_prefilter_calls = 0  # スレッドから同時に呼ばれて数え違えても、作る時が少しずれるだけ
+_prefilters: _Prefilters | None = None  # 作り終えた組を 1 回の代入で置く(作りかけの式は読まない)
+
+
+def _prefilter() -> _Prefilters | None:
+    """前ふるいの式の組。呼び出しが _PREFILTER_AFTER 回に届くまでは None(前ふるい無しで今までのループを通る)。"""
+    global _prefilter_calls, _prefilters
+    found = _prefilters
+    if found is None:
+        _prefilter_calls += 1
+        if _prefilter_calls > _PREFILTER_AFTER:
+            found = _build_prefilters()
+            _prefilters = found
+    return found
+
+
+def _any_fullmatch(combined: tuple[re.Pattern[str], re.Pattern[str]], body: str) -> bool:
+    return any(regex.fullmatch(body) is not None for regex in combined)
+
+
 def _form_bodies(line: str) -> list[str]:
     """形を当てる文の並び。語を 1 つの空白で区切った元の形、プロンプトを外した形、さらに頭の `no ` を外した形(重なりは除く)。"""
     body = " ".join(line.split())
@@ -534,10 +598,14 @@ def gate_head(line: str, ancestors: Sequence[str] | None = None) -> str | None:
     """
     if len(line) > _LONG_LINE_CHARS:  # とても長い行は式にかけない(呼び出し側の判定で送らない側に倒す)
         return None
+    prefilters = _prefilter()
     for body in _form_bodies(line):
+        if prefilters is not None and not any(regex.match(body) is not None for regex in prefilters.gate_heads):
+            continue  # どの頭の形にも当たらない(前ふるい)
         for heads in (_GATE_HEADS, _GATE_HEADS_I):
             for head_id, regex, scope in heads:
-                if (ancestors is None or scope_matches(scope, ancestors)) and regex.match(body):
+                # 式を先に当てる(式も場所の条件も副作用の無い真偽なので、順を入れ替えても返す ID は同じ)
+                if regex.match(body) and (ancestors is None or scope_matches(scope, ancestors)):
                     return head_id
     return None
 
@@ -550,9 +618,12 @@ def _form_line_ids(text: str) -> set[str]:
     if len(text) > _LONG_LINE_CHARS:
         return set()
     hits: set[str] = set()
+    prefilters = _prefilter()
     for body in _form_bodies(text):
-        hits |= {form_id for forms in (_FORMS, _FORMS_I) for form_id, regex, _ in forms if regex.fullmatch(body)}
-        hits |= {form_id for heads in (_HEADS, _HEADS_I) for form_id, regex in heads if regex.fullmatch(body)}
+        if prefilters is None or _any_fullmatch(prefilters.forms, body):  # 前ふるい。当たらない文は、どの形の ID も足さない
+            hits |= {form_id for forms in (_FORMS, _FORMS_I) for form_id, regex, _ in forms if regex.fullmatch(body)}
+        if prefilters is None or _any_fullmatch(prefilters.heads, body):
+            hits |= {form_id for heads in (_HEADS, _HEADS_I) for form_id, regex in heads if regex.fullmatch(body)}
     return hits
 
 
@@ -560,7 +631,11 @@ def _is_form_head(text: str) -> bool:
     """行が形の頭に当たるか(値が次の行にある形。REQ-198)。プロンプト・`no `・大文字の形も見る(A1)。"""
     if len(text) > _LONG_LINE_CHARS:
         return False
-    return any(regex.fullmatch(body) for body in _form_bodies(text) for heads in (_HEADS, _HEADS_I) for _, regex in heads)
+    prefilters = _prefilter()
+    if prefilters is None:
+        return any(regex.fullmatch(body) for body in _form_bodies(text) for heads in (_HEADS, _HEADS_I) for _, regex in heads)
+    # つないだ式はどれかの頭の形が fullmatch するときだけ当たるので、表を順に当てた結果と同じ
+    return any(_any_fullmatch(prefilters.heads, body) for body in _form_bodies(text))
 
 
 # FortiGate の `set name <値>`(UNS-15・17・18。SNMP のコミュニティ名)は、場所の条件に頼る。祖先に `edit` があるのに `config …` が無い
@@ -573,7 +648,7 @@ _CONFIG_HEAD = re.compile(r"config \S", re.IGNORECASE)
 def _unknown_set_name_place(body: str, ancestors: Sequence[str]) -> bool:
     if _SET_NAME.fullmatch(body) is None:
         return False
-    return not any(_CONFIG_HEAD.match(_strip_prompt(a)) for a in ancestors)
+    return not any(_CONFIG_HEAD.match(_ancestor_without_prompt(a)) for a in ancestors)
 
 
 def unsent_form(line: str, ancestors: Sequence[str]) -> str | None:
@@ -584,11 +659,15 @@ def unsent_form(line: str, ancestors: Sequence[str]) -> str | None:
     """
     if len(line) > _LONG_LINE_CHARS:
         return None
+    prefilters = _prefilter()
     for body in _form_bodies(line):
-        for forms in (_FORMS, _FORMS_I):
-            for form_id, regex, scope in forms:
-                if scope_matches(scope, ancestors) and regex.fullmatch(body):
-                    return form_id
+        # 前ふるい。当たらない文は表のループを飛ばす(下の `set name` の判定は飛ばさない)
+        if prefilters is None or _any_fullmatch(prefilters.forms, body):
+            for forms in (_FORMS, _FORMS_I):
+                for form_id, regex, scope in forms:
+                    # 式を先に当てる(式も場所の条件も副作用の無い真偽なので、順を入れ替えても返す ID は同じ)
+                    if regex.fullmatch(body) and scope_matches(scope, ancestors):
+                        return form_id
         if _unknown_set_name_place(body, ancestors):
             return "UNS-15"
     return None
@@ -1347,10 +1426,11 @@ class Masker:
         body = " ".join(line.split())
         indent = line[: len(line) - len(line.lstrip())]
         for pattern in self._patterns:
-            if not scope_matches(pattern.scope, ancestors):
-                continue
+            # 式を先に当てる(式も場所の条件も副作用の無い真偽なので、順を入れ替えても当たる表の行は同じ)
             m = compiled(pattern.match).fullmatch(body)
             if m is None:
+                continue
+            if not scope_matches(pattern.scope, ancestors):
                 continue
             if pattern.kind == "pass":
                 return LineJudgement("pass", line, pattern.id)
@@ -1396,17 +1476,18 @@ class Masker:
 
 
 class PlainMasker(Masker):
-    """秘密語を伏せない判定(AI の面の「秘密語を伏せて送る」を外したとき。ADR-0270 決定2)。
+    """秘密語を伏せない判定(AI の面の「秘密語を伏せて送る」を外したとき。ADR-0270 決定2・ADR-0287)。
 
-    行はそのまま送る(伏せない・秘密語で送らない側にしない)。見えない文字のある行だけは、今までどおり送らない(ADR-0142。
-    秘密語の扱いではないため)。秘密語の一覧は空にするので、割れた秘密の行のかたまりも作らない。PEM の塊は今までどおり送らない。
+    行を 1 つも止めない。行はそのまま送る(伏せない・秘密語で送らない側にしない)。見えない文字のある行も、そのままの文字で送る
+    (gated は常に偽。ADR-0287 決定1。ADR-0142 の「見えない文字の行は送らない」はマスキングするときだけ)。
+    秘密語の一覧は空にするので、割れた秘密の行のかたまりも作らない。PEM の塊も止めない(payload の _Sides が塊を持たない)。
     """
 
     def __init__(self) -> None:
         super().__init__(secret_words=(), patterns=())
 
     def gated(self, text: str) -> bool:
-        return has_unseen_char(text)
+        return False
 
     def is_secret_column(self, name: object) -> bool:
         return False
@@ -1415,8 +1496,6 @@ class PlainMasker(Masker):
         return self.judge_alone(line, ancestors)
 
     def judge_alone(self, line: str, ancestors: Sequence[str] = ()) -> LineJudgement:
-        if has_unseen_char(line):
-            return super().judge_alone(line, ancestors)
         return LineJudgement("plain", line)
 
     def mask_value(self, value: object) -> str:
@@ -1424,7 +1503,7 @@ class PlainMasker(Masker):
 
 
 def make_masker(secret_words: Sequence[str], mask_secrets: bool = True) -> Masker:
-    """AI に送る文の判定。mask_secrets が偽なら伏せない判定(PlainMasker。ADR-0270 決定2)。"""
+    """AI に送る文の判定。mask_secrets が偽なら何も止めない判定(PlainMasker。ADR-0270 決定2・ADR-0287)。"""
     return Masker(secret_words=secret_words) if mask_secrets else PlainMasker()
 
 
@@ -1434,7 +1513,15 @@ def ancestors_by_indent(lines: Sequence[str], masker: Masker | None = None) -> l
     PEM ブロックと割れた秘密の行のかたまりの2行目以降は字下げが無いことが多いため、祖先の計算に使わない
     (開始行の祖先を引き継ぐ)。かたまりは masker の秘密語で求める(None なら初期値の語)。
     """
-    blocks = block_index(lines, masker)
+    return ancestors_with_blocks(lines, block_index(lines, masker))
+
+
+def ancestors_with_blocks(lines: Sequence[str], blocks: Mapping[int, int]) -> list[tuple[str, ...]]:
+    """ancestors_by_indent の本体。blocks は同じ lines の block_index(lines, masker) の結果を渡す。
+
+    block_index を別に求める呼び出し側(payload の _Sides など)が、同じブロックを 2 回求めないために分けた(結果は同じ)。
+    blocks は読むだけで変えない。
+    """
     stack: list[tuple[int, str]] = []
     out: list[tuple[str, ...]] = []
     for index, line in enumerate(lines):

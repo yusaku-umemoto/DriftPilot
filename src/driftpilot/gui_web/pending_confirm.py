@@ -20,11 +20,11 @@ import dataclasses
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from driftpilot.gui_web.attachment_list import item_view, reason_text
+from driftpilot.gui_web.attachment_list import item_view, pages_texts, reason_text
 from driftpilot.llm_analyzer import PromptParts
 from driftpilot.llm_analyzer.attachments import Attachment, AttachmentPlan, Refusal
 from driftpilot.llm_analyzer.prompt import LOOK_RULES
-from driftpilot.llm_analyzer.prompt_parts import ATTACHMENT, DIFF, FULL, INSTRUCTION
+from driftpilot.llm_analyzer.prompt_parts import ATTACHMENT, DIFF, EDITABLE_KINDS, FULL, INSTRUCTION, QUESTION
 from driftpilot.llm_analyzer.types import LlmAnalysis
 from driftpilot.llm_settings import LlmSettings
 from driftpilot.messages import (
@@ -33,60 +33,102 @@ from driftpilot.messages import (
     LLM_PREVIEW_ATTACH_NOT_SENT,
     LLM_PREVIEW_ATTACH_SENT,
     LLM_PREVIEW_ATTACHMENT,
+    LLM_PREVIEW_CARD_AFTER,
+    LLM_PREVIEW_CARD_BEFORE,
     LLM_PREVIEW_COPY,
     LLM_PREVIEW_COPY_DONE,
-    LLM_PREVIEW_DIFF,
     LLM_PREVIEW_DONT_SEND,
-    LLM_PREVIEW_EDIT_NOTE,
+    LLM_PREVIEW_EDIT_AS_TEXT,
+    LLM_PREVIEW_EDITED_MARK,
     LLM_PREVIEW_FULL,
-    LLM_PREVIEW_INSTRUCTIONS,
-    LLM_PREVIEW_INSTRUCTIONS_AFTER,
+    LLM_PREVIEW_INSTRUCTIONS_FOLD,
+    LLM_PREVIEW_MASKED_MARK,
     LLM_PREVIEW_PAYLOAD,
+    LLM_PREVIEW_QUESTION,
     LLM_PREVIEW_RESET,
     LLM_PREVIEW_SEND,
+    LLM_PREVIEW_SEND_BAND,
+    LLM_PREVIEW_SEND_BAND_TITLE,
+    LLM_PREVIEW_SHOW_CONTEXT,
     LLM_PREVIEW_TITLE,
     LLM_PREVIEW_UNMASKED,
+    LLM_PREVIEW_VIEW_AS_CARDS,
     llm_full_text_preview,
+    llm_preview_attach_count,
+    llm_preview_diff_title,
+    llm_preview_summary_line,
 )
 from driftpilot.screen_model.model import PreviewView, SendBasis, preview_view, send_basis
 
 _PART_TITLES = {
-    INSTRUCTION: LLM_PREVIEW_INSTRUCTIONS,
-    DIFF: LLM_PREVIEW_DIFF,
+    INSTRUCTION: LLM_PREVIEW_INSTRUCTIONS_FOLD,  # 指示の部分は全部、たたんだ 1 つの枠「AI への指示」に並べる(画面がまとめる)
+    QUESTION: LLM_PREVIEW_QUESTION,
     FULL: LLM_PREVIEW_FULL,
     ATTACHMENT: LLM_PREVIEW_ATTACHMENT,
 }
 
 
-def parts_view(parts: PromptParts) -> list[dict[str, Any]]:
-    """確認の窓に渡す、送る文の部分(元の並び)。直せるのは指示の部分だけ(差分と全文は読むだけ。REQ-266 §2)。
+def parts_view(parts: PromptParts, sent_diffs: int = 0) -> list[dict[str, Any]]:
+    """確認の窓に渡す、送る文の部分(元の並び)。直せるのは指示・質問・差分・全文の部分(REQ-431 / ADR-0284 決定3)。
 
-    差分・全文の後ろに続く指示の部分(質問の文が入る)は、題を「質問と指示の続き」にする(題が 2 つ同じにならないように)。
+    title は欄の題(「（直せます）」などは付けない)。差分の題は「差分 N 件」(N は送る差分の数 sent_diffs)。
+    文字の添付(1 つの添付が 1 つの部分)は読むだけ。
     """
     views = []
-    after_body = False
     for kind, text in parts.pieces:
-        title = LLM_PREVIEW_INSTRUCTIONS_AFTER if kind == INSTRUCTION and after_body else _PART_TITLES[kind]
-        after_body = after_body or kind != INSTRUCTION
-        views.append({"kind": kind, "title": title, "text": text, "editable": kind == INSTRUCTION})
+        title = llm_preview_diff_title(sent_diffs) if kind == DIFF else _PART_TITLES[kind]
+        views.append({"kind": kind, "title": title, "text": text, "editable": kind in EDITABLE_KINDS})
     return views
 
 
-def attachments_view(sent: Sequence[Attachment], refused: Sequence[Refusal]) -> dict[str, Any] | None:
-    """確認の窓に出す添付(REQ-412 / ADR-0276 決定5)。添付が 1 つも無ければ None(確認は今と同じ形)。
+def attachments_view(
+    sent: Sequence[Attachment], refused: Sequence[Refusal], text_parts: Sequence[tuple[int, int]] = ()
+) -> dict[str, Any] | None:
+    """確認の窓に出す添付(REQ-412 / ADR-0276 決定5。REQ-431 で枠の題と中身の位置を足した)。添付が 1 つも無ければ None。
 
-    band は添付があるとき(文字の添付だけのときも)の目立つ帯の文。sent は送る添付(名前・大きさ・種類)、
-    not_sent は送らない添付(名前と理由の文)。名前は textContent だけで描く(画面は HTML として解かない)。
+    band は添付があるとき(文字の添付だけのときも)の目立つ帯の文。title は枠の題「添付ファイル N 件」(N は送る添付の数)、
+    sent は送る添付(名前・大きさ・種類)、not_sent は送らない添付(名前と理由の文)。名前は textContent だけで描く(画面は HTML として解かない)。
+    text_parts は (sent の位置, parts の番号) の並び。文字の添付の行に、その中身の部分の位置(part)を入れる。
     """
     if not sent and not refused:
         return None
+    where = dict(text_parts)
+    rows = []
+    for index, item in enumerate(sent):
+        row = item_view(item)
+        if index in where:
+            row["part"] = where[index]
+        shown_pages = pages_texts(item)
+        if shown_pages is not None:
+            # 選んだページだけの PDF(REQ-438 §6.2): 「元の 821・822 ページを送ります（自動）」と、上限で落としたときの文
+            row["pages"], row["pages_note"] = shown_pages
+        rows.append(row)
     return {
         "band": LLM_PREVIEW_ATTACH_BAND,
+        "title": llm_preview_attach_count(len(sent)),
         "sent_title": LLM_PREVIEW_ATTACH_SENT,
-        "sent": [item_view(item) for item in sent],
+        "sent": rows,
         "not_sent_title": LLM_PREVIEW_ATTACH_NOT_SENT,
         "not_sent": [{"name": item.name, "reason": reason_text(item.reason)} for item in refused],
     }
+
+
+def attachment_text_parts(
+    parts: PromptParts | None, files: int, texts: int, picked: Sequence[int] = ()
+) -> list[tuple[int, int]]:
+    """送る添付((ファイルのまま渡す物 files 個, 文字の添付 texts 個)の順)の、行から中身の部分の番号への対応。
+
+    ATTACHMENT の部分は、選んだページだけの PDF の 1 行の節(picked = files の中の位置の並び。REQ-438)→ 文字の添付、の順に並ぶ。
+    数が合わないとき・部分が無いときは対応を作らない(中身の欄を出さない)。
+    """
+    if parts is None:
+        return []
+    indexes = [index for index, (kind, _text) in enumerate(parts.pieces) if kind == ATTACHMENT]
+    if len(indexes) != len(picked) + texts:
+        return []
+    pairs = [(position, indexes[number]) for number, position in enumerate(picked)]
+    pairs += [(files + position, index) for position, index in enumerate(indexes[len(picked) :])]
+    return pairs
 
 
 def preview_dict(
@@ -97,13 +139,16 @@ def preview_dict(
     parts: PromptParts | None = None,
     unmasked: str | None = None,
     attachments: dict[str, Any] | None = None,
+    sent_diffs: int = 0,
 ) -> dict[str, Any]:
     """送信前の確認の状態。payload は確認に出す送る文の全部、full_text は全文を送るときの帯の文(送らないなら None)。
 
-    parts は送る文を元の並びのまま区切った部分(REQ-266)。あれば、各部分を種類(instruction・diff・full)・見出し・文・
-    直せるかで渡す。無ければ null で、画面は今の読むだけの1つの欄(payload)を出す。
+    parts は送る文を元の並びのまま区切った部分(REQ-266)。あれば、各部分を種類(instruction・question・diff・full・attachment)・
+    見出し・文・直せるかで渡す。無ければ null で、画面は今の読むだけの1つの欄(payload)を出す。
     attachments は添付の帯と送る・送らない添付の一覧(attachments_view。添付が無ければ null)。
+    sent_diffs は送る差分の数(差分の枠の題「差分 N 件」)。
     """
+    sent_count = 0 if attachments is None else len(attachments["sent"])
     return {
         "id": number,
         "title": LLM_PREVIEW_TITLE,
@@ -112,7 +157,17 @@ def preview_dict(
         "unmasked": unmasked,
         # 添付の帯(添付が 1 つでもあれば)と、送る添付・送らない添付(REQ-412。添付が無ければ null)
         "attachments": attachments,
-        # 「送る文をすべてコピー」(ADR-0270 決定3)。画面は今の欄の文(直した指示を含む)をつなぎ、後ろに copy_tail を足してコピーする。
+        # 伏せる設定か(差分の枠の「マスキング後」の印を出すか。ADR-0284 決定2)
+        "masked": unmasked is None,
+        # マスキングなしで添付もあるときだけ、2 つの帯を 1 本にまとめた題と文(ADR-0284 決定5)。ほかは null で、画面は片方ずつの帯を出す
+        "send_band": (
+            {"title": LLM_PREVIEW_SEND_BAND_TITLE, "text": LLM_PREVIEW_SEND_BAND}
+            if unmasked is not None and attachments is not None
+            else None
+        ),
+        # 題の下の 1 行「AI に送信する内容：…・添付ファイル N 件」(ADR-0284 決定1)
+        "summary_line": llm_preview_summary_line(shown.summary, sent_count),
+        # 「送信するプロンプトを全てコピー」(ADR-0270 決定3)。画面は今の欄の文(直した部分を含む)をつなぎ、後ろに copy_tail を足してコピーする。
         # copy_tail は送る直前に足す答えの書き方の決まり(LOOK_RULES。ADR-0150)と、その前の空行
         "copy": LLM_PREVIEW_COPY,
         "copy_done": LLM_PREVIEW_COPY_DONE,
@@ -126,9 +181,20 @@ def preview_dict(
         ],
         "payload_title": LLM_PREVIEW_PAYLOAD,
         "payload": payload,
-        "parts": None if parts is None else parts_view(parts),
-        "edit_note": LLM_PREVIEW_EDIT_NOTE if parts is not None else None,
+        "parts": None if parts is None else parts_view(parts, sent_diffs),
         "reset": LLM_PREVIEW_RESET,
+        # 画面が使う欄・操作の言葉(JavaScript には文を持たせない)
+        "labels": {
+            "question": LLM_PREVIEW_QUESTION,
+            "instructions": LLM_PREVIEW_INSTRUCTIONS_FOLD,
+            "edit_text": LLM_PREVIEW_EDIT_AS_TEXT,
+            "view_cards": LLM_PREVIEW_VIEW_AS_CARDS,
+            "edited": LLM_PREVIEW_EDITED_MARK,
+            "masked": LLM_PREVIEW_MASKED_MARK,
+            "show_context": LLM_PREVIEW_SHOW_CONTEXT,
+            "before": LLM_PREVIEW_CARD_BEFORE,
+            "after": LLM_PREVIEW_CARD_AFTER,
+        },
         "unsent_shapes": shown.unsent_shapes,
         "send": LLM_PREVIEW_SEND,
         "dont_send": LLM_PREVIEW_DONT_SEND,
@@ -140,12 +206,17 @@ class PartsSink:
 
     def __init__(self) -> None:
         self.parts: PromptParts | None = None
+        # 同じ要求の on_attachments が受け取った、送る添付・送らない添付の分け方(選んだページだけの PDF を含む。REQ-438)
+        self.attachments: AttachmentPlan | None = None
 
     def __call__(self, parts: PromptParts) -> None:
         self.parts = parts
 
+    def on_attachments(self, plan: AttachmentPlan) -> None:
+        self.attachments = plan
+
     def __repr__(self) -> str:
-        return f"PartsSink(parts={self.parts is not None})"
+        return f"PartsSink(parts={self.parts is not None}, attachments={self.attachments is not None})"
 
 
 @dataclasses.dataclass(frozen=True, repr=False)
@@ -198,6 +269,8 @@ class FollowUpConfirm:
     shown: tuple[str, ...] = ()
     full_text: bool = True
     target: str | None = None  # 渡すファイルを選んだときの送り先の形(承認のときに同じ送り先で選び直す)
+    # 会話に足す差分の持ち物(REQ-434。足さない続けての質問は None。中身は compare_api の _AddedPending で、ここでは見ない)
+    added: Any = None
 
     def __repr__(self) -> str:
         return f"FollowUpConfirm(number={self.number})"
@@ -234,6 +307,8 @@ class PendingConfirm:
         self._follow_up_attachments: (
             tuple[int, tuple[Attachment, ...], tuple[Refusal, ...], tuple[str, ...], bool, str | None] | None
         ) = None
+        # 追加の質問の確認と組で持つ、会話に足す差分の持ち物(REQ-434。確認の番号と組。足さないときは持たない)
+        self._follow_up_added: tuple[int, Any] | None = None
 
     # --- 最初の解析の確認 ---
 
@@ -351,8 +426,11 @@ class PendingConfirm:
         refused: Sequence[Refusal] = (),
         full_text: bool = True,
         target: str | None = None,
+        added: Any = None,
     ) -> None:
         """追加の質問で送る前の確認を 1 つ持つ(前の確認は置き換える)。設定が無ければ設定の値を持たない。
+
+        added は会話に足す差分の持ち物(REQ-434。足さないときは None)。承認した 2 回目に運ぶ。
 
         files・refused は確認で見せる、渡すファイルと送らない添付(REQ-412)。見せたファイルの SHA-256 の並びと、選んだときの送り先の形
         (target)も一緒に持つ(承認のときに、今の添付から同じ送り先で選び直した並びと比べる)。
@@ -369,10 +447,12 @@ class PendingConfirm:
             full_text,
             target,
         )
+        self._follow_up_added = None if added is None else (number, added)
 
     def take_follow_up(self) -> FollowUpConfirm | None:
         """待っている追加の質問の全文の確認を 1 回だけ渡す。渡したら(無くても)消す。"""
         pending, basis, attached = self._follow_up_preview, self._follow_up_basis, self._follow_up_attachments
+        added = self._follow_up_added
         self.clear_follow_up()
         if pending is None:
             return None
@@ -393,6 +473,7 @@ class PendingConfirm:
             shown=kept[3] if kept is not None else (),
             full_text=kept[4] if kept is not None else True,
             target=kept[5] if kept is not None else None,
+            added=added[1] if added is not None and added[0] == number else None,
         )
 
     def clear_follow_up(self) -> None:
@@ -400,6 +481,7 @@ class PendingConfirm:
         self._follow_up_preview = None
         self._follow_up_basis = None
         self._follow_up_attachments = None
+        self._follow_up_added = None
 
     @property
     def follow_up_waiting(self) -> bool:
@@ -463,8 +545,21 @@ class PendingConfirm:
             held_attach = self._preview_attachments
             split = held_attach[1] if held_attach is not None and held_attach[0] == number else None
             # 添付は、文字の添付も送る添付に並べる(送る文に入る。名前・大きさ・種類。REQ-412)
-            attachments = None if split is None else attachments_view((*split.files, *split.texts), split.refused)
-            preview = preview_dict(number, shown, shown.payload, band, parts, unmasked, attachments)
+            attachments = (
+                None
+                if split is None
+                else attachments_view(
+                    (*split.files, *split.texts),
+                    split.refused,
+                    attachment_text_parts(
+                        parts,
+                        len(split.files),
+                        len(split.texts),
+                        [position for position, item in enumerate(split.files) if item.pick is not None],
+                    ),
+                )
+            )
+            preview = preview_dict(number, shown, shown.payload, band, parts, unmasked, attachments, llm.sent_diffs)
             notes = self._preview_notes
             if notes is not None and notes[0] == number and notes[1]:
                 # 作業フォルダの設定の接続先の 1 行などを、注記の先頭に出す(ADR-0035 の追記)
@@ -514,6 +609,7 @@ class PendingConfirm:
             self._follow_up_preview,
             self._follow_up_basis,
             self._follow_up_attachments,
+            self._follow_up_added,
         )
 
     def __eq__(self, other: object) -> bool:

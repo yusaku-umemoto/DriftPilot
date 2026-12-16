@@ -22,7 +22,6 @@ from typing import Any
 
 from driftpilot.llm_analyzer import LLMClient
 from driftpilot.llm_analyzer.follow_up import check_question, prompt_too_long
-from driftpilot.llm_analyzer.masking import normalize_words
 from driftpilot.llm_analyzer.pair_suggestion import strip_think
 
 CORRECT_TIMEOUT = 30.0  # 秒。テストは monkeypatch で短くする
@@ -58,6 +57,7 @@ def voice_prompt(
     messages が空・content が文字でない・どれかの content が質問と同じ確かめ(check_question。秘密の語は送ったときの語 sent_words と
     今の設定の語 extra_words の両方。長さの上限は送る文全体の上限 max_prompt_chars。ADR-0259)で断られる・つないだ文が上限を超える。
     """
+    from driftpilot.llm_analyzer.masking import normalize_words
     if not messages:
         return None
     contents: list[str] = []

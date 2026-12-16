@@ -167,7 +167,7 @@ GUI_WEB_TEXTS: dict[str, str] = {
     "sample.field.select": "形式",
     "sample.field.option1": "OpenAI 互換",
     "sample.field.option2": "Azure OpenAI",
-    "sample.field.textarea": "伏せる語",
+    "sample.field.textarea": "秘密語",
     "sample.field.check": "既定値込みの出力として読む",
     "sample.section.tabs": "タブ",
     "sample.tab.compare": "比較",
@@ -211,7 +211,7 @@ GUI_WEB_TEXTS: dict[str, str] = {
 
 def save_caution() -> str:
     """保存した結果の扱いの注意(ADR-0017 決定4)。保存ファイルは入力の設定値を平文で含む。"""
-    return "入力の設定値を伏せずにそのまま含みます。元の config と同じ扱い（社外秘）にしてください"
+    return "入力の設定値をマスキングせずにそのまま含みます。元の config と同じ扱い（社外秘）にしてください"
 
 
 # duplicate_line の detail["item"] の表示名(AOS-Switch のポートの食い違い。REQ-334)
@@ -519,6 +519,14 @@ def batch_summary_lines(summary: BatchSummary, exit_code: int) -> list[str]:
     return lines
 
 
+def batch_unpaired_line(before_only: int, after_only: int) -> str:
+    """片側にしかないファイルがあったときの 1 行(標準エラーの集計。終了コードは差分ありになる)。"""
+    return (
+        f"片方だけのファイル: {before_only + after_only} 件(変更前にしかない {before_only}・変更後にしかない {after_only})。"
+        "比べていないので差分ありとして扱います"
+    )
+
+
 def batch_cancel_accepted() -> str:
     return "中断を受け付けました。今比べている組が終わったら止めます（すぐに止めるには、もう一度 Ctrl+C）"
 
@@ -666,11 +674,11 @@ def llm_column(llm: LlmAnalysis | None) -> str:
 
 
 def batch_llm_preview_lines(preview: BatchLlmPreview, *, model: str | None, base_url: str | None) -> list[str]:
-    """送信前の確認の要約。送る組・合計・送らなかった行の形・伏せた件数・打ち切り・指紋・送り先(ADR-0031 決定3)。"""
+    """送信前の確認の要約。送る組・合計・送らなかった行の形・マスキングした件数・打ち切り・指紋・送り先(ADR-0031 決定3)。"""
     lines = [
         f"AI に送る組: {len(preview.jobs)} 件。送る差分の合計: {preview.total_diffs:,} 件"
         f"(全体の上限 {preview.max_total_diffs:,} 件)",
-        f"伏せた値: {preview.masked:,} 件(<secret:N> に置き換えた数)",
+        f"マスキングした値: {preview.masked:,} 件(<secret:N> に置き換えた数)",
         f"1組の上限で打ち切った組: {preview.truncated_jobs} 件",
     ]
     if preview.unsent_lines:
@@ -679,7 +687,7 @@ def batch_llm_preview_lines(preview: BatchLlmPreview, *, model: str | None, base
     else:
         lines.append("判定不能のため送らない行: なし")
     lines.append(
-        f"伏せる表の指紋: {preview.masking_fingerprint or '-'}  モデル: {model or '-'}  接続先: {base_url or '(既定)'}"
+        f"マスキングの表の指紋: {preview.masking_fingerprint or '-'}  モデル: {model or '-'}  接続先: {base_url or '(既定)'}"
     )
     return lines
 
@@ -687,7 +695,7 @@ def batch_llm_preview_lines(preview: BatchLlmPreview, *, model: str | None, base
 def batch_llm_preview_row(job_id: str, label: str | None, sent: int, masked: int, unsent: int) -> str:
     """CLI の要約に並べる1組の行(GUI では一覧の1行になる)。"""
     name = f"{job_id}  {label}" if label else job_id
-    return f"  {name}: 送る差分 {sent} 件 / 伏せた値 {masked} 件 / 送らない行 {unsent} 行"
+    return f"  {name}: 送る差分 {sent} 件 / マスキングした値 {masked} 件 / 送らない行 {unsent} 行"
 
 
 def batch_llm_over_limit(total: int, limit: int) -> str:
@@ -759,7 +767,7 @@ _LLM_REASON = {
     "prompt_too_long": "送る文が上限（{max_prompt_chars} 文字）を超えるので送っていません。差分の件数の上限を下げるか、比べる範囲を狭めてください",
     # 毎回付ける前提の文が送れない(ADR-0172 決定4)。どの行かは出さない
     "premise_refused": (
-        "毎回付ける前提の文に、伏せる対象か送れない行があるため、AI に送っていません。"
+        "毎回付ける前提の文に、マスキングの対象か送れない行があるため、AI に送っていません。"
         "設定の窓の「プロンプト」のタブの「毎回付ける前提」を直してください"
     ),
     # 比較の窓で全部の組をまとめて1回で送ったときの、答えの無い組(ADR-0152 決定7)
@@ -774,10 +782,18 @@ LLM_CANCELLED_AFTER_SEND = "送った後に中止したため、答えはあり�
 # API が 429 を返したとき(ADR-0168 決定4)。どれも最後に今の「(HTTP 429)」を付ける。秒は保存しない
 LLM_RATE_LIMITED = "AI の回数の上限に達しました"
 RATE_LIMIT_STATUS = 429
+# API が転送(3xx)を返したとき(REQ-433)。待っても直らない。接続先の URL の誤りなので、確かめることを案内する。
+# 範囲は llm_analyzer.connection_check.REDIRECT_STATUS_CODES と同じ(messages は llm_analyzer を読み込まないので、ここにも置く)
+LLM_REDIRECTED = "接続先が別の URL へ転送しました。接続先の URL が API の URL か確かめてください"
+REDIRECT_STATUS_CODES = range(300, 400)
 
 
 def _rate_limited(llm: LlmAnalysis) -> bool:
     return llm.reason == "api_error" and llm.detail.get("status_code") == RATE_LIMIT_STATUS
+
+
+def _is_redirect(reason: str | None, status_code: object) -> bool:
+    return reason == "api_error" and type(status_code) is int and status_code in REDIRECT_STATUS_CODES
 
 
 def llm_rate_limited(retry_after: int | None, *, cli: bool = False) -> str:
@@ -790,7 +806,7 @@ def llm_rate_limited(retry_after: int | None, *, cli: bool = False) -> str:
 
 def cli_api_error_line(text: str) -> str:
     """CLI の compare --llm(1組)の標準エラーに出す、API が返したエラーの文の行(ADR-0168 決定5)。文は掃除した後のもの。"""
-    return f"API からのエラーの文（短く切り、キーらしい文字は伏せています）: {text}"
+    return f"API からのエラーの文（短く切り、キーらしい文字はマスキングしています）: {text}"
 
 
 def llm_reason(llm: LlmAnalysis) -> str:
@@ -812,6 +828,8 @@ def llm_reason(llm: LlmAnalysis) -> str:
         # 保存した結果・一括比較の列・CLI の text の欄(秒は保存しないので出さない。ADR-0168 決定4)
         text = f"{LLM_RATE_LIMITED}。しばらく待ってから、もう一度試してください"
     status_code = llm.detail.get("status_code")
+    if _is_redirect(llm.reason, status_code):
+        text = LLM_REDIRECTED
     return f"{text}(HTTP {status_code})" if status_code is not None else text
 
 
@@ -872,7 +890,7 @@ def llm_unsent_line(llm: LlmAnalysis) -> str | None:
 
 
 def llm_unsent_shape_lines(llm: LlmAnalysis) -> list[str]:
-    """送らなかった行の形の一覧(値は含まない)。伏せる表に足す候補になる(ADR-0019 決定6)。"""
+    """送らなかった行の形の一覧(値は含まない)。マスキングの表に足す候補になる(ADR-0019 決定6)。"""
     if llm.unsent is None:
         return []
     return unsent_shape_lines(llm.unsent.shapes)
@@ -882,7 +900,7 @@ def unsent_shape_lines(shapes: "list[UnsentShape] | tuple[UnsentShape, ...]") ->
     """送らなかった行の形の一覧の行。1件の比較と一括比較(全組の合算)で同じ書き方にする。"""
     if not shapes:
         return []
-    lines = ["送らなかった行の形（値は含みません。伏せる表に足す候補）:"]
+    lines = ["送らなかった行の形（値は含みません。マスキングの表に足す候補）:"]
     for s in shapes:
         if s.shape == "秘密の一覧のコマンド":
             lines.append(f"  [{s.scope}] 秘密の一覧のコマンドのため、この組の本文を送っていません ({s.count})")
@@ -956,13 +974,13 @@ def workdir_destination(base_url: str, path: Path) -> str:
 
 # 暗号化されない接続先(https でも loopback でもない http。http_json.is_plain_http_url)の注意(ADR-0073 の追記 2026-12-09)。
 # NOTE は設定の窓の保存の知らせに続ける文、MARK は送る前の確認で接続先の後ろに付ける印
-PLAIN_HTTP_NOTE = "この接続先は暗号化されません。伏せ字の後の config と API キーが、ネットワークをそのまま流れます"
+PLAIN_HTTP_NOTE = "この接続先は暗号化されません。マスキング後の config と API キーが、ネットワークをそのまま流れます"
 PLAIN_HTTP_MARK = "（暗号化なし）"
 
 
 def plain_http_warning(base_url: str) -> str:
     """CLI で AI に送るとき(--llm・--llm-dry-run・batch・llm-check)、標準エラーに出す 1 行。"""
-    return f"注意: 接続先 {base_url} は暗号化されません（http）。伏せ字の後の config と API キーが、ネットワークをそのまま流れます"
+    return f"注意: 接続先 {base_url} は暗号化されません（http）。マスキング後の config と API キーが、ネットワークをそのまま流れます"
 
 
 def workdir_api_key_ignored(path: Path) -> str:
@@ -1059,7 +1077,7 @@ def plaintext_api_key_band() -> str:
 
 # ひな形の2行目と「ひな形を作る」の後の案内(ADR-0071 で、画面が決まった行だけを書くようになった)
 CONFIG_TEMPLATE_NOTE = (
-    "設定画面の『保存』で、DriftPilot が上限と伏せる語の行を書き換えます。"
+    "設定画面の『保存』で、DriftPilot が上限と秘密語の行を書き換えます。"
     "『保管庫に移す』では api_key の行を消します。ほかの行とコメントは変えません。"
 )
 # 上限の出どころ(ADR-0071 決定5)
@@ -1088,9 +1106,9 @@ def prompt_refused_text(kind: str, max_chars: int) -> str:
     text = follow_up_refused(kind, max_chars)
     return with_prompt_limit_hint(text) if kind == "too_long" else text
 # wx の設定ファイルの枠の見出し(pywebview の設定画面は CONFIG_PANE_WEB。ADR-0167 決定5)
-CONFIG_PANE = "設定ファイル（config.toml）: AI 解析の上限・伏せる語の追加"
+CONFIG_PANE = "設定ファイル（config.toml）: AI 解析の上限・秘密語の追加"
 # pywebview の設定画面の「設定ファイル」のタブの見出しと、上限の欄を移したことの案内(ADR-0167 決定5)
-CONFIG_PANE_WEB = "設定ファイル（config.toml）: 伏せる語の追加"
+CONFIG_PANE_WEB = "設定ファイル（config.toml）: 秘密語の追加"
 SETTINGS_NOTE_LIMITS_MOVED = "AI に送る差分の上限は「比較と自動の動き」のタブにあります（保存先は同じ設定ファイルです）"
 SETTINGS_AUTO_COMPARE = "ファイルが2つそろったら自動で比較を始める"
 # 自動送信(ADR-0080 決定2。pywebview の設定画面だけ)
@@ -1117,7 +1135,7 @@ def auto_send_confirm(name: str, destination: str) -> str:
             f"接続の名前: {name}",
             f"接続先: {destination}",
             "比較の画面で比較が終わるたびに、確認なしで送ります。",
-            "伏せる処理と送る上限はそのままです。送った全文は AI 解析の枠で見られます。",
+            "マスキングと送る上限はそのままです。送った全文は AI 解析の枠で見られます。",
             "一括比較では、実行の後に送る内容のリストを出します。「送る」を押すまで送りません。コマンドでは送りません。",
         ]
     )
@@ -1135,14 +1153,14 @@ LIMIT_TOTAL = "全体"
 LIMITS_TITLE_WEB = "AI に送る差分の上限"
 LIMIT_PER_JOB_WEB = f"1 組あたり（既定 {DEFAULT_MAX_DIFFS:,} 件）"
 LIMIT_TOTAL_WEB = f"全体（既定 {DEFAULT_MAX_TOTAL_DIFFS:,} 件）"
-SECRET_WORDS_TITLE = "伏せる語の追加"
+SECRET_WORDS_TITLE = "秘密語の追加"
 # pywebview の設定画面の枠の下の文(比較の画面の行も書く。REQ-113 §5。AI への指示文は REQ-116 で別の枠に移した)。
 # wx は CONFIG_SAVE_NOTE_WX のまま
 CONFIG_SAVE_NOTE = (
-    "「保存」を押したときだけ、設定ファイルの上限・伏せる語・比較の画面の行を書き換えます"
+    "「保存」を押したときだけ、設定ファイルの上限・秘密語・比較の画面の行を書き換えます"
     "（ほかの行とコメントは変えません）"
 )
-CONFIG_SAVE_NOTE_WX = "「保存」を押したときだけ、設定ファイルの上限と伏せる語の行を書き換えます（ほかの行とコメントは変えません）"
+CONFIG_SAVE_NOTE_WX = "「保存」を押したときだけ、設定ファイルの上限と秘密語の行を書き換えます（ほかの行とコメントは変えません）"
 CONFIG_NOT_CHANGED = "変更がありません。設定ファイルは書いていません"
 CONFIG_CHANGED_ELSEWHERE = "設定ファイルがほかで変わりました。読み直してから保存してください"
 CONFIG_SAVE_TITLE = "設定ファイル"
@@ -1210,7 +1228,7 @@ def prompt_chars_now_line(value: int, source: str) -> str:
 
 def secret_word_has_space(lines: "list[int]") -> str:
     numbers = "・".join(str(n) for n in lines)
-    return f"伏せる語に空白を含む行があります（{numbers} 行目）。1行に1語で書いてください。保存していません"
+    return f"秘密語に空白を含む行があります（{numbers} 行目）。1行に1語で書いてください。保存していません"
 
 
 def config_saved(path: Path) -> str:
@@ -1222,7 +1240,7 @@ def config_not_saved(error: str) -> str:
 
 
 def secret_words_in_effect(summary: str) -> str:
-    """設定画面の伏せる語の欄の下に出す、いま効いている語(作業フォルダの語を含む)。"""
+    """設定画面の秘密語の欄の下に出す、いま効いている語(作業フォルダの語を含む)。"""
     return f"いま効いている語: {summary}"
 
 
@@ -1243,7 +1261,7 @@ PROMPT_MARK_MEANINGS = {
     "max_diffs": "1 組あたりに送る差分の上限",
     "notes": "打ち切りと、送らなかった行の知らせ（無ければ空）",
 }
-PROMPT_NOTE_PLAIN = "この欄の文は伏せずに AI へ送ります。機器の設定やパスワードは書かないでください"
+PROMPT_NOTE_PLAIN = "この欄の文はマスキングせずに AI へ送ります。機器の設定やパスワードは書かないでください"
 PROMPT_NOTE_PREMISE = "最初から入っている前提の文を消すと、AI が <secret:N> や打ち切りを取り違えることがあります"
 
 
@@ -1316,11 +1334,11 @@ SETTINGS_PREMISE_COUNT = "{count} / {max} 文字"
 # 欄の下の案内(3 行。view から 1 行ずつ li に入れる)
 SETTINGS_PREMISE_NOTES = (
     "どのプロンプトでも、AI へ送る文に毎回付けます（比較・まとめての比較・追加の質問・一括比較・CLI）",
-    "伏せずに送ります。実在のホスト名や IP を書けば AI へ送られます。パスワードや鍵は書かないでください",
+    "マスキングせずに送ります。実在のホスト名や IP を書けば AI へ送られます。パスワードや鍵は書かないでください",
     "4,000 文字まで。空にすると付けません。送信前の確認の全文に出ます",
 )
 # 保存の断りと結果
-PREMISE_SECRET_REFUSED = "前提の文に、伏せる対象か送れない行があるため、保存していません（どの行かは出しません。追加の質問と同じ確かめです）"
+PREMISE_SECRET_REFUSED = "前提の文に、マスキングの対象か送れない行があるため、保存していません（どの行かは出しません。追加の質問と同じ確かめです）"
 PREMISE_TOO_LONG = "前提は 4,000 文字までです。保存していません"
 PREMISE_SAVED = "前提を保存しました"
 # 「閉じる」を押したとき、前提の欄に保存していない変更があるときの確かめ(ボタンは SETTINGS_BUTTON_CLOSE と DIALOG_CANCEL)
@@ -1333,8 +1351,8 @@ def premise_unreadable(error: str) -> str:
 
 
 def premise_settings_unreadable(error: str) -> str:
-    """設定ファイルを読めず、伏せる語が分からないので前提を保存しないときの文(確かめられないまま書かない)。"""
-    return f"設定を読めないため、伏せる語で確かめられません。前提を保存していません。{error}"
+    """設定ファイルを読めず、秘密語が分からないので前提を保存しないときの文(確かめられないまま書かない)。"""
+    return f"設定を読めないため、秘密語で確かめられません。前提を保存していません。{error}"
 
 
 def prompt_profile_delete_confirm(name: str) -> str:
@@ -1381,7 +1399,7 @@ def user_prompt_template_ignored(path: Path) -> str:
 
 
 def workdir_secret_words_line(words: "list[str] | tuple[str, ...]") -> str:
-    """作業フォルダの driftpilot.toml の伏せる語(画面では変えない。読むだけで見せる)。"""
+    """作業フォルダの driftpilot.toml の秘密語(画面では変えない。読むだけで見せる)。"""
     listed = ", ".join(words) if words else "なし"
     return f"作業フォルダの driftpilot.toml の語（ここでは変えられません）: {listed}"
 
@@ -2055,28 +2073,56 @@ CLI_MODEL_HINT = {
 }
 
 
-def llm_check_result(result: ConnectionCheckResult, *, config_path: Path, cli: bool = False) -> str:
+# 転送(3xx)の文の「例: …」に出す名前(REQ-433)。ここに無いひな形は PROFILE_TEMPLATE_LABEL の表示名を使う
+REDIRECT_EXAMPLE_NAME = {"anthropic": "Claude"}
+
+
+def _check_field_names(*, screen: bool, model: bool, base_url: bool) -> str:
+    """接続テストの文で、直す欄を指す言葉。画面は欄の名前だけ、コマンドは設定ファイルの鍵の名前も添える(REQ-433 §3)。"""
+    fields = [f"「{name}」" for name, wanted in ((SETTINGS_FIELD_MODEL, model), (SETTINGS_FIELD_BASE_URL, base_url)) if wanted]
+    keys = [key for key, wanted in (("llm.model", model), ("llm.base_url", base_url)) if wanted]
+    text = f"{PROFILES_TITLE}の{'と'.join(fields)}"
+    return text if screen else f"{text}（設定ファイルの {' と '.join(keys)}）"
+
+
+def llm_check_result(
+    result: ConnectionCheckResult,
+    *,
+    config_path: Path,
+    cli: bool = False,
+    screen: bool = False,
+    example: tuple[str, str] | None = None,
+) -> str:
     """分類ごとに、何が起きたかと次にすること。config_path は利用者ごとの設定ファイル(no_model の案内)。
 
     cli は CLI の形式か(REQ-102)。CLI が見つからない・時間切れ・エラーで終わったときは CLI 向けの文にする。
+    screen は設定の窓から呼んだか(REQ-433)。窓では欄の名前だけで案内し、コマンド(driftpilot llm-check)では設定ファイルの鍵の名前も添える。
+    example は転送(3xx)の文に添える(例の名前, 接続先)。無ければ「例: …」を付けない。
     """
     kind = result.kind
     if kind == "cli_not_found" or (cli and kind == "unavailable"):
         return LLM_CHECK_CLI_NOT_FOUND
     if cli and kind == "connection":
         return LLM_CHECK_CLI_TIMEOUT
-    if cli and kind in ("error", "auth", "not_found", "rate_limited"):
+    if cli and kind in ("error", "auth", "not_found", "rate_limited", "redirect"):
         return LLM_CHECK_CLI_ERROR
     if kind == "ok":
         return "つながりました。この設定で AI 解析を使えます（応答の中身は表示しません）"
     if kind == "auth":
         return "キーが受け付けられませんでした。キーが正しいか、そのキーにこのモデルを使う権限があるかを確かめてください"
     if kind == "not_found":
-        return "モデルか接続先が見つかりませんでした（404）。設定ファイルの llm.model と llm.base_url を確かめてください"
+        fields = _check_field_names(screen=screen, model=True, base_url=True)
+        return f"モデルか接続先が見つかりませんでした（404）。{fields}を確かめてください"
     if kind == "rate_limited":
         return "回数の上限か、支払いの上限に達しています（429）。しばらく待つか、契約と支払いの状態を確かめてください"
     if kind == "connection":
-        return "接続先につながりませんでした。ネットワークと、設定ファイルの llm.base_url を確かめてください"
+        fields = _check_field_names(screen=screen, model=False, base_url=True)
+        return f"接続先につながりませんでした。ネットワークと、{fields}を確かめてください"
+    if kind == "redirect":
+        # 転送の先(Location)は文に入れない(中身を出さない決まり)。例は API の形式ごとのひな形の接続先
+        code = f"（状態コード {result.status_code}）" if result.status_code is not None else ""
+        hint = f"（例: {example[0]} は {example[1]}）" if example is not None else ""
+        return f"接続先が別の URL へ転送しました{code}。接続先の URL が API の URL か確かめてください{hint}"
     if kind == "error":
         code = f"（状態コード {result.status_code}）" if result.status_code is not None else ""
         return f"接続先がエラーを返しました{code}。しばらく待ってから、もう一度試してください"
@@ -2086,7 +2132,12 @@ def llm_check_result(result: ConnectionCheckResult, *, config_path: Path, cli: b
             "設定画面の「保管庫に保存」でキーを保存するか、プロファイルの環境変数の名前を決めてください"
         )
     if kind == "no_model":
-        return f"{STATUS_NO_MODEL}。送っていません。設定ファイル（{config_path}）の llm.model にモデル名を書いてください"
+        if screen:
+            return llm_check_no_model_profile()
+        return (
+            f"{STATUS_NO_MODEL}。送っていません。{PROFILES_TITLE}の「{SETTINGS_FIELD_MODEL}」にモデル名を入れてください"
+            f"（設定ファイル {config_path} の llm.model）"
+        )
     if kind == "unavailable":
         return f"{NO_LLM_EXTRA}。送っていません。{LLM_EXTRA_INSTALL} で入れてください"
     if kind == "placeholder_base_url":
@@ -2261,7 +2312,7 @@ COMPARE_DROP_FOLDER = "フォルダは入力にできません。ファイルを
 COMPARE_DROP_NO_PATH = "ドロップしたファイルの場所が分かりません。「参照…」で選んでください。入力は変えていません"
 # 貼り付けと送信前のプレビューのダイアログ(wx の PasteDialog・LlmPreviewDialog)
 PASTE_PROMPT = "機器の config か端末ログを貼り付けてください"
-LLM_PREVIEW_TITLE = "AI に送る内容の確認"
+LLM_PREVIEW_TITLE = "AI に送信する内容の確認"
 LLM_PREVIEW_PAYLOAD = "送信内容(マスク後。このあとに答えの書き方の決まり(固定の文)だけを足して送ります):"
 LLM_PREVIEW_SEND = "送信する"
 LLM_PREVIEW_DONT_SEND = "送信しない"
@@ -2269,18 +2320,47 @@ LLM_PREVIEW_DONT_SEND = "送信しない"
 LLM_PREVIEW_CHANGED = "確認が変わりました。送っていません。新しい確認を見て、もう一度選んでください"
 # 送る前の確認で指示を直せる形(REQ-266 / ADR-0193 決定4。pywebview の比較の窓と AI の窓だけ)
 LLM_PREVIEW_INSTRUCTIONS = "指示（直せます）"
-# 差分・全文の後ろに続く指示の欄の題(質問の文と、答えの決まりの続きが入る。確認の窓で題が 2 つ同じにならないように)
-LLM_PREVIEW_INSTRUCTIONS_AFTER = "質問と指示の続き（直せます）"
-LLM_PREVIEW_DIFF = "差分（伏せた後。直せません）"
-LLM_PREVIEW_FULL = "変更後の全文（伏せた後。直せません）"
-LLM_PREVIEW_ATTACHMENT = "文字の添付（伏せていません。直せません）"
+# 送る前の確認の欄の題(REQ-431 / ADR-0284 決定5。「（直せます）」「（直せません）」は付けない)
+LLM_PREVIEW_FULL = "変更後の全文"
+LLM_PREVIEW_ATTACHMENT = "文字の添付の中身（マスキングしていません・直せません）"
 LLM_PREVIEW_RESET = "元に戻す"
-LLM_PREVIEW_EDIT_NOTE = "指示の欄は、この1回だけ直して送れます。差分の欄は直せません。"
-# 送る前の確認の「送る文をすべてコピー」(ADR-0270 決定3)。欄に出していない答えの書き方の決まりも含めてコピーする
-LLM_PREVIEW_COPY = "送る文をすべてコピー"
+# 送る前の確認の並びと欄・操作の言葉(REQ-431 / ADR-0284 決定1〜5)
+LLM_PREVIEW_SUMMARY_HEAD = "AI に送信する内容："
+LLM_PREVIEW_QUESTION = "AI への質問"
+LLM_PREVIEW_INSTRUCTIONS_FOLD = "AI への指示"
+LLM_PREVIEW_EDIT_AS_TEXT = "テキストで編集"
+LLM_PREVIEW_VIEW_AS_CARDS = "カードで見る"
+LLM_PREVIEW_EDITED_MARK = "編集済み"
+LLM_PREVIEW_MASKED_MARK = "マスキング後"
+LLM_PREVIEW_SHOW_CONTEXT = "前後の行を表示"
+LLM_PREVIEW_CARD_BEFORE = "変更前"
+LLM_PREVIEW_CARD_AFTER = "変更後"
+# マスキングなしで添付もあるときの 1 本にまとめた帯(ADR-0284 決定5)
+LLM_PREVIEW_SEND_BAND_TITLE = "マスキングせずに送信します"
+LLM_PREVIEW_SEND_BAND = "差分のパスワードや鍵の値と、添付ファイルの中身は、そのまま AI に届きます"
+
+
+def llm_preview_diff_title(count: int) -> str:
+    """確認の差分の枠の題(送る差分の件数)。"""
+    return f"差分 {count} 件"
+
+
+def llm_preview_attach_count(count: int) -> str:
+    """確認の添付の枠の題と、要約の 1 行の添付の部分(送る添付の数)。"""
+    return f"添付ファイル {count} 件"
+
+
+def llm_preview_summary_line(summary: str, attachments: int) -> str:
+    """確認の題の下の 1 行(ADR-0284 決定1)。summary は今の要約の文、attachments は送る添付の数(0 なら添付の部分を出さない)。"""
+    line = f"{LLM_PREVIEW_SUMMARY_HEAD}{summary}"
+    return f"{line}・{llm_preview_attach_count(attachments)}" if attachments > 0 else line
+
+
+# 送る前の確認の「送信するプロンプトを全てコピー」(ADR-0270 決定3)。欄に出していない答えの書き方の決まりも含めてコピーする
+LLM_PREVIEW_COPY = "送信するプロンプトを全てコピー"
 LLM_PREVIEW_COPY_DONE = "コピーしました（答えの書き方の決まりも含みます）"
-# 秘密語を伏せずに送るときの、送る前の確認の帯(ADR-0270 決定2)
-LLM_PREVIEW_UNMASKED = "秘密語を伏せずに送ります。パスワードや鍵の値もそのまま AI に届きます"
+# 秘密語をマスキングせずに送信するときの、送る前の確認の帯(ADR-0270 決定2)
+LLM_PREVIEW_UNMASKED = "秘密語をマスキングせずに送信します。パスワードや鍵の値もそのまま AI に届きます"
 DIALOG_CANCEL = "キャンセル"  # pywebview のダイアログの取り消しのボタン(wx は OS の標準のボタン)
 
 
@@ -2532,7 +2612,7 @@ _FOLLOW_UP_REWRITE = "送っていません。言い換えてから、もう一�
 _FOLLOW_UP_REFUSED = {
     "blank": "質問を入力してください。送っていません",
     "mask": (
-        "質問に、伏せる対象の形（パスワード・鍵・コミュニティなどの設定の行）が入っています。"
+        "質問に、マスキングの対象の形（パスワード・鍵・コミュニティなどの設定の行）が入っています。"
         f"{_FOLLOW_UP_REWRITE}（設定の語や <secret:N> の記号は、日本語の言葉で書いてください）"
     ),
     "unsent": (
@@ -2581,6 +2661,8 @@ def follow_up_failed(
     text = _LLM_REASON.get(reason, f"理由: {reason}")
     if reason == "api_error" and status_code == RATE_LIMIT_STATUS:
         text = llm_rate_limited(retry_after)
+    if _is_redirect(reason, status_code):
+        text = LLM_REDIRECTED
     body = f"AI に質問できませんでした: {text}（{detail}）"
     if has_api_text:
         body += f"。AI の面の下の「{COMPARE_API_ERROR_TITLE}」に、API が返した文があります"
@@ -2589,7 +2671,7 @@ def follow_up_failed(
 
 # 比較の窓の AI の面の折りたたみ(ADR-0168 決定5)。中には掃除した後の文だけを出す。保存しない
 COMPARE_API_ERROR_TITLE = "API からのエラーの文"
-COMPARE_API_ERROR_NOTE = "API が返した文を短く切って出しています。キーらしい文字は伏せています。保存しません"
+COMPARE_API_ERROR_NOTE = "API が返した文を短く切って出しています。キーらしい文字はマスキングしています。保存しません"
 
 # 比較の窓の AI の面の「考えている内容」の折りたたみ(ADR-0169 決定4)。考えの文は保存しない。
 # 長くて切ったときの断り書きは llm_analyzer.thinking.THINKING_CUT_NOTE(Python が view に入れる)
@@ -2614,17 +2696,15 @@ COMPARE_MULTI_SPLIT_LABEL = "コマンドの組と比較の表の境目"
 # 届いたところまでの答えを中止したときの注記(ADR-0157 決定7)。途中の答えの吹き出しの下に出す
 COMPARE_PARTIAL_STOPPED = "中止しました。途中までの答えです。保存しません"
 COMPARE_AI_EMPTY = (
-    "比較した後に「定型の質問を入れる」を押すと、選んだプロンプト（定型の質問）が下の欄に入ります。読んで直してから、送ってください。"
+    "比較した後に、下の欄の「＋」から定型の質問を選ぶと、その本文が欄に入ります。読んで直してから、送ってください。"
     "欄に質問を打って送ると、今表示している差分だけを AI が調べます"
 )
 COMPARE_AI_INPUT = "AI への質問（今表示している差分について聞きます）"
-COMPARE_AI_INPUT_HINT = "Shift+Enter で送信、Enter で改行"
 COMPARE_AI_SEND = "質問を送る（Shift+Enter）"
 COMPARE_AI_PROFILE = "AI プロファイル"
-COMPARE_AI_PROMPT = "プロンプト"
-COMPARE_AI_ANALYZE = "定型の質問で解析"  # 一括比較の窓のボタン(比較の窓・AI の窓は下の「定型の質問を入れる」。REQ-410)
+COMPARE_AI_PROMPT = "プロンプト"  # 一括比較の窓の選ぶ欄の名前(比較の窓・AI の窓は「＋」のメニューの中で選ぶ。REQ-434)
+COMPARE_AI_ANALYZE = "定型の質問で解析"  # 一括比較の窓のボタン(比較の窓・AI の窓は入力欄の「＋」のメニュー。REQ-434)
 # 欄が空のときのボタン(REQ-410 / ADR-0275)。押すと選んでいるプロンプトの本文が欄に入る(送らない)
-COMPARE_AI_INSERT_PROMPT = "定型の質問を入れる"
 # 欄の文に {{diff}} があるとき、欄の文をこの 1 回のプロンプトとして送る前に断る理由(REQ-410 §3)。文の中身は入れない
 _COMPARE_BOX_PROMPT_PROBLEM = {
     "type": "は文字列にしてください",
@@ -2642,9 +2722,6 @@ def compare_box_prompt_invalid(kind: str) -> str:
 
 
 # 欄に質問を打ったときのボタンの名前と、押せない・対象が違うときの文(REQ-312 / ADR-0218 決定3)。質問の中身は入れない
-COMPARE_AI_ASK_SHOWN = "表示中の差分に質問"
-COMPARE_AI_ASK_FOLLOW_UP = "続けて質問"
-COMPARE_AI_ASK_TARGET_NOTE = "表示が前の答えと違うため、新しい質問として送ります（前のやり取りは消えます）"
 COMPARE_AI_SHOWN_UNREAD = "表示している内容を読み取れていません。タブを選び直してください"
 COMPARE_AI_SHOWN_UNPARSED = "構造化不可の行は差分ではないため、質問できません"
 COMPARE_AI_SHOWN_ROW = "この行（AI に送らない組・相手なし・1 回だけ）は質問できません"
@@ -2659,6 +2736,56 @@ COMPARE_AI_TARGET_WHOLE = "全コマンド比較結果（選んだ組）"
 COMPARE_AI_ROW_QUESTION = "この差分の意味と影響を教えてください"
 
 
+# AI の欄の見直し(REQ-434 / ADR-0285)。日本語の「マスキング」でそろえる(ADR-0286)
+COMPARE_AI_TARGET_PREFIX = "質問の対象: "
+COMPARE_AI_TARGET_LABEL = "質問の対象"
+# 送るボタンの文字(Python が決める。押したときに送る前の確認が出るなら「確認」、すぐ送るなら「送信」。決定2)
+COMPARE_AI_BUTTON_CONFIRM = "送信内容を確認 →"
+COMPARE_AI_BUTTON_SEND = "送信 →"
+COMPARE_AI_PLACEHOLDER_FOLLOW_UP = "続けて質問する"
+COMPARE_AI_BLANK_REASON = "質問を入力してください"  # 会話があって欄が空のときの、送るボタンの押せない理由
+COMPARE_AI_SEND_SETTINGS = "送信設定 ▾"
+COMPARE_AI_MARK_FULL = "全文も送る"
+COMPARE_AI_MARK_UNMASKED = "マスキングなし"
+# 帯(送信設定を閉じていても出す 1 本。決定4)
+COMPARE_AI_BAND_UNMASKED_ATTACH = "パスワードや鍵の値と、添付ファイルの中身は、そのまま AI に届きます"
+COMPARE_AI_BAND_UNMASKED = "パスワードや鍵の値は、そのまま AI に届きます"
+COMPARE_AI_BAND_ATTACH = "添付ファイルは、マスキングせずにそのまま AI に届きます"
+# 入力欄の中の「＋」のメニュー(決定9)
+COMPARE_AI_PLUS_LABEL = "添付と定型の質問"
+COMPARE_AI_PLUS_ATTACH = "ファイルを添付…"
+COMPARE_AI_PLUS_PROMPTS = "定型の質問"
+COMPARE_AI_PLUS_USED = "使用中"
+COMPARE_AI_PROMPT_REPLACE = "入力欄の文を、定型の質問の本文に置き換えますか？"
+COMPARE_AI_PROMPT_REPLACE_YES = "置き換える"
+COMPARE_AI_PROMPT_REPLACE_NO = "置き換えない"
+COMPARE_AI_ROW_CLEAR = "表示中の差分全体の質問に戻す"
+COMPARE_AI_ADDED_LABEL = "足した差分"
+# 会話に差分を足そうとして、最初の送信の作り直しが合わなかったとき(送らない。COMPARE_FULL_TEXT_MISMATCH と同じ扱い。決定7)
+COMPARE_ADDED_DIFF_MISMATCH = "足す差分を作れませんでした。比較し直してから送ってください"
+
+
+def compare_ai_key_hint(button: str) -> str:
+    """入力欄の下の小さい文字のキーの案内。button は送るボタンの文字(「 →」を除いて入れる)。"""
+    return f"Enter で改行・Shift+Enter で{button.removesuffix(' →')}"
+
+
+def compare_ai_placeholder_empty(name: str) -> str:
+    """答えが無いときの空の入力欄の薄い文字。name は使用中のプロンプトの名前。"""
+    return f"空のまま送ると「{name}」で解析します"
+
+
+def compare_ai_fold(count: int, head: str) -> str:
+    """たたんだ前のやり取りの行の文字(「▶ 」は画面が付ける)。head は最初の質問の頭 30 字。"""
+    return f"前のやり取り {count} 件 · {head}"
+
+
+def compare_ai_row_title(row: tuple[int | None, int | None]) -> str:
+    """右クリックで選んだ 1 行の印の題(例「単純比較 変更後 1393 行目」)。行の文字は入れない。"""
+    parts = [f"{label} {no} 行目" for label, no in zip(("変更前", "変更後"), row) if no is not None]
+    return f"{COMPARE_AI_TARGET_RAW} {'・'.join(parts)}"
+
+
 def compare_ai_target(
     kind: str,
     category: str | None = None,
@@ -2668,6 +2795,7 @@ def compare_ai_target(
     """AI の面の「質問の対象: …」(画面に出すだけで、送る文には入れない)。kind は structured・raw・whole。
 
     row は単純比較の 1 行だけを聞くときの (変更前の行番号, 変更後の行番号)。行の文字は入れない(REQ-366 §6)。
+    前置き(COMPARE_AI_TARGET_PREFIX)と名前に分けて使える(画面は名前だけを太字で出す。REQ-434)。
     """
     if kind == "whole":
         name = COMPARE_AI_TARGET_WHOLE
@@ -2680,7 +2808,7 @@ def compare_ai_target(
         if row is not None:
             parts = [f"{label} {no} 行目" for label, no in zip(("変更前", "変更後"), row) if no is not None]
             name = f"{name}・この行だけ（{'・'.join(parts)}）"
-    return f"質問の対象: {name}"
+    return f"{COMPARE_AI_TARGET_PREFIX}{name}"
 
 # まとめて比べたとき、AI に送る組を選ぶ(REQ-265。ADR-0193 決定3)
 COMPARE_AI_NO_PAIRS = "AI に送る組を 1 つ以上選んでください"
@@ -2692,12 +2820,12 @@ def compare_send_pairs(on: int, total: int) -> str:
 
 
 def compare_same_hidden(count: int, kinds: int) -> str:
-    """構造化比較の表の上の 1 行(同じ変更を隠しているとき。REQ-389 §4)。"""
+    """構造化比較の表の上の 1 行(同じ変更を隠しているとき。REQ-389 §4)。単純比較の表の上の 1 行も同じ文(REQ-443)。"""
     return f"同じ変更 {count} 件を隠しています（{kinds} 種類）"
 
 
 def compare_same_only(count: int) -> str:
-    """構造化比較の表の上の 1 行(同じ変更だけを表示しているとき。REQ-389 §4)。"""
+    """構造化比較の表の上の 1 行(同じ変更だけを表示しているとき。REQ-389 §4)。単純比較の表の上の 1 行も同じ文(REQ-443)。"""
     return f"同じ変更 {count} 件だけを表示しています"
 
 
@@ -2705,6 +2833,8 @@ def compare_same_only(count: int) -> str:
 COMPARE_FILTER_BLANK = "（空白）"
 COMPARE_FILTER_OVER = "1,000 種類を超えています。検索で絞ってください"
 COMPARE_FILTER_RAW_BLOCKED = "絞り込み中は使えません。すべて解除で戻せます"
+# 単純比較で、同じ変更だけを隠している間(印の列・文字では絞っていない)の「差分のみ表示」の押せない理由(REQ-443 / ADR-0292 決定3)
+COMPARE_FILTER_RAW_SAME_BLOCKED = "同じ変更を隠している間は使えません。戻すで戻せます"
 # 単純比較の印の列の値(鍵は screen_model.column_filters.RAW_MARK_VALUES)
 COMPARE_FILTER_RAW_VALUES = {
     "changed": "変更（~）",
@@ -2732,9 +2862,8 @@ def compare_filtered_no_match(columns: Sequence[str]) -> str:
 CHARACTER_NAME = "Mirarin"
 CHARACTER_AVATAR_TITLE = "答えは選んだ AI プロファイルのモデルが書いています"
 COMPARE_AI_ANALYZE_CHARACTER = "AI（Mirarin）に定型の質問"
-COMPARE_AI_INSERT_PROMPT_CHARACTER = "AI（Mirarin）の定型の質問を入れる"  # REQ-410。キャラクターの名前のときの「定型の質問を入れる」
 COMPARE_AI_EMPTY_CHARACTER = (
-    "比較した後に「AI（Mirarin）の定型の質問を入れる」を押すと、選んだプロンプト（定型の質問）が下の欄に入ります。読んで直してから、送ってください。"
+    "比較した後に、下の欄の「＋」から定型の質問を選ぶと、その本文が欄に入ります。読んで直してから、送ってください。"
     "欄に質問を打って送ると、今表示している差分だけを Mirarin が調べます"
 )
 COMPARE_COPY = "コピー"
@@ -2781,16 +2910,16 @@ def COMPARE_FIRST_REQUEST_AUTO(name: str) -> str:  # noqa: N802 (名前は REQ-2
 
 
 def COMPARE_FIRST_REQUEST_EDITED(text: str) -> str:  # noqa: N802 (名前は REQ-266 §4 のとおり)
-    """指示を直して送ったときの最初の依頼の吹き出しの文(REQ-266 §4)。text は直さなかったときの文に添える。"""
-    return f"{text}（指示を直して送りました）"
+    """送る内容を直して送ったときの最初の依頼の吹き出しの文(REQ-266 §4。REQ-431 で指示だけでなく差分・全文・質問も)。text は直さなかったときの文に添える。"""
+    return f"{text}（送る内容を直して送りました）"
 
 
 # 最初の依頼の吹き出しの読み上げの名前(追加の質問の吹き出しと同じ「質問」)
 COMPARE_FIRST_REQUEST_LABEL = FOLLOW_UP_QUESTION_LABEL
 # プロンプトの名前が分からない(プロンプトのファイルが無い)ときに出す名前(compare_handed_answer_note と同じ「-」)
 COMPARE_FIRST_REQUEST_NO_PROMPT = "-"
-# 保存した結果を開いて質問するとき、保存に送ったときの伏せる語が無い(古い保存)ときの送る前の確認(決定3)
-COMPARE_SAVED_NO_WORDS = "この保存には送ったときの伏せる語が残っていません。今の設定の語だけで確かめました。送りますか"
+# 保存した結果を開いて質問するとき、保存に送ったときの秘密語が無い(古い保存)ときの送る前の確認(決定3)
+COMPARE_SAVED_NO_WORDS = "この保存には送ったときの秘密語が残っていません。今の設定の語だけで確かめました。送りますか"
 
 
 def compare_saved_no_profile(now: str) -> str:
@@ -2810,9 +2939,7 @@ def instruction_too_long(max_chars: int) -> str:
 # どの文にも全文・質問の中身を入れない
 COMPARE_FULL_TEXT = "差分＋全文を送る"
 # オンの間だけチェックボックスの下に出す短い案内(決定10)
-COMPARE_FULL_TEXT_NOTE = "全文を送ると、伏せられない形の秘密に当たる行が増えます。IP アドレス、ホスト名、説明文はそのまま送ります"
-# 「秘密語を伏せて送る」を外したときの注意(ADR-0270 決定2)
-COMPARE_SEND_UNMASKED_NOTE = "秘密語を伏せずに送ります。パスワードや鍵の値もそのまま AI に届きます。見えない文字のある行と証明書の塊は今までどおり送りません"
+# 「秘密語をマスキングして送る」を外したときの注意(ADR-0270 決定2)
 # 追加の質問で全文を作り直したら、番号がずれていた・作れなかった(決定7)
 COMPARE_FULL_TEXT_MISMATCH = "全文を作れませんでした。比較し直してから送ってください"
 # 押せない理由(チェックのすぐ下の注記と title に出す。決定9・ADR-0175 決定2)
@@ -2835,7 +2962,7 @@ def COMPARE_FULL_TEXT_PAIR(name: str) -> str:  # noqa: N802 (名前は REQ-237 �
 COMPARE_HANDED_ANSWER_TITLE = "一括比較の答え"
 # 比べ直した差分が一括比較で送ったときと違い、答えを付けなかった(決定3)
 COMPARE_HANDED_ANSWER_UNUSED = (
-    "一括比較で送ったときと差分が違うため、一括比較の答えは使いませんでした。「定型の質問を入れる」から送ってください"
+    "一括比較で送ったときと差分が違うため、一括比較の答えは使いませんでした。AI の欄の送信のボタンから送ってください"
 )
 
 
@@ -2892,10 +3019,20 @@ GUI_WEB_TEXTS.update(
         "character.name": CHARACTER_NAME,
         "character.avatar.title": CHARACTER_AVATAR_TITLE,
         "compare.ai.input": COMPARE_AI_INPUT,
-        "compare.ai.input.hint": COMPARE_AI_INPUT_HINT,
         "compare.ai.send": COMPARE_AI_SEND,
         "compare.ai.profile": COMPARE_AI_PROFILE,
-        "compare.ai.prompt": COMPARE_AI_PROMPT,
+        # AI の欄の見直し(REQ-434)。入力欄の薄い文字・送るボタンの文字・キーの案内は Python が view で渡す
+        "compare.ai.send_settings": COMPARE_AI_SEND_SETTINGS,
+        "compare.ai.target_label": COMPARE_AI_TARGET_LABEL,
+        "compare.ai.mark.full": COMPARE_AI_MARK_FULL,
+        "compare.ai.mark.unmasked": COMPARE_AI_MARK_UNMASKED,
+        "compare.ai.plus": COMPARE_AI_PLUS_LABEL,
+        "compare.ai.plus.attach": COMPARE_AI_PLUS_ATTACH,
+        "compare.ai.plus.prompts": COMPARE_AI_PLUS_PROMPTS,
+        "compare.ai.replace.title": COMPARE_AI_PLUS_PROMPTS,
+        "compare.ai.replace.body": COMPARE_AI_PROMPT_REPLACE,
+        "compare.ai.replace.yes": COMPARE_AI_PROMPT_REPLACE_YES,
+        "compare.ai.replace.no": COMPARE_AI_PROMPT_REPLACE_NO,
         "compare.button.copy": COMPARE_COPY,
         "compare.settings": COMPARE_SETTINGS,
         "compare.mode": COMPARE_MODE,
@@ -2957,7 +3094,7 @@ GUI_WEB_TEXTS.update(
         "compare.filter.title": COMPARE_FILTER_TITLE,
         # 「差分＋全文を送る」(ADR-0158 / REQ-218)
         "compare.llm.full_text": COMPARE_FULL_TEXT,
-        "compare.llm.send_masked": "秘密語を伏せて送る",
+        "compare.llm.send_masked": "秘密語をマスキングして送る",
     }
 )
 
@@ -3029,7 +3166,7 @@ BATCH_APPROVAL_TITLE = "AI に送る内容の確認(一括)"
 BATCH_APPROVAL_ROWS = "送る組(チェックを外した組は送りません):"
 BATCH_APPROVAL_COL_JOB = "組"
 BATCH_APPROVAL_COL_SENT = "送る差分"
-BATCH_APPROVAL_COL_MASKED = "伏せた値"
+BATCH_APPROVAL_COL_MASKED = "マスキングした値"
 BATCH_APPROVAL_COL_UNSENT = "送らない行"
 BATCH_APPROVAL_SAVE = "内容をファイルに保存…"
 BATCH_APPROVAL_SEND = "送る"
@@ -3185,7 +3322,7 @@ BATCH_WAITING_FORMAT = "config か show か決められませんでした。「�
 # 実行した組(外した組を除く)が全部選択待ちだったときの知らせ(ADR-0178 決定5)。題は状態の名前
 BATCH_ALL_WAITING = "全部の組が選択待ちでした。組を選ぶと理由が出ます"
 BATCH_ALL_WAITING_TITLE = STATUS_LABEL["needs_selection"]
-# 秘密の語の設定を読めず、区間のコマンドの名前を判定に通せないときに名前の代わりに出す文(伏せられないなら出さない)
+# 秘密の語の設定を読めず、区間のコマンドの名前を判定に通せないときに名前の代わりに出す文(マスキングできないなら出さない)
 BATCH_WAITING_NAMES_HIDDEN = "…"
 # 選択待ちの理由に並べる区間のコマンドの名前の数(超えたら「ほか N 個」)
 BATCH_WAITING_NAMES_SHOWN = 10
@@ -3551,13 +3688,13 @@ EXPORT_BUTTON = "HTML・CSV で出力…"
 EXPORT_DIALOG_TITLE = "HTML・CSV で出力"
 # 形を選ぶダイアログの本文と、HTML の案内(ADR-0156 決定9)
 EXPORT_GUIDE = (
-    "秘密の行は AI に送るときと同じ判定で伏せます。語の無い秘密や IP アドレス、ホスト名、説明文は伏せません。"
+    "秘密の行は AI に送るときと同じ判定でマスキングします。語の無い秘密や IP アドレス、ホスト名、説明文はマスキングしません。"
     "渡す前に中身を確かめてください"
 )
-# 形を選ぶダイアログのチェックと注意の文、伏せずに出したファイルの印(ADR-0257)
-EXPORT_MASK_CHECK = "秘密の行を伏せる（おすすめ）"
+# 形を選ぶダイアログのチェックと注意の文、マスキングせずに出したファイルの印(ADR-0257)
+EXPORT_MASK_CHECK = "秘密の行をマスキングする（おすすめ）"
 EXPORT_UNMASKED_WARNING = "秘密の行（パスワード・鍵・コミュニティ名など）もそのまま出します。社外の人や AI に渡さないでください"
-EXPORT_UNMASKED_MARK = "このファイルは秘密の行を伏せていません。社外の人や AI に渡さないでください"
+EXPORT_UNMASKED_MARK = "このファイルは秘密の行をマスキングしていません。社外の人や AI に渡さないでください"
 # 形の選択肢(ADR-0156 決定1)。組の一覧はまとめて比較と一括比較のときだけ出す
 EXPORT_CHOICE_HTML = "HTML"
 EXPORT_CHOICE_DIFFS = "CSV（差分の行）"
@@ -3575,10 +3712,10 @@ EXPORT_RAW = "単純比較の差分"
 EXPORT_ANSWER = "AI の答え"
 # AI の答えの見出しの後、答えの前に出す最初の依頼の見出し(ADR-0179 決定1)
 EXPORT_FIRST_REQUEST = "最初の依頼"
-# 伏せる出力で、秘密語を伏せずに送った解析の答え・最初の依頼・やり取りの代わりに出す 1 行(ADR-0281 決定3)
-EXPORT_ANSWER_UNMASKED_WITHHELD = "秘密語を伏せずに送った答えのため、出力していません。"
-# 同じ場所に、伏せていない添付を付けて送った解析の答えの代わりに出す 1 行(ADR-0276 の追記 2026-12-12・REQ-423)
-EXPORT_ANSWER_ATTACHMENTS_WITHHELD = "添付を伏せずに送った答えのため、出力していません。"
+# マスキングする出力で、秘密語をマスキングせずに送信した解析の答え・最初の依頼・やり取りの代わりに出す 1 行(ADR-0281 決定3)
+EXPORT_ANSWER_UNMASKED_WITHHELD = "秘密語をマスキングせずに送信した答えのため、出力していません。"
+# 同じ場所に、マスキングしていない添付を付けて送った解析の答えの代わりに出す 1 行(ADR-0276 の追記 2026-12-12・REQ-423)
+EXPORT_ANSWER_ATTACHMENTS_WITHHELD = "添付をマスキングせずに送信した答えのため、出力していません。"
 EXPORT_NO_ROWS = "差分はありません"
 EXPORT_GAP = "…"
 # CSV の列(BATCH_COL_* と COMPARE_COL_* に無いもの)
@@ -3600,7 +3737,7 @@ EXPORT_RAW_RULES_OTHERS = "ほかの設定: {parts}"
 EXPORT_RAW_WITHHELD = "（秘密の語を含むため出しません）"
 EXPORT_COL_RAW_SETTINGS = "単純比較の設定"  # 組の一覧の CSV の最後の列
 # 知らせ(題は COMPARE_SAVE_FAILED_TITLE)
-EXPORT_REDACT_FAILED = "秘密の行を伏せる判定ができないため、出力していません"
+EXPORT_REDACT_FAILED = "秘密の行をマスキングする判定ができないため、出力していません"
 
 
 def export_omitted(count: int) -> str:
@@ -3615,12 +3752,12 @@ def export_settings_unreadable(reason: str) -> str:
 
 def export_saved(path: Path) -> str:
     """出力した後の窓の下の文。"""
-    return f"{path} に出力しました。秘密の行は伏せましたが、渡す前に中身を確かめてください"
+    return f"{path} に出力しました。秘密の行はマスキングしましたが、渡す前に中身を確かめてください"
 
 
 def export_saved_unmasked(path: Path) -> str:
-    """伏せずに出した後の窓の下の文(ADR-0257 決定3)。"""
-    return f"{path} に出力しました。秘密の行を伏せていません。社外の人や AI に渡さないでください"
+    """マスキングせずに出した後の窓の下の文(ADR-0257 決定3)。"""
+    return f"{path} に出力しました。秘密の行をマスキングしていません。社外の人や AI に渡さないでください"
 
 
 GUI_WEB_TEXTS.update(
@@ -4123,7 +4260,7 @@ RULE_AI_UNSEEN = "貼った行に見えない文字が入っているため、�
 RULE_AI_DESCRIPTION_REFUSED = {
     "blank": "どこをそろえたいかを書いてください。送っていません",
     "too_long": "どこをそろえたいかの説明は 500 字までにしてください。送っていません",
-    "mask": "説明に、伏せる対象になる文字があります。書き直してください。送っていません",
+    "mask": "説明に、マスキングの対象になる文字があります。書き直してください。送っていません",
     "unsent": "説明に、送れない行があります。書き直してください。送っていません",
     "pem": "説明に、証明書や鍵の行があります。書き直してください。送っていません",
 }
@@ -4152,10 +4289,10 @@ RULE_AI_SELECTION_REFUSED = {
     "blank": "選んだ文字がありません。文字を選び直してください。送っていません",
     "too_long": "選んだ文字が 200 字を超えています。200 字までで選び直してください。送っていません",
     "newline": "選んだ文字に改行が入っています。1 つの行の中で選び直してください。送っていません",
-    "mask": "選んだ文字に、伏せる対象になる文字があります。選び直してください。送っていません",
+    "mask": "選んだ文字に、マスキングの対象になる文字があります。選び直してください。送っていません",
     "unsent": "選んだ文字に、送れない文字があります。選び直してください。送っていません",
     "pem": "選んだ文字に、証明書や鍵の行があります。選び直してください。送っていません",
-    "selection_masked": "選んだ文字は、伏せる部分か送らない行にあるため、AI に送れません",
+    "selection_masked": "選んだ文字は、マスキングする部分か送らない行にあるため、AI に送れません",
     "selection_not_found": "選んだ文字が、貼った行の中にありません。行の欄を直したときは、選んだ文字を含む行を残してください。送っていません",
 }
 
@@ -4406,6 +4543,11 @@ def update_not_writable(place: str) -> str:
     return f"この場所の DriftPilot は入れ替えられません（{place} に書けません）。Releases のページから入れ直してください"
 
 
+def update_no_space(place: str) -> str:
+    """入れ替える場所のボリュームに、新しい版を写す空きが足りないとき(2026-12-16)。"""
+    return f"空きが足りないので入れ替えられません（{place}）。空きを作ってから、もう一度更新してください"
+
+
 # 「更新」タブの「更新する」の進み具合と確かめの窓(REQ-253 §7)
 UPDATE_TITLE = "更新"
 UPDATE_VERIFYING = "確かめています…"
@@ -4538,11 +4680,11 @@ SMS_FILE_SOURCE_USER_CONFIG = "利用者ごとの設定ファイル"
 SMS_NOT_SET = "(未設定)"
 SMS_DEFAULT_MARK = "(既定)"
 SMS_UNREADABLE = "(設定を読めません)"
-SMS_SECRET_WORDS_NOTE = "この語を含む行は AI に送る前に伏せます"
+SMS_SECRET_WORDS_NOTE = "この語を含む行は AI に送る前にマスキングします"
 SMS_PATTERN_TABLE_A = "読む表(Cisco 系・Arista = A型)"
 SMS_PATTERN_TABLE_FUJITSU_SIR = "読む表(富士通 Si-R)"
 SMS_PATTERN_TABLE_FORTINET = "読む表(FortiGate)"
-SMS_MASKING_TABLE = "伏せる表"
+SMS_MASKING_TABLE = "マスキングの表"
 SMS_AZURE_BASE_URL_EXAMPLE = "https://<リソース名>.openai.azure.com/openai/v1"
 SMS_CONFIG_ABSENT = "なし"
 SMS_NOT_INSTALLED = "(入っていません)"
@@ -4555,7 +4697,7 @@ def sms_config_present(stamp: str) -> str:
 
 
 def sms_secret_words(words: "list[str]") -> str:
-    """いま効いている伏せる語の要約(件数と語の並び)。"""
+    """いま効いている秘密語の要約(件数と語の並び)。"""
     return f"{len(words)} 語" + (f": {', '.join(words)}" if words else "")
 
 
@@ -4799,8 +4941,8 @@ CLI_HELP = {
     ),
     "compare.enable_rule": "有効にするルール ID(繰り返し可)。指定すると既定で有効なルールは使わず、ここに書いた ID だけを使う",
     "compare.save": "比較結果を JSON で保存する。既存のディレクトリなら名前を自動で付ける。上書きはしない(既定: 保存しない)",
-    "compare.llm": "差分を AI に送り、意味の説明を注釈として付ける(認証情報は伏せる。差分は変わらない)",
-    "compare.llm_dry_run": "AI に送る内容（伏せた後）と、送らない行の形を出す。AI には送らない",
+    "compare.llm": "差分を AI に送り、意味の説明を注釈として付ける(認証情報はマスキングする。差分は変わらない)",
+    "compare.llm_dry_run": "AI に送る内容（マスキング後）と、送らない行の形を出す。AI には送らない",
     "compare.llm_max_diffs": (
         "AI に送る差分の件数の上限。1 以上"
         "(既定: 利用者ごとの設定ファイル config.toml の llm.max_diffs、無ければ {default})。無制限の指定は無い"
@@ -4835,8 +4977,8 @@ CLI_HELP = {
     "coverage_show.paths": "端末ログのファイル、または切り出し済みのディレクトリ(_index.tsv を読む)",
     "coverage_show.platform": "ntc-templates の platform 名(例: cisco_ios)。省略時はテンプレート保有率を「測定不能」とする",
     "show_commands.help": "show 側の被覆率の分母(比較対象とする show コマンドの表)を出力する",
-    "mask_patterns.help": "AI へ送る前に伏せる表(MSK)を出力する",
-    "mask_coverage.help": "伏せる表の被覆(そのまま送る/伏せる/伏せる対象なし/送らない)を測る",
+    "mask_patterns.help": "AI へ送る前にマスキングする表(MSK)を出力する",
+    "mask_coverage.help": "マスキングの表の被覆(そのまま送る/マスキングする/マスキングの対象なし/送らない)を測る",
     "mask_coverage.paths": "config のファイル、またはディレクトリ(下の *.txt を読む)",
     "mask_coverage.top": "送らなかった形の上位件数(既定: {default})",
     "gui.help": "比較画面を開く(要 pip install 'driftpilot[gui]')",
@@ -4849,7 +4991,7 @@ CLI_HELP = {
         "(標準入力が閉じたら止める。終了コード: 差分なし 0・差分あり 1・エラー 2・選択待ち 3・止めた 130)"
     ),
     "pilot_call.config_facts": (
-        "依頼のファイルを読んで 1 つの config を「道すじ・値」の一覧にし、result.json(伏せない)と"
+        "依頼のファイルを読んで 1 つの config を「道すじ・値」の一覧にし、result.json(マスキングしない)と"
         "masked_facts.json(AI に渡す形)を output_dir に書く"
         "(標準入力が閉じたら止める。終了コード: 成功 0・エラー 2・止めた 130)"
     ),
@@ -4886,7 +5028,7 @@ PILOT_CALL_MESSAGES = {
     "secret_not_supported": "secret_on_stdin は受けません(比較に秘密は要りません)",
     "unknown_param": "知らない params の項目が {count} 件あります(使える項目: {allowed})",
     "invalid_param": "params の {name} の値が正しくありません",
-    "settings_unreadable": "伏せる語の設定を読めません: {reason}",
+    "settings_unreadable": "秘密語の設定を読めません: {reason}",
     "input_unreadable": "{reason}",
     "compare_failed": "比較できませんでした(失敗した組 {count} 件。code: {codes})",
     "write_failed": "結果のファイルを書けませんでした: {path}({reason})",
@@ -4995,9 +5137,10 @@ CLI_BATCH_HELP = {
     "confirm": "--pair-by-name の対で比較を実行する。--llm では、要約を確かめた後に AI への送信を実行する",
     "write_manifest": "--pair-by-name の対を組のファイルとして書いて終わる",
     "llm": "各組の差分を AI に送り、注釈を付ける。--confirm が無ければ、送る内容の要約を出すだけで送らない",
-    "llm_dry_run": "AI に送る内容（伏せた後）の要約と、送らない行の形を出す。AI には送らない",
+    "llm_dry_run": "AI に送る内容（マスキング後）の要約と、送らない行の形を出す。AI には送らない",
     "llm_max_diffs": "1組あたり AI に送る差分の件数の上限。1 以上(既定: 利用者ごとの設定ファイル config.toml の llm.max_diffs、無ければ {default})",
     "llm_max_total_diffs": "全組で AI に送る差分の合計の上限。超えたら1件も送らない。1 以上(既定: 利用者ごとの設定ファイル config.toml の llm.max_total_diffs、無ければ {default})",
+    "jobs": "N 個までの別のプロセスで、組を並べて比べる。1 以上の整数（既定: 1 = 1 つずつ比べる。機械の CPU の数と組の数を超えない。AI の解析と一緒のときは使わない）",
 }
 
 # 引数の組み合わせの誤り
@@ -5014,6 +5157,17 @@ CLI_BATCH_NO_PAIRS = "対になったファイルがありません"
 CLI_BATCH_PAIR_NOT_RUN = "比較は実行していません。この組で実行するには --confirm、組のファイルとして保存するには --write-manifest PATH を付けてください"
 CLI_BATCH_SAVE_STOPPED = "中断したため保存していません"
 CLI_BATCH_NONE = "(なし)"
+CLI_BATCH_JOBS_POSITIVE = "1 以上の整数にしてください"
+
+
+def batch_jobs_llm_sequential() -> str:
+    """--jobs が 2 以上でも、AI の解析と一緒のときは 1 つずつ比べる知らせ(標準エラーに 1 行)。"""
+    return "AI の解析と一緒のときは、1 つずつ比べます（--jobs は使いません）"
+
+
+def batch_jobs_fallback() -> str:
+    """別のプロセスで比べられなかったので、残りを 1 つずつ比べ直す知らせ(標準エラーに 1 行)。"""
+    return "別のプロセスで比べられなかったため、1 つずつ比べます"
 
 
 def cli_batch_err_only_when_comparing(names: str) -> str:
@@ -5727,7 +5881,7 @@ VOICE_SETTINGS_LLM_CORRECT_NOTE = (
 )
 # 入力欄の近くの文(話した文字を LLM で直している間・直した後・断ったとき)
 VOICE_CORRECTING = "LLM で直しています"
-VOICE_CORRECT_REFUSED = "伏せる対象があるため、LLM で直しませんでした"
+VOICE_CORRECT_REFUSED = "マスキングの対象があるため、LLM で直しませんでした"
 VOICE_REVERT = "直す前に戻す"
 VOICE_USE_CORRECTION = "LLM の直しを使う"
 VOICE_SETTINGS_PRESS = "ボタンの押し方"
@@ -6090,9 +6244,6 @@ STRUCTURED_CATEGORY_ORDER = (
     "unparsed",
     "show",
 )
-# 「注意して見る」に入る区分と、global で path の最初がこの名前のもの(ADR-0274 決定5。区分と path の最初の名前だけで決める)
-STRUCTURED_ATTENTION_CATEGORIES = ("secret_values", "acls", "ipv6_acls", "mac_acls", "lines")
-STRUCTURED_ATTENTION_GLOBAL = ("users", "aaa", "aaa_servers", "snmp", "enable_password", "enable_secret")
 # 項目の並びの順(追加の文の括弧で 3 つを選ぶ順と、詳細の表の順)。鍵は区分、または「区分/一覧の項目名」。ここに無い項目は出てきた順で後ろ
 STRUCTURED_ITEM_ORDER = {
     "vlans": ("id", "name", "state"),
@@ -6137,7 +6288,6 @@ STRUCTURED_KEYED_ITEMS = (
 STRUCTURED_EMPTY_VALUE = "（なし）"
 STRUCTURED_JOIN = "、"
 STRUCTURED_LINE_ITEM = "行"
-STRUCTURED_GROUP_ATTENTION = "注意して見る"
 STRUCTURED_GROUP_CHANGES = "追加・変更・削除"
 STRUCTURED_GROUP_GROUPED = "まとめた変更"
 
@@ -6186,10 +6336,6 @@ def structured_list_op_chip(op: str, count: int) -> str:
     return f"{names[op]} {count}"
 
 
-def structured_list_attention_chip(count: int) -> str:
-    return f"{STRUCTURED_GROUP_ATTENTION} {count}"
-
-
 def structured_list_category_chip(name: str, count: int) -> str:
     return f"{name} {count}"
 
@@ -6211,7 +6357,18 @@ ATTACH_REASONS = {
     "too_many": "10 個まで",
     "not_for_destination": "この送り先には送れません",
     "next_new_question": "次の新しい質問から送ります",
+    # 100 ページを超える PDF のページ選び(REQ-438 / ADR-0288 決定3)
+    "pages_not_picked": "ページを選べませんでした。送るページを入れてください",
+    "pages_spec_invalid": "送るページの書き方が読めません（例: 800-830, 405）",
 }
+# 100 ページを超える PDF の「送るページ」の欄(REQ-438 / ADR-0288 決定3・4)。文は Python から出す(JavaScript には持たせない)
+ATTACH_PAGES_LABEL = "送るページ"
+ATTACH_PAGES_EMPTY_HINT = "空なら自動で選びます（例: 800-830, 405）"
+ATTACH_PAGES_TRUNCATED = "選んだページが多いため、先頭の {limit} ページだけ送ります"
+ATTACH_PAGES_ORIGINAL_JOIN = "・"
+ATTACH_PAGES_SENT = "元の {pages} ページを送ります{mark}"
+ATTACH_PAGES_MARK_AUTO = "（自動）"
+ATTACH_PAGES_MARK_GIVEN = "（指定）"
 # 文字の添付が、最初の文に入って会話の間ずっと送る文に入っているとき(色だけで分けない)
 ATTACH_IN_PROMPT = "この会話の間は送る文に入っています"
 # 種類の名前(一覧と確認に出す)
@@ -6223,9 +6380,9 @@ ATTACH_KIND_LABELS = {
     "text": "文字のファイル",
 }
 ATTACH_SIZE_BYTES = "{n} バイト"
-# 送る前の確認(ADR-0276 決定5)。添付は文字のファイルも含めて伏せずに送る(2026-12-12 の決定者の決定)
-LLM_PREVIEW_ATTACH_BAND = "添付は、伏せずにそのまま送ります"
-LLM_PREVIEW_ATTACH_SENT = "送る添付"
+# 送る前の確認(ADR-0276 決定5)。添付は文字のファイルも含めてマスキングせずに送信する(2026-12-12 の決定者の決定)
+LLM_PREVIEW_ATTACH_BAND = "添付は、マスキングせずにそのまま送信します"
+LLM_PREVIEW_ATTACH_SENT = "添付ファイル"
 LLM_PREVIEW_ATTACH_NOT_SENT = "送らない添付"
 # 続けての質問で、確認の後に添付が変わっていたとき(送らない)
 FOLLOW_UP_ATTACH_CHANGED = "添付が確認のときと変わったので、送っていません。もう一度質問してください"
@@ -6249,6 +6406,17 @@ def attach_size(size: int) -> str:
 def attach_refused_line(name: str, reason: str) -> str:
     """入れなかった添付の知らせの 1 行(「名前: 理由」)。reason は ATTACH_REASONS の鍵。"""
     return f"{name}: {ATTACH_REASONS[reason]}"
+
+
+def attach_pages_sent(pages: "Sequence[int]", auto: bool) -> str:
+    """送るページの文(「元の 821・822・405 ページを送ります（自動）」。欄に書いたときは「（指定）」。REQ-438 §6)。pages は元の PDF のページ番号の並び。"""
+    joined = ATTACH_PAGES_ORIGINAL_JOIN.join(str(number) for number in pages)
+    return ATTACH_PAGES_SENT.format(pages=joined, mark=ATTACH_PAGES_MARK_AUTO if auto else ATTACH_PAGES_MARK_GIVEN)
+
+
+def attach_pages_truncated(limit: int) -> str:
+    """上限で後ろを落としたときの文(REQ-438 §6.3)。"""
+    return ATTACH_PAGES_TRUNCATED.format(limit=limit)
 
 
 # --- 英語の版(ADR-0190 決定2)。言語が "en" のとき、messages_en.py の同じ名前の値でこのモジュールの名前を置き換える ---

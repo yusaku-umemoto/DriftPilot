@@ -33,7 +33,7 @@ foreach ($p in @($Venv, "build\pyinstaller", "dist\DriftPilot")) { if (Test-Path
 foreach ($p in @("build\lib") + @(Get-ChildItem -Path "build" -Directory -Filter "bdist.*" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })) { if (Test-Path $p) { Remove-Item -Recurse -Force $p } }
 Invoke-Checked $Python @("-m", "venv", $Venv)
 Invoke-Checked $Py @("-m", "pip", "install", "-q", "pip==26.3", "setuptools==84.2.1")
-Invoke-Checked $Py @("-m", "pip", "install", "-q", "-c", "packaging\constraints.txt", ".[gui,llm]", "-r", "packaging\requirements-build.txt", "pip-licenses")
+Invoke-Checked $Py @("-m", "pip", "install", "-q", "-c", "packaging\constraints.txt", ".[gui,llm]", "-r", "packaging\requirements-build.txt")
 
 Write-Host "== 2/6 PyInstaller"
 Invoke-Checked "$Venv\Scripts\pyinstaller.exe" @("--noconfirm", "--log-level", "WARN", "--distpath", "dist", "--workpath", "build\pyinstaller", "packaging\DriftPilot.spec")
@@ -47,16 +47,16 @@ Write-Host "== 3/6 中身の確かめ"
 if ($LASTEXITCODE -ne 0) { throw "中身の確かめに失敗しました" }
 
 Write-Host "== 4/6 ライセンスの文"
-$Packages = (& $Py "packaging\runtime_packages.py").Trim() -split " "
 # Windows の日本語の環境では既定が cp932 で、ライセンスの文に cp932 で表せない文字があると UnicodeEncodeError で止まる。Python の出力と PowerShell が受ける文字を UTF-8 にする（W87・ADR-0184 決定2）
 $env:PYTHONUTF8 = "1"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$Licenses = & "$Venv\Scripts\pip-licenses.exe" --from=mixed --with-license-file --no-license-path --format=plain-vertical --packages @Packages
-if ($LASTEXITCODE -ne 0) { throw "pip-licenses に失敗しました" }
+$Licenses = & $Py "packaging\third_party_licenses.py"
+if ($LASTEXITCODE -ne 0) { throw "ライセンスの文を集められませんでした（本文が取れない部品がある）" }
 $Base = (& $Py -c "import sys; print(sys.base_prefix)").Trim()
 $PyVer = (& $Py -c "import platform; print(platform.python_version())").Trim()
 $Text = ($Licenses -join "`n") + "`n`nPython $PyVer`nPSF License`n" + (Get-Content -Raw -Encoding UTF8 "$Base\LICENSE.txt")
 [IO.File]::WriteAllText("$Root\$Out\THIRD_PARTY_LICENSES.txt", $Text, (New-Object Text.UTF8Encoding $false))
+Invoke-Checked $Py @("packaging\third_party_licenses.py", "--verify", "$Root\$Out\THIRD_PARTY_LICENSES.txt")
 Copy-Item "LICENSE" "$Out\LICENSE"
 Copy-Item "NOTICE" "$Out\NOTICE"
 Copy-Item "packaging\README-first.txt" "$Out\はじめにお読みください.txt"

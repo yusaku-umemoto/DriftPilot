@@ -394,7 +394,8 @@ def plan_names(
     既存の名前を「既定」1つとして決める(ADR-0184 決定1)。接続が無ければファイルを作らないので、既存の名前は無い。
     """
     if profiles is not None:
-        existing = [p.name for p in profiles.profiles]
+        # 今の版が使えない件(知らない api_format。一覧に出さない)の名前も避ける(重ねると、その形式を知る版が読めなくなる)
+        existing = [p.name for p in profiles.profiles] + [item["name"] for _, item in profiles.unusable]
     else:
         existing = [DEFAULT_PROFILE_NAME] if bundle.connections else []
     return (

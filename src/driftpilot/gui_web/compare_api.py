@@ -16,7 +16,8 @@ JavaScript(static/js/compare.js)は返した JSON を描くことと、操作を
   押せるのは、最後の結果があり、入力が比較したときと同じで、送る差分があり(payload.source_of)、比較中でないとき(can_send_llm)。
   押すと、持っている最後の結果から AI の解析の工程だけを行い(比較はやり直さない。REQ-264。model.analyze_screen)、
   1回目は送らない(dry_run)。承認した2回目も同じ結果から行う。終わっても結果の表示(組の一覧・表・選んでいる組)は作り直さず、
-  AI の答えだけを出し直す(result の rows_revision は進めず、result_revision だけ進める)
+  AI の答えだけを出し直す(result の rows_revision は進めず、result_revision だけ進める)。
+  画面は、表が変わっていなければ(state の rows_revision が描いた表と同じ)、result() でなく ai_result() で答えの部分だけを受け取る(ADR-0289)
 - 送信前のプレビュー(ADR-0018 決定6): 待っているプレビューがあり、入力が比較したときと同じで、
   「送信する」と答えたときだけ、承認した内容で2回目を始める(approve。送る直前の照合は core)。1つのプレビューで送れるのは1回だけ
 - 自動送信([gui] auto_send_llm。ADR-0080 決定2): 「比較実行」・自動の比較が終わって結果を出した後、オンで can_send_llm なら、
@@ -93,7 +94,7 @@ JavaScript(static/js/compare.js)は返した JSON を描くことと、操作を
   回答の copy はコピーのアイコンで入れる文(<red> を外した答え)。view の ai は AI の面の操作(プロファイルと指示文の名前と使用中の
   位置・1つのボタンの判定の材料・欄を空にする番号)。名前だけを渡し、接続先の URL・キー・CLI の場所は渡さない
 - 解析の前に打った文(ADR-0148 決定6)は REQ-312 でボタンからは無くなった。send_llm は定型の質問だけで、空でない instruction は送らない
-  (形の誤り)。欄に文字があるときは ask_shown(表示中の差分に質問)か ask_follow_up を呼ぶ。質問の文は check_question で確かめ、
+  (形の誤り)。欄に文字があるときは ask_shown(表示中の差分に質問)か ask_follow_up を呼ぶ。質問の文は check_typed_text(空と長さだけ。ADR-0287)で確かめ、
   断れば送らない(追加の質問の断りと同じ知らせ)。通れば計画の1回目と2回目の両方に入れる(model.with_question)
   質問を足した文が prompt_too_long を超えたら確認を出さずに知らせる。自動送信は欄を読まない(表示中の差分への質問は自動送信がオンでも確認を出す)。
   承認して送った答えが届いたら欄を空にさせる
@@ -190,14 +191,15 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from driftpilot.batch_io import JSONL_SUFFIX, DeviceSplitError
+from driftpilot.core.batch import run_compare
 from driftpilot.core import (
     DEFAULT_MAX_TOTAL_DIFFS,
     MAX_PATTERNS,
@@ -209,11 +211,11 @@ from driftpilot.core import (
     MultiCompareOutcome,
     Unpaired,
     attach_whole_answer,
-    llm_inputs,
-    run_compare,
     whole_candidates,
     whole_sections,
 )
+if TYPE_CHECKING:
+    from driftpilot.llm_analyzer.masking import Masker
 from driftpilot.gui_web.answer_progress import (
     TARGET_ANALYSIS,
     TARGET_FOLLOW_UP,
@@ -253,6 +255,7 @@ from driftpilot.llm_analyzer.attachments import (
     Attachment,
     AttachmentPlan,
     FollowUpAttachments,
+    PickSource,
     Refusal,
     attachment_candidate,
     digests as attachment_digests,
@@ -270,21 +273,31 @@ from driftpilot.llm_analyzer.client import (
     ask_with_deltas,
 )
 from driftpilot.llm_analyzer.follow_up import (
+    ADDED,
     ANSWER,
     MAX_QUESTION_CHARS,
     MAX_TURNS,
     QUESTION,
     REBUILD_MISMATCH,
+    REBUILD_NOTHING,
     REBUILD_TOO_LONG,
+    AddedDiff,
+    AddedInput,
+    Continuation,
+    SingleFirst,
+    WholeFirst,
+    added_section,
+    build_added,
     build_follow_up,
-    check_question,
+    check_typed_text,
     prompt_too_long,
+    rebuild_added_diff,
     rebuild_after_text,
     rebuild_whole_after_text,
+    replay_masker,
     same_sent_body,
 )
-from driftpilot.llm_analyzer.masking import normalize_words
-from driftpilot.llm_analyzer.payload import AfterText, source_of
+from driftpilot.llm_analyzer.payload import AfterText, build_after_text, pick_body_lines, source_of
 from driftpilot.llm_analyzer.prompt import check_prompt_template, normalize_newlines, with_after_text
 from driftpilot.llm_analyzer.question_shape import QuestionShape
 from driftpilot.llm_analyzer.types import LlmAnalysis
@@ -322,11 +335,18 @@ from driftpilot.messages import (
     BATCH_NOT_SENT_TITLE,
     BATCH_SAVED_TITLE,
     REREAD_NOT_SENT,
-    COMPARE_AI_INSERT_PROMPT,
-    COMPARE_AI_INSERT_PROMPT_CHARACTER,
-    COMPARE_AI_ASK_FOLLOW_UP,
-    COMPARE_AI_ASK_SHOWN,
-    COMPARE_AI_ASK_TARGET_NOTE,
+    COMPARE_ADDED_DIFF_MISMATCH,
+    COMPARE_AI_ADDED_LABEL,
+    COMPARE_AI_BAND_ATTACH,
+    COMPARE_AI_BAND_UNMASKED,
+    COMPARE_AI_BAND_UNMASKED_ATTACH,
+    COMPARE_AI_BLANK_REASON,
+    COMPARE_AI_BUTTON_CONFIRM,
+    COMPARE_AI_BUTTON_SEND,
+    COMPARE_AI_PLACEHOLDER_FOLLOW_UP,
+    COMPARE_AI_ROW_CLEAR,
+    COMPARE_AI_TARGET_LABEL,
+    COMPARE_AI_TARGET_PREFIX,
     COMPARE_AI_NO_PAIRS,
     COMPARE_AI_ROW_QUESTION,
     COMPARE_AI_SHOWN_NO_DIFF,
@@ -357,8 +377,6 @@ from driftpilot.messages import (
     COMPARE_FULL_TEXT_NOT_CONFIG,
     COMPARE_FULL_TEXT_NOT_SENT,
     COMPARE_FULL_TEXT_NOT_YET,
-    COMPARE_FULL_TEXT_NOTE,
-    COMPARE_SEND_UNMASKED_NOTE,
     COMPARE_FULL_TEXT_OPENED,
     COMPARE_FULL_TEXT_PAIR,
     COMPARE_FULL_TEXT_UNPAIRED,
@@ -389,7 +407,11 @@ from driftpilot.messages import (
     auto_send_settings_unreadable,
     batch_llm_nothing_to_send,
     batch_llm_over_limit,
+    compare_ai_fold,
+    compare_ai_key_hint,
+    compare_ai_placeholder_empty,
     compare_ai_progress,
+    compare_ai_row_title,
     compare_ai_target,
     compare_elapsed,
     compare_filter_all,
@@ -559,6 +581,7 @@ from driftpilot.screen_model.column_filters import (
     find_visible_diff,
 )
 from driftpilot.screen_model.same_changes import (
+    raw_same_counts,
     same_change_counts,
 )
 from driftpilot.screen_model.settings_model import (
@@ -680,6 +703,11 @@ SKIP_COLUMN_MAX = 20
 _SKIP_COLUMN_NAME = re.compile(r"[A-Za-z0-9_]{1,64}")
 
 
+def _same_log_texts(known: ScreenInput, inp: ScreenInput) -> bool:
+    """複数の機器の知らせ(device_notice。前と後の文だけから作る)が、known と inp で同じになるか。同じ物なら文は比べない。"""
+    return known is inp or (known.before.text == inp.before.text and known.after.text == inp.after.text)
+
+
 def _run_at_once(fn: Callable[..., Any], *args: Any) -> None:
     """CompareWorker の post。wx の wx.CallAfter の代わりに、受け取った関数をそのまま(ワーカーのスレッドで)呼ぶ。"""
     fn(*args)
@@ -727,6 +755,31 @@ def _sent_attachments(llm: LlmRequest | None) -> _Sent:
         return (), ()
     split = plan_attachments(llm.attachments, llm.attachment_target, accepts_files=accepts_files(llm.client))
     return tuple(item.sha256 for item in split.texts), attachment_digests(split.files)
+
+
+def _pages_note(files: Sequence[Attachment]) -> str | None:
+    """渡すファイルのうち、選んだページだけの PDF の対応の 1 行(続けての質問の送る文に足す。REQ-438)。無ければ None。"""
+    from driftpilot.llm_analyzer.analyze import pages_notes
+    notes = pages_notes(files)
+    return "\n".join(notes) if notes else None
+
+
+def _sent_from_plan(split: AttachmentPlan) -> _Sent:
+    """analyze が知らせた分け方から、最初の文に入る文字の添付と、ファイルのまま渡した添付(選んだページだけの PDF を含む)の SHA-256(REQ-438)。"""
+    return tuple(item.sha256 for item in split.texts), attachment_digests(split.files)
+
+
+class _AttachmentsTap:
+    """送る要求の on_attachments(REQ-438)。analyze が送る前に知らせる分け方(選んだページだけの PDF を含む)を覚えるだけ(ワーカーのスレッドから呼ばれる)。"""
+
+    def __init__(self) -> None:
+        self.plan: AttachmentPlan | None = None
+
+    def __call__(self, plan: AttachmentPlan) -> None:
+        self.plan = plan
+
+    def __repr__(self) -> str:
+        return f"_AttachmentsTap(plan={self.plan is not None})"
 
 
 def _attachment_split(plan: LlmPlan | None) -> AttachmentPlan | None:
@@ -814,6 +867,11 @@ class _Correction:
 
 # 表示中の差分の対象(REQ-312 / ADR-0218 決定3): (タブ, カテゴリ, まとめての比較で組を選んでいるときの pairs の位置)。
 # 全コマンド比較結果のタブは ("all", None, None)
+# 前のやり取りをたたむ(REQ-434 §5): 3 往復を超えたら新しい 2 往復を残してたたむ。頭に出す最初の質問の文字数
+FOLD_AFTER_ROUNDS = 3
+FOLD_KEEP_ROUNDS = 2
+FOLD_HEAD_CHARS = 30
+
 _Target = tuple[str, str | None, int | None]
 # 単純比較の表の 1 行だけを聞くときの対象の行(REQ-366 §6): (変更前の行番号, 変更後の行番号)。片側が無い行はその側が None
 _Row = tuple[int | None, int | None]
@@ -872,6 +930,40 @@ class _ShownInfo:
     skip: tuple[int, ...] | None = None
     # 単純比較のタブで、印の列の絞り込みで隠している行の差分の位置(REQ-391 §6。隠していなければ None)
     skip_raw: tuple[int, ...] | None = None
+
+
+@dataclasses.dataclass(frozen=True, repr=False)
+class _AddedTurn:
+    """会話に足した差分 1 件(REQ-434)。title は題、body は送った形の差分の行(伏せた後)。送る文の節は added_section で作る。"""
+
+    title: str
+    body: str
+
+    def section(self) -> str:
+        return added_section(self.title, self.body)
+
+    def __repr__(self) -> str:
+        return "_AddedTurn()"
+
+
+@dataclasses.dataclass(frozen=True, repr=False)
+class _AddedPending:
+    """会話に足す差分の持ち物(送る前の確認と組で持ち、答えが届いたら会話に入れる。REQ-434)。
+
+    turn は足す差分、make は同じ Masker の続きで同じ節を作り直す関数(作り直しの記録に入れる)、target と row は答えが届いたら
+    「会話に入れた対象」に足す表示の対象(_Target と単純比較の 1 行)。中身は repr に出さない。
+    """
+
+    turn: _AddedTurn
+    make: Callable[[Masker], object]
+    target: _Target
+    row: _Row | None
+    source: AddedInput
+    # 足す差分の範囲の単純比較の差分の行(100 ページを超える PDF のページを手元で選ぶ材料。送る文には入れない。REQ-438)
+    picks: tuple[str, ...] = ()
+
+    def __repr__(self) -> str:
+        return "_AddedPending()"
 
 
 def _prompt_name(settings: LlmSettings) -> str:
@@ -1081,6 +1173,13 @@ class CompareApi(Api):
         self._late_notice: dict[str, Any] | None = None  # ワーカーから戻った知らせ(画面は番号で1回だけ出す)
         # 追加の質問(ADR-0081): 答えが届いたやり取り (質問, 回答) の並び・送っている間のワーカー・やり取りの番号(消すと変わる)
         self._turns: list[tuple[str, str]] = []
+        # 会話に足した差分(REQ-434 / ADR-0285 決定6〜8): 質問の位置(_turns の番号。その質問の直前に足した)ごとの足した差分、
+        # 最初の送信の後に Masker を続けて使った順の記録(全文と足した差分。作り直しに使う。ADR-0285 決定7)、
+        # 足した差分の対象(最初の答えの対象のほかに「会話に入れた対象」。同じ表示なら足さずに続けて質問する)。
+        # どれも _turns と同じときに消す(_clear_follow_up)。保存するのは足した差分だけ(Conversation.added)
+        self._added: dict[int, _AddedTurn] = {}
+        self._continuations: list[Continuation] = []
+        self._added_targets: set[tuple[_Target, _Row | None]] = set()
         # 送り先(ADR-0148 決定7): 答えが届いた送信の AI の接続のプロファイル (id, 名前)。組の番号(1組の比較は 0)ごと。
         # 追加の質問の前に今の使用中と比べ、違えば確かめる。待っている確かめは (番号, 今の id, 組の番号)。質問の文は持たない
         self._sent_profiles: dict[int, tuple[str, str]] = {}
@@ -1170,7 +1269,7 @@ class CompareApi(Api):
         self._tab = TAB_ALL
         # この窓で一度でも比べたか(始めた・保存した結果を開いた・一括比較から受け取った)。空の窓の絵に使う(ADR-0174 決定2)
         self._compared_once = False
-        # 複数の機器の知らせ(REQ-267): 比べたときの入力ごとに 1 回だけ求める (入力, 知らせか None)。入力が変わったときだけ作り直す
+        # 複数の機器の知らせ(REQ-267): (求めた入力, 知らせか None)。比べたときの入力の前と後の文が変わったときだけ求め直す
         self._devices_cache: tuple[ScreenInput, DeviceNotice | None] | None = None
 
     def _attach(self, window: Any) -> None:
@@ -1234,7 +1333,7 @@ class CompareApi(Api):
     def send_prompt(self, form: Any, text: Any) -> dict[str, Any]:
         """欄の文に {{diff}} があるときの送信(REQ-410 §3 / ADR-0275 決定2)。欄の文を、この 1 回のプロンプトとして解析する。
 
-        文は check_prompt_template と check_question で確かめ、断れば送らない(理由の種類だけを知らせ、文は残さない)。通れば「定型の質問で解析」と
+        文は check_prompt_template と check_typed_text(空と長さだけ。ADR-0287)で確かめ、断れば送らない(理由の種類だけを知らせ、文は残さない)。通れば「定型の質問で解析」と
         同じに、1 回目(送る前の確認を作る。自動で送らない)から始める。前の答えがあっても新しい解析にする。設定のプロンプトは変えない。
         """
         return self._call(self._send_prompt, form, text)
@@ -1271,6 +1370,27 @@ class CompareApi(Api):
         """表の上の「戻す」(REQ-389 §4)。隠している同じ変更を全部戻す。"""
         return self._call(self._show_all_same, form)
 
+    def hide_same_raw(self, form: Any, index: Any) -> dict[str, Any]:
+        """単純比較の表の行の右クリック「同じ変更を隠す」(REQ-443 / ADR-0292 決定2)。
+
+        index は単純比較の行(result の raw_rows)の番号。印が - + ~ の行で、同じ鍵(印・変更前の文字の strip()・変更後の文字の strip())の行が
+        2 行以上あるときだけ、その鍵を隠す鍵の集まりに足す(何回でも重ねられる)。結果が無い・番号が範囲の外・鍵の無い行・同じ鍵の行が 1 行だけ・
+        だけ表示をしている間は、何も変えずに今の view を返す。番号の型が違えば形の誤り。構造化比較の隠し方とは別に持つ。
+        見せ方だけを変える(行・保存・報告書・設定・ui-state.json は変えない)。隠す行は view.column_filters.raw.hidden、表の上の文は view.raw_same_changes で返す。
+        """
+        return self._call(self._hide_same_raw, form, index)
+
+    def only_same_raw(self, form: Any, index: Any) -> dict[str, Any]:
+        """単純比較の表の行の右クリック「同じ変更だけ表示」(REQ-443)。index の行の鍵の行だけを残す(変わらない行も隠れる。隠す鍵の集まりは空になる)。
+
+        何も変えない場面と形の誤りは hide_same_raw と同じ。
+        """
+        return self._call(self._only_same_raw, form, index)
+
+    def show_all_same_raw(self, form: Any) -> dict[str, Any]:
+        """単純比較の表の上の「戻す」(REQ-443 §4)。単純比較の隠している同じ変更を全部戻す(構造化比較の隠し方は変えない)。"""
+        return self._call(self._show_all_same_raw, form)
+
     def set_structured_view(self, form: Any, mode: Any) -> dict[str, Any]:
         """構造化比較のタブの「一覧で見る｜表で見る」(REQ-409 §2 / ADR-0274 決定1)。mode は "list"(一覧と詳細)か "table"(今の表)。
 
@@ -1279,14 +1399,14 @@ class CompareApi(Api):
         """
         return self._call(self._set_structured_view, form, mode)
 
-    def filter_structured_list(self, form: Any, ops: Any, attention: Any, category: Any, text: Any) -> dict[str, Any]:
-        """一覧と詳細の上のチップと文字の欄(REQ-409 §3)。ops は操作の鍵(added・changed・removed)の一覧、attention は真偽値、
-        category は区分の鍵か None(「すべて」)、text は「文字で絞る」の文字。4 つを重ねて効かせる。
+    def filter_structured_list(self, form: Any, ops: Any, category: Any, text: Any) -> dict[str, Any]:
+        """一覧と詳細の上のチップと文字の欄(REQ-409 §3)。ops は操作の鍵(added・changed・removed)の一覧、
+        category は区分の鍵か None(「すべて」)、text は「文字で絞る」の文字。3 つを重ねて効かせる。
 
-        ops・attention・category の型や値が違えば形の誤り。文字でない・200 字を超える・結果が無い・今の一覧に無い区分のときは、
+        ops・category の型や値が違えば形の誤り。文字でない・200 字を超える・結果が無い・今の一覧に無い区分のときは、
         何も変えずに今の view を返す(誤りの知らせは出さない)。見せ方だけを変える(設定・ui-state.json・保存・報告書は変えない)。
         """
-        return self._call(self._filter_structured_list, form, ops, attention, category, text)
+        return self._call(self._filter_structured_list, form, ops, category, text)
 
     def hide_same_item(self, form: Any, item: Any) -> dict[str, Any]:
         """一覧と詳細の詳細の「同じ変更を隠す」(REQ-409 §4)。item は result の structured_list.items の番号。
@@ -1343,13 +1463,21 @@ class CompareApi(Api):
         """
         return self._call(self._set_raw_text_filter, form, text)
 
-    def ask_shown(self, form: Any, question: Any) -> dict[str, Any]:
+    def ask_shown(self, form: Any, question: Any, confirm: Any = None) -> dict[str, Any]:
         """「表示中の差分に質問」。今表示している差分だけに質問を送る(REQ-312 §4 / ADR-0218 決定2〜5)。
 
-        1回目は送らず、送信前の確認を出す(自動送信がオンでも出す)。確認で指示の部分を直せる(差分の欄は直せない)。
-        質問の文は check_question で確かめ、断れば送らない(理由の種類だけを知らせ、文は残さない)。
+        1回目は送らず、送信前の確認を出す(自動送信がオンでも出す)。確認で指示・質問・差分(・全文)の部分を直せる(REQ-431)。
+        質問の文は check_typed_text(空と長さだけ。ADR-0287)で確かめ、断れば送らない(理由の種類だけを知らせ、文は残さない)。直した差分・全文は確かめない。
+
+        会話があるとき(続けて質問できる状態で、表示が会話に入れた対象のどれとも違うとき)は、新しい会話にせず、今の会話に差分を足して
+        続ける(REQ-434 / ADR-0285 決定6)。送り先が最初の送信と違えば送らずに "confirm" を返し、「はい」のとき画面はその番号を confirm に入れて
+        呼び直す(ask_follow_up と同じ)。差分を足した送る前の確認の後、答えが届くと会話の欄に足した差分の吹き出しと質問の吹き出しが並ぶ。
         """
-        return self._call(self._ask_shown, form, question)
+        return self._call(self._ask_shown, form, question, confirm)
+
+    def clear_shown_row(self, form: Any) -> dict[str, Any]:
+        """質問の対象の「×」(REQ-434 §6.8)。右クリックで選んだ 1 行だけの対象を外し、表示中の差分全体の質問に戻す。状態を変えるだけで送らない。"""
+        return self._call(self._clear_shown_row, form)
 
     def answer_preview(self, form: Any, yes: Any, instructions: Any = None, number: Any = None) -> dict[str, Any]:
         """送信前のプレビューの答え。「送信する」(yes が真)のときだけ、待っているプレビューの内容を送る。
@@ -1457,6 +1585,10 @@ class CompareApi(Api):
         """添付の一覧の × で 1 件外す(attachment_id は view.ai.attachments.items[*].id)。比較中・質問中は外せない。"""
         return self._call(self._remove_attachment, form, attachment_id)
 
+    def set_attachment_pages(self, form: Any, attachment_id: Any, text: Any) -> dict[str, Any]:
+        """100 ページを超える PDF の件の「送るページ」の欄の値を入れる(REQ-438 §5。空なら自動)。比較中・質問中は受けない。"""
+        return self._call(self._set_attachment_pages, form, attachment_id, text)
+
     def set_ai_hidden(self, form: Any, hidden: Any) -> dict[str, Any]:
         """「AI の欄を隠す」「AI の欄を出す」(ADR-0216 決定5)。hidden は真偽値。表示だけの操作なので、比較中・送信中でも変えられる。"""
         return self._call(self._set_ai_hidden, form, hidden)
@@ -1499,6 +1631,13 @@ class CompareApi(Api):
     def result(self) -> dict[str, Any]:
         """表示中の結果の行・説明・警告・タブの題・LLM 解析の文。"""
         return self._call(self._result)
+
+    def ai_result(self) -> dict[str, Any]:
+        """表示中の結果のうち AI の答えの部分だけ(ADR-0289 / REQ-439)。表が変わっていないとき、画面は result() の代わりにこれを呼ぶ。
+
+        revision・rows_revision・llm・llm_blocks・llm_copy・no_diff・never_compared。値は同じ時点の result() の同じ鍵と等しい。行は入れない。
+        """
+        return self._call(self._answer_result)
 
     def all_rows(self) -> dict[str, Any]:
         """「全部」のタブの行(ADR-0152 決定7)。まとめて比べていなければ空。画面は view の multi の all_revision が変わったときだけ呼ぶ。"""
@@ -1830,8 +1969,10 @@ class CompareApi(Api):
         return self._multi[0] if self._multi is not None else None
 
     def _devices_notice(self) -> DeviceNotice | None:
-        """ロックの中で呼ぶ。比べたときの入力の文から求めた、複数の機器の知らせ。入力ごとに 1 回だけ作る(ファイルは読み直さない)。
+        """ロックの中で呼ぶ。比べたときの入力の文から求めた、複数の機器の知らせ(ファイルは読み直さない)。
 
+        知らせは前と後の文だけで決まるので、覚えた入力と同じ物か、前と後の文が同じなら、覚えた知らせを使う
+        (比べ直すたびに入力の物は新しくなるが、文は同じことが多い)。比べ終わったときは、ワーカーが先に求めて覚えている(_devices_ahead)。
         保存した結果を開いているときは入力が無いので出さない。
         """
         if self._opened is not None or self._opened_saved is not None:
@@ -1840,10 +1981,22 @@ class CompareApi(Api):
         if inp is None:
             return None
         cached = self._devices_cache
-        if cached is None or cached[0] is not inp:
+        if cached is None or not _same_log_texts(cached[0], inp):
             cached = (inp, device_notice(inp))
-            self._devices_cache = cached
+        self._devices_cache = (inp, cached[1])  # 次からは同じ物で当たる
         return cached[1]
+
+    def _devices_ahead(self, inp: ScreenInput) -> tuple[ScreenInput, DeviceNotice | None]:
+        """ロックの外(比較のワーカーのスレッド)で呼ぶ。比べ終わった入力 inp の、複数の機器の知らせ。_on_done に渡して覚えさせる。
+
+        画面が比べた後に呼ぶ state() のロックの中で、大きなログの機器を探さないため。覚えた入力と文が同じなら、覚えた知らせを使う。
+        入力と知らせは凍った値なので、ロックの外で読んでよい(覚えた物を読むときだけロックを取る)。
+        """
+        with self._lock:
+            cached = self._devices_cache
+        if cached is not None and _same_log_texts(cached[0], inp):
+            return inp, cached[1]
+        return inp, device_notice(inp)
 
     def _devices_blocked(self) -> bool:
         """ロックの中で呼ぶ。比較中・送信中・閉じている途中・一括比較が走っている(送信前の確認の待ちを含む)間は真。"""
@@ -1934,6 +2087,26 @@ class CompareApi(Api):
             self._table_filters.reset_same()
             return self._ok()
 
+    def _hide_same_raw(self, form: Any, index: Any) -> dict[str, Any]:
+        with self._lock:
+            self._take(form)
+            if self._table_filters.hide_same_raw(self._outcome, index):
+                self._drop_hidden_shown_row()  # 1 行への質問の後にその行を隠したら、印の列で隠したときと同じ(続けての質問が止まる)
+            return self._ok()
+
+    def _only_same_raw(self, form: Any, index: Any) -> dict[str, Any]:
+        with self._lock:
+            self._take(form)
+            if self._table_filters.only_same_raw(self._outcome, index):
+                self._drop_hidden_shown_row()
+            return self._ok()
+
+    def _show_all_same_raw(self, form: Any) -> dict[str, Any]:
+        with self._lock:
+            self._take(form)
+            self._table_filters.reset_raw_same()
+            return self._ok()
+
     # --- 構造化比較のタブの「一覧と詳細」(値と処理は structured_list_view.StructuredListView。REQ-409) ---
 
     def _set_structured_view(self, form: Any, mode: Any) -> dict[str, Any]:
@@ -1947,10 +2120,10 @@ class CompareApi(Api):
                 self._remembered_structured_view = self._list_view.mode
             return self._ok()
 
-    def _filter_structured_list(self, form: Any, ops: Any, attention: Any, category: Any, text: Any) -> dict[str, Any]:
+    def _filter_structured_list(self, form: Any, ops: Any, category: Any, text: Any) -> dict[str, Any]:
         with self._lock:
             self._take(form)
-            if self._list_view.set_filters(self._outcome, ops, attention, category, text):
+            if self._list_view.set_filters(self._outcome, ops, category, text):
                 self._sync_shown_category()
             return self._ok()
 
@@ -1982,7 +2155,7 @@ class CompareApi(Api):
     def _drop_hidden_shown_row(self) -> None:
         """ロックの中で呼ぶ。印の列・文字の絞り込みで、1 行だけを聞く対象の行(_shown_row)が隠れたら、選んでいない状態にする。"""
         view = self._outcome
-        if self._shown_row is None or view is None or not self._table_filters.raw_filtering():
+        if self._shown_row is None or view is None or not self._table_filters.raw_hiding():
             return
         hidden = set(self._table_filters.raw_hidden_rows(view))
         for k, row in enumerate(view.raw_rows):
@@ -2061,13 +2234,20 @@ class CompareApi(Api):
         if self._opened_saved is not None:
             return True
         target = self._current_target()
-        return target is not None and target == self._answer_target and self._shown_row == self._answer_row
+        if target is None:
+            return False
+        # 会話に入れた対象(最初の答えの対象と、足した差分の対象)のどれかと同じ表示なら、差分を足さずに続けて質問する(REQ-434 §6。同じかどうかだけで決める)
+        shown = (target, self._shown_row)
+        return shown == (self._answer_target, self._answer_row) or shown in self._added_targets
 
     def _follow_up_turns(self, first: LlmAnalysis) -> list[tuple[str, str]]:
-        """送る文に入れるやり取り。最初の答えから始まり、答えと質問が交互に並び、答えで終わる。"""
+        """送る文に入れるやり取り。最初の答えから始まり、答えと質問が交互に並び、答えで終わる(足した差分は質問の直前に入る。REQ-434)。"""
         assert first.answer is not None
         turns = [(ANSWER, first.answer)]
-        for question, answer in self._turns:
+        for index, (question, answer) in enumerate(self._turns):
+            added = self._added.get(index)
+            if added is not None:
+                turns.append((ADDED, added.section()))
             turns += [(QUESTION, question), (ANSWER, answer)]
         return turns
 
@@ -2092,6 +2272,9 @@ class CompareApi(Api):
             self._turns = []
             self._follow_up_epoch += 1
             self._follow_up_revision += 1
+        self._added = {}  # 足した差分・作り直しの記録・会話に入れた対象もやり取りと同じときに消す(REQ-434)
+        self._continuations = []
+        self._added_targets = set()
         self._first_request = None  # 最初の依頼の文もやり取りと同じときに消す(ADR-0179 決定1)
         self._follow_up_files_sent = False  # ファイルのままの添付を渡した印もやり取りと同じときに消す(REQ-423)
         self._attachments.end_conversation()  # 最初の文に入った文字の添付・確認で見せたファイルも同じときに消す(REQ-412。一覧は残す)
@@ -2499,6 +2682,8 @@ class CompareApi(Api):
             # 状態の行の文(状態の行が別の文に替わっていれば null)。窓の JS が 1 秒ごとに経過を描き直す
             "progress": progress,
             "result_revision": self._result_revision,
+            # 表の中身の番号(result() の rows_revision と同じ値。ADR-0289)。画面は、AI の答えだけが変わったかどうかの見分けに使う
+            "rows_revision": self._rows_revision,
             "preview": preview,
             "notice": self._notice_for(pane, detached),
             # 追加の質問(ADR-0081)。最後の結果の AI 解析が送って答えが届いたものでなければ null
@@ -2548,8 +2733,11 @@ class CompareApi(Api):
             # 構造化比較の表で隠している同じ変更(REQ-389 §3・§4)。隠していなければ null。
             # {rows_revision, hidden(隠す行の番号), only(だけ表示か), text(表の上の文)}。ui-state.json・設定・保存には入れない
             "same_changes": self._table_filters.same_view(self._outcome, self._rows_revision),
+            # 単純比較の表で隠している同じ変更(REQ-443 §4)。隠していなければ null。{rows_revision, only(だけ表示か), text(表の上の文)}。
+            # 隠す行の番号は column_filters.raw.hidden に入る(印の列 ∪ 文字 ∪ 同じ変更)。ui-state.json・設定・保存には入れない
+            "raw_same_changes": self._table_filters.raw_same_view(self._outcome, self._rows_revision),
             # 構造化比較のタブの「一覧と詳細」の見せ方と絞り込み・隠す件の番号(REQ-409 §2・§3。件・組・チップは result の structured_list)。
-            # {rows_revision, mode, ops, attention, category, text, filtering, hidden, only, count_text}。ui-state.json に書くのは mode だけ
+            # {rows_revision, mode, ops, category, text, filtering, hidden, only, count_text}。ui-state.json に書くのは mode だけ
             "structured_list": self._list_view.view_state(
                 self._outcome,
                 self._rows_revision,
@@ -2732,7 +2920,6 @@ class CompareApi(Api):
         return {
             "checked": self._send_masked,
             "enabled": not self._closing and not self._busy(),
-            "note": None if self._send_masked else COMPARE_SEND_UNMASKED_NOTE,
         }
 
     def _full_text_view(self) -> dict[str, Any]:
@@ -2742,7 +2929,6 @@ class CompareApi(Api):
         return {
             "checked": self._full_text,
             "enabled": enabled,
-            "note": COMPARE_FULL_TEXT_NOTE if self._full_text else None,
             "reason": reason,
             "target": target,
             "target_note": COMPARE_FULL_TEXT_PAIR(target) if target is not None else None,
@@ -2830,23 +3016,35 @@ class CompareApi(Api):
             # まとめて比べた結果のときだけ。送る組の数と、1つもチェックしていないときの押せない理由(REQ-265 §3・§4)
             "send_pairs": self._send_pairs_text(),
             "send_reason": COMPARE_AI_NO_PAIRS if self._send_none_checked() else None,
-            # ボタンの名前3つ(REQ-312 §4.1。画面は欄が空なら send_label、文字があり can_follow_up なら ask_label、
-            # そうでなければ shown_label にする。判断に要る真偽は Python が作る。ADR-0074 決定3)
-            "ask_label": COMPARE_AI_ASK_FOLLOW_UP,
-            "shown_label": COMPARE_AI_ASK_SHOWN,
-            # pane の窓のキャラクターがオンなら「AI（Mirarin）の定型の質問を入れる」(REQ-410。ADR-0181 決定2。設定は描いたときに読み、設定の窓で保存したら読み直す。ADR-0245 決定2)
-            "send_label": COMPARE_AI_INSERT_PROMPT_CHARACTER if self._character_for(pane) else COMPARE_AI_INSERT_PROMPT,
-            # 表示中の差分に質問を押せるか・押せない理由・今の対象の文と、答えの対象が違うときの注意(REQ-312 §4.1)。
+            # 送るボタン 1 つ(REQ-434 §3 / ADR-0285 決定2)。文字は 2 通りだけで、場面ごとに送る前の確認が出るか(confirms)で選ぶ。
+            # 場面は画面が欄の文字と view の真偽(can_send_llm・can_follow_up・can_ask_shown)から決める(ADR-0074 決定3)。
+            # send は欄が空で答えが無いときの解析、prompt は {{diff}} を含む文、shown は表示中の差分への質問、ask は続けての質問
+            "button": {"confirm": COMPARE_AI_BUTTON_CONFIRM, "send": COMPARE_AI_BUTTON_SEND},
+            "confirms": {"send": True, "prompt": True, "shown": True, "ask": self._ask_confirms()},
+            "key_hints": {
+                "confirm": compare_ai_key_hint(COMPARE_AI_BUTTON_CONFIRM),
+                "send": compare_ai_key_hint(COMPARE_AI_BUTTON_SEND),
+            },
+            # 会話があって欄が空のときの押せない理由と、空のときの薄い文字(答えが無いときは使うプロンプトの名前を出す。REQ-434 §2.3)
+            "blank_reason": COMPARE_AI_BLANK_REASON,
+            "placeholder": (
+                COMPARE_AI_PLACEHOLDER_FOLLOW_UP
+                if self._first_answer() is not None
+                else compare_ai_placeholder_empty(prompts.names[prompts.active] if prompts.names else "-")
+            ),
+            # 表示中の差分に質問を押せるか・押せない理由・今の対象の文(REQ-312 §4.1)。
             # shown は画面が最後に知らせた {tab, category}(画面は今のタブと比べ、違うときだけ shown_changed を呼ぶ)
             "can_ask_shown": shown.ok,
             "shown_reason": shown.reason,
             "can_follow_up": self._can_ask() and self._follow_up_target_ok(),
             "target": shown.text,
-            "target_note": COMPARE_AI_ASK_TARGET_NOTE
-            if self._opened_saved is None
-            and self._first_answer() is not None
-            and (self._current_target() != self._answer_target or self._shown_row != self._answer_row)
-            else None,
+            # 「質問の対象」と太字の名前(REQ-434 §2)。右クリックで選んだ行があれば、行の印(題・− と + の行)と × の名前
+            "target_label": COMPARE_AI_TARGET_LABEL,
+            "target_name": shown.text.removeprefix(COMPARE_AI_TARGET_PREFIX) if shown.text is not None else None,
+            "target_row": self._target_row_view(shown),
+            # 印: いつもと違う送り方のときだけ(全文も送る・マスキングなし)。帯は 1 本にまとめる(REQ-434 §4)
+            "marks": {"full_text": self._full_text and self._full_text_state()[0], "unmasked": not self._send_masked},
+            "band": self._send_band(),
             "shown": {"tab": self._shown[0], "category": self._shown[1]},
             # 単純比較の 1 行だけを聞く合図(REQ-366 §6)。seq は行を覚えるたびに進む番号、text は入力欄に入れる決まった質問。
             # 画面は seq が変わったときだけ欄に入れ、欄に移る(最初に見た seq では入れない)。送るのは利用者が送ったときだけ
@@ -2859,6 +3057,60 @@ class CompareApi(Api):
             # 添付の一覧と「添付…」(REQ-412 / ADR-0276 決定1・3)。各件に、今の AI プロファイルの送り先に送れるかの状態の文を入れる
             "attachments": self._attachments_view(busy),
         }
+
+    def _ask_confirms(self) -> bool:
+        """ロックの中で呼ぶ。続けての質問を押したとき、送る前の確認が出るか(送るボタンの文字を決める。REQ-434 §3)。
+
+        _ask_follow_up と同じ判定を、送らずに求める: まだ確かめていない全文を足すとき(「差分＋全文を送る」がオンで押せて、最初の送信で全文を送っておらず、
+        この組の全文をまだ確認で見せていない)、または確認でまだ見せていないファイルのままの添付を渡すとき。
+        送り先が変わったときの「はい・いいえ」と保存の語の確かめは、送る前の確認に数えない。添付を渡せる送り先かは、キーを読まずに使用中のプロファイルの形から決める。
+        """
+        if self._first_answer() is None:
+            return False
+        if (
+            self._full_text
+            and self._full_text_state()[0]
+            and not self._first_full_text.get(self._pair)
+            and self._pair not in self._full_text_confirmed
+        ):
+            return True
+        if len(self._attachments) == 0:
+            return False
+        target = active_api_format(**self._profile_where())
+        selected = follow_up_attachments(
+            self._attachments.items(),
+            target,
+            accepts_files=target is not None,
+            first_texts=self._attachments.first_texts,
+            confirmed=self._attachments.shown,
+            pick_from=self._follow_up_pick(None, None),  # 質問の文は持たない。差分の材料だけで選んだ結果で見る(REQ-438)
+        )
+        return selected.needs_confirm
+
+    def _send_band(self) -> str | None:
+        """ロックの中で呼ぶ。送信設定を閉じていても出す帯 1 本の文(REQ-434 §4)。マスキングありで添付なしは None。"""
+        attached = len(self._attachments) > 0
+        if not self._send_masked:
+            return COMPARE_AI_BAND_UNMASKED_ATTACH if attached else COMPARE_AI_BAND_UNMASKED
+        return COMPARE_AI_BAND_ATTACH if attached else None
+
+    def _target_row_view(self, shown: _ShownInfo) -> dict[str, Any] | None:
+        """ロックの中で呼ぶ。右クリックで選んだ 1 行の印(題と、− と + の行。REQ-434 §6.8)。無ければ None。
+
+        行は表を描くのと同じ単純比較の行の値(画面に出ている形。送る前の形でなく)から取る。
+        """
+        row, view = self._shown_row, self._outcome
+        if row is None or view is None or self._opened_saved is not None:
+            return None
+        for item in view.raw_rows:
+            if (item.before_no, item.after_no) == row:
+                lines = []
+                if item.before_no is not None:
+                    lines.append({"op": "-", "no": item.before_no, "text": item.before_text})
+                if item.after_no is not None:
+                    lines.append({"op": "+", "no": item.after_no, "text": item.after_text})
+                return {"title": compare_ai_row_title(row), "lines": lines, "clear": COMPARE_AI_ROW_CLEAR}
+        return None
 
     def _attachments_view(self, busy: bool) -> dict[str, Any]:
         """ロックの中で呼ぶ。AI の面の添付の一覧(AttachmentList.view)。
@@ -2897,15 +3149,20 @@ class CompareApi(Api):
         if self._first_answer() is None:
             return None
         turns: list[dict[str, Any]] = []
-        for question, answer in self._turns:
+        for index, (question, answer) in enumerate(self._turns):
+            added = self._added.get(index)
+            if added is not None:
+                # 会話に足した差分の吹き出し(REQ-434 §6.6)。題と送った形の差分。質問の吹き出しの前に並ぶ。round は往復の番号(最初の依頼と答えが 0)
+                turns.append({"kind": "added", "label": COMPARE_AI_ADDED_LABEL, "title": added.title, "text": added.body, "round": index + 1})
             # 回答だけ読み取ったブロック(blocks)とコピーの文(copy。<red> を外す)を添える。質問の文は今のまま文字で出す(REQ-204 §3)
             turns += [
-                {"label": FOLLOW_UP_QUESTION_LABEL, "text": question},
+                {"label": FOLLOW_UP_QUESTION_LABEL, "text": question, "round": index + 1},
                 {
                     "label": FOLLOW_UP_ANSWER_LABEL,
                     "text": answer,
                     "blocks": answer_blocks(answer),
                     "copy": answer_copy_text(answer),
+                    "round": index + 1,
                 },
             ]
         return {
@@ -2915,7 +3172,22 @@ class CompareApi(Api):
             "note": follow_up_limit(MAX_TURNS) if len(self._turns) >= MAX_TURNS else None,
             "revision": self._follow_up_revision,
             "first_request": self._first_request,
+            # 前のやり取りのたたみ(REQ-434 §5。見せ方だけ。送るやり取りと保存は変えない)
+            "fold": self._fold_view(),
         }
+
+    def _fold_view(self) -> dict[str, Any] | None:
+        """ロックの中で呼ぶ。会話が 3 往復を超えたら、新しい 2 往復を残して古い分をたたむ(往復は最初の依頼と答えで 1、続けての質問と答えで 1 ずつ)。
+
+        返すのは {hidden: たたむ往復の数(往復 0 から数える), label: 「前のやり取り N 件 · 〈最初の質問の頭 30 字〉」}。たたまないときは None。
+        頭の文字は最初の依頼の文(無ければ最初の続けての質問)の先頭 30 字。
+        """
+        rounds = 1 + len(self._turns)
+        if rounds <= FOLD_AFTER_ROUNDS:
+            return None
+        hidden = rounds - FOLD_KEEP_ROUNDS
+        head_source = self._first_request if self._first_request else (self._turns[0][0] if self._turns else "")
+        return {"hidden": hidden, "label": compare_ai_fold(hidden, " ".join(head_source.split())[:FOLD_HEAD_CHARS])}
 
     def _auto_send_band(self) -> str | None:
         """自動送信の帯の文。描くたびに設定を読む(設定の窓で変えた後に合わせる)。オフなら None。"""
@@ -3613,6 +3885,17 @@ class CompareApi(Api):
             self._attachments.remove(attachment_id)
             return self._ok()
 
+    def _set_attachment_pages(self, form: Any, attachment_id: Any, text: Any) -> dict[str, Any]:
+        """「送るページ」の欄の値を入れる(REQ-438 §5)。欄の値は件を外すまで覚える(窓を閉じたら覚えない)。読めない書き方は状態にすぐ出す。"""
+        with self._lock:
+            self._take(form)
+            if isinstance(attachment_id, bool) or not isinstance(attachment_id, int) or not isinstance(text, str):
+                raise _BadRequest
+            if self._busy() or self._closing:
+                return self._ok()  # 比較中・質問中は変えない(画面は Python の値で描き直す)
+            self._attachments.set_pages(attachment_id, text)
+            return self._ok()
+
     # --- 実行(wx の _on_run と同じ順) ---
 
     def _run(self, form: Any) -> dict[str, Any]:
@@ -3837,9 +4120,9 @@ class CompareApi(Api):
             if isinstance(planned, str):
                 return self._ok(notice=self._notice(planned, COMPARE_LLM_SETTINGS_TITLE))
             plan, settings = planned
-            # 追加の質問と同じ確かめ(秘密の語は設定の語)。長さは ADR-0259 の送る文全体の上限(ひな形の 20,000 字は上で見た)
+            # 空と長さだけの確かめ(ADR-0287)。長さは ADR-0259 の送る文全体の上限(ひな形の 20,000 字は上で見た)
             limit = plan.first.max_prompt_chars
-            refused = check_question(text, normalize_words(plan.first.extra_secret_words), max_chars=limit)
+            refused = check_typed_text(text, max_chars=limit)
             if refused is not None:
                 return self._follow_up_notice(prompt_refused_text(refused, limit))
             started = self._start_analysis_preview(
@@ -3891,7 +4174,7 @@ class CompareApi(Api):
         # 比較はやり直さず、持っている結果から AI の解析の工程だけを行う(REQ-264 §2)
         # 1回目の要求に、送る文の部分の受け取り口を付ける(確認で指示を直せるようにする。REQ-266)。2回目には付けない
         sink = self._pending.new_sink()
-        plan = LlmPlan(first=dataclasses.replace(plan.first, on_prompt_parts=sink), send=plan.send)
+        plan = LlmPlan(first=dataclasses.replace(plan.first, on_prompt_parts=sink, on_attachments=sink.on_attachments), send=plan.send)
         started = self._start(
             inp,
             request,
@@ -3958,22 +4241,33 @@ class CompareApi(Api):
                 self._row_prefill += 1
             return self._ok()
 
-    def _ask_shown(self, form: Any, question: Any) -> dict[str, Any]:
+    def _clear_shown_row(self, form: Any) -> dict[str, Any]:
+        with self._lock:
+            self._take(form)
+            self._shown_row = None  # 1 行だけの対象を外す(表示中の差分全体の質問に戻る。タブ・カテゴリは今のまま)
+            return self._ok()
+
+    def _ask_shown(self, form: Any, question: Any, confirm: Any = None) -> dict[str, Any]:
         started = False
         with self._lock:
             self._take(form)
             if not isinstance(question, str):
                 raise _BadRequest
+            if confirm is not None and (isinstance(confirm, bool) or not isinstance(confirm, int)):
+                raise _BadRequest
             info = self._shown_info()
             if not info.ok:
                 return self._ok()
+            if self._can_ask() and not self._follow_up_target_ok():
+                # 会話があるとき(続けて質問できる状態)は、新しい会話にせず、今の会話に差分を足して続ける(REQ-434 §6)
+                return self._ask_added(question, info, confirm)
             planned = self._llm_plan()
             if isinstance(planned, str):
                 return self._ok(notice=self._notice(planned, COMPARE_LLM_SETTINGS_TITLE))
             plan, settings = planned
-            # 質問の文は追加の質問と同じ確かめを、設定の秘密の語で通す。断ったら送らず、追加の質問の断りと同じ形で知らせる
+            # 質問の文は空と長さだけを確かめる(ADR-0287)。断ったら送らず、追加の質問の断りと同じ形で知らせる
             # (文は属性・知らせ・返す値に入れない。REQ-312 §3.4)
-            refused = check_question(question, normalize_words(plan.first.extra_secret_words))
+            refused = check_typed_text(question)
             if refused is not None:
                 return self._follow_up_notice(follow_up_refused(refused, MAX_QUESTION_CHARS))
             assert info.kind is not None and info.target is not None
@@ -3992,7 +4286,7 @@ class CompareApi(Api):
                 plan = with_unmasked(plan)  # 「秘密語を伏せて送る」を外した(ADR-0270 決定2)
             plan = with_attachments(plan, self._attachments.items())  # 今の添付も確認と送信の両方に入れる(REQ-412)
             sink = self._pending.new_sink()
-            plan = LlmPlan(first=dataclasses.replace(plan.first, on_prompt_parts=sink), send=plan.send)
+            plan = LlmPlan(first=dataclasses.replace(plan.first, on_prompt_parts=sink, on_attachments=sink.on_attachments), send=plan.send)
             shape = (
                 None
                 if info.whole
@@ -4144,6 +4438,11 @@ class CompareApi(Api):
         masked = llm is None or llm.mask_secrets
         # 送る要求に入れた添付のうち、最初の文に入る文字の添付とファイルのまま渡す添付の SHA-256(答えが届いたら会話の値にする。REQ-412)
         sent = _sent_attachments(llm)
+        # 送るときに analyze が知らせる分け方(選んだページだけの PDF を含む。REQ-438)。送った添付の SHA-256 は、これから作る(差分を持つのは analyze だけ)
+        tap: _AttachmentsTap | None = None
+        if llm is not None and llm.attachments and llm.on_attachments is None:
+            tap = _AttachmentsTap()
+            llm = dataclasses.replace(llm, on_attachments=tap)
         compare_runner = (
             runner
             if runner is not None
@@ -4158,6 +4457,9 @@ class CompareApi(Api):
 
         def done(result: Any) -> None:
             outcome, readings = unwrap(result)
+            sent_plan = tap.plan if tap is not None else None
+            # 複数の機器の知らせは、ロックの外(このワーカーのスレッド)で先に求めておく(state() のロックの中で求めないため)
+            devices = self._devices_ahead(inp)
             self._on_done(
                 inp,
                 request,
@@ -4174,7 +4476,9 @@ class CompareApi(Api):
                 retried=retried,
                 readings=readings,
                 masked=masked,
-                sent=sent,
+                sent=_sent_from_plan(sent_plan) if sent_plan is not None else sent,
+                sent_plan=sent_plan,
+                devices=devices,
             )
 
         started: list[CompareWorker] = []  # このワーカー(後始末で、今のワーカーかを見分ける)
@@ -4392,9 +4696,20 @@ class CompareApi(Api):
         readings: Any = NOT_READ,
         masked: bool = True,
         sent: _Sent = ((), ()),
+        sent_plan: AttachmentPlan | None = None,
+        devices: tuple[ScreenInput, DeviceNotice | None] | None = None,
     ) -> None:
+        from driftpilot.core import llm_inputs
         back: tuple[BatchOrigin, CompareRequest, CompareOutcome | MultiCompareOutcome] | None = None
         with self._lock:
+            if devices is not None:
+                # ワーカーが先に求めた複数の機器の知らせ(_devices_ahead)。使うときに今の結果の入力と文が同じかを確かめるので、
+                # 結果を出さない回(閉じた・捨てた)に覚えても、違う知らせは出ない
+                self._devices_cache = devices
+            if sent_plan is not None:
+                self._attachments.record_plan(sent_plan)  # 送った回の、100 ページを超える PDF の件ごとの選んだ結果(一覧の状態の文。REQ-438)
+            elif kind in (RUN_APPROVED, RUN_AUTO_SEND):
+                self._attachments.forget_source()  # 添付なしで送った回。前の比較の差分の行を、続けての質問のページ選びに持ち越さない
             # 流れの考えは途中の答えを消す前に読む(結果に入れるときだけ残す。ADR-0169 決定4)
             thought = self._answer_progress.current_thought()
             self._answer_progress.clear_partial()  # 全部届いた答えは結果に入る(途中の答えは消す)
@@ -4521,7 +4836,7 @@ class CompareApi(Api):
                                 first_request=first_request,
                                 ask=ask,
                                 result=self._last,
-                                attachments=_attachment_split(plan),
+                                attachments=self._shown_split(plan),
                             )
                     elif check and attached is None:
                         # 差分が違うので使わなかった。★ 自動送信がオンでも、この比較の後には送らない(ADR-0170 決定3)
@@ -4532,6 +4847,19 @@ class CompareApi(Api):
         if back is not None:
             self._session.compare_result_back(*back)  # 単一比較の窓には何も出さない(返したかどうかは知らせない)
         self._changed()
+
+    def _shown_split(self, plan: LlmPlan | None) -> AttachmentPlan | None:
+        """ロックの中で、確認を持たせる直前に呼ぶ。確認で見せる、送る添付・送らない添付の分け方(REQ-412・REQ-438)。
+
+        確認を作った回に analyze が知らせた分け方(100 ページを超える PDF は、差分と質問で選んだページだけの PDF になっている)を使う。
+        知らされていないときは、差分を使わない今の分け方(_attachment_split)に戻す。一覧の状態の文(選んだページ)にも反映する。
+        """
+        sink = self._pending.sink
+        held = sink.attachments if sink is not None else None
+        split = held if held is not None else _attachment_split(plan)
+        if split is not None:
+            self._attachments.record_plan(split)
+        return split
 
     def _hold_preview(
         self,
@@ -4597,7 +4925,7 @@ class CompareApi(Api):
             base=base,
             notes=[*self._llm_notes, *([note] if note is not None else [])],
             workdir=workdir,
-            attachments=_attachment_split(plan),  # 確認で見せる、送る添付・送らない添付(approve と同じ分け方。REQ-412)
+            attachments=self._shown_split(plan),  # 確認で見せる、送る添付・送らない添付(analyze が知らせた分け方。REQ-412・REQ-438)
         )
         return True
 
@@ -4789,7 +5117,7 @@ class CompareApi(Api):
                 first_request=first_request,
                 ask=ask,
                 result=self._multi,
-                attachments=_attachment_split(plan),
+                attachments=self._shown_split(plan),
             )
         elif message:
             self._late_notice = self._ai_late_notice(message, BATCH_NOT_SENT_TITLE)
@@ -4893,8 +5221,10 @@ class CompareApi(Api):
     ) -> tuple[dict[str, Any], bool]:
         """ロックの中で呼ぶ。最初の解析の送信前の確認の答え。返すのは (返す値, 始めたか)。
 
-        instructions は直した指示の部分の並び(REQ-266 §3。直していなければ None)。確認に出した指示と同じなら直していないのと同じ。
+        instructions は直せる部分(指示・質問・差分・全文)すべての文の並び(REQ-266 §3・REQ-431 §4。直していなければ None)。
+        確認に出した部分と同じなら直していないのと同じ。
         """
+        from driftpilot.llm_analyzer.masking import normalize_words
         pending = self._pending.take_analysis()  # 答えたら消す(1つのプレビューで送れるのは1回だけ。組の値も一緒に消える)
         if not yes or pending is None or self._busy() or self._closing:
             return self._ok(), False
@@ -4919,10 +5249,10 @@ class CompareApi(Api):
             return reply, False
         assert confirmed is not None and now is not None
         held_parts = pending.parts  # 確認と組の送る文の部分
-        edited_now = instructions is not None and held_parts is not None and instructions != held_parts.instructions
+        edited_now = instructions is not None and held_parts is not None and instructions != held_parts.editables
         if not edited_now and prompt_limit_lowered(confirmed, now, len(llm.payload or "")):
             # 上限が確認のときより下がり、承認した文がその値を超える。送らない(ADR-0259 決定7。上げただけなら承認した文のまま送る)。
-            # 指示を直したときは、直す前の文ではなく直した後の文の長さを _check_edited_instructions が見る
+            # 直したときは、直す前の文ではなく直した後の文の長さを _check_edited_parts が見る
             return self._prompt_limit_changed_reply(BATCH_NOT_SENT_TITLE), False
         words_changed = basis_change(confirmed, now) == "secret_words"
         now_words = normalize_words(now.secret_words)
@@ -4936,9 +5266,9 @@ class CompareApi(Api):
             parts = held_parts
             if parts is None or llm.payload is None:
                 return self._ok(), False  # 直せない確認で指示を渡された。送らない
-            if instructions != parts.instructions:
-                # 直した指示(直していなければ今の道を 1 字も変えずに通る)
-                edited = self._check_edited_instructions(plan, parts, instructions, now_words, confirmed, now)
+            if instructions != parts.editables:
+                # 直した部分(直していなければ今の道を 1 字も変えずに通る)
+                edited = self._check_edited_parts(plan, parts, instructions, now_words, confirmed, now)
                 if isinstance(edited, dict):
                     return edited, False  # 断った(中身は出さない)。確認は答えた時点で消える
                 edit = InstructionEdit(shown=llm.payload, parts=instructions, text=edited)
@@ -4955,6 +5285,9 @@ class CompareApi(Api):
         # 確認を作ったときと同じ並びなら、approve には今の呼び方(添付を渡さない)のまま呼ぶ(添付が無いときの道は 1 字も変えない)
         now_attachments = self._attachments.items()
         held = {} if plan.send is None or now_attachments == tuple(plan.send.attachments) else {"attachments": now_attachments}
+        if pending.attachments is not None:
+            # 確認で見せた送るファイル(選んだページだけの PDF を含む)を承認に入れる(REQ-438。差分を持たない approve では作れない)
+            held["shown_files"] = pending.attachments.files
         approved = dataclasses.replace(
             with_current_premise(
                 approve(plan, llm, **held) if edit is None else approve(plan, llm, edit, **held),
@@ -5026,14 +5359,14 @@ class CompareApi(Api):
         """ロックの中で呼ぶ。秘密の語が変わったとき、最初の解析の送る文を今の語で作り直して確認の文と比べる(REQ-371 §3)。
 
         送ってよければ None。送らないなら知らせを付けた返す値(AI は呼ばない)。
-        打った質問・指示は今の語で確かめ直す(伏せずに送る文なので、作り直しても変わらないが、語が入っていれば送らない)。
+        打った質問・指示は空と長さだけを確かめ直す(秘密語では止めない。ADR-0287)。
         作り直しは承認で使うのと同じ工程(送らない1回目を、持っている結果から。比較はやり直さない)で、確認の文と 1 字でも違えば送らない。
         """
         refused: str | None = None
         if plan.first.question is not None:
-            refused = check_question(plan.first.question, words)
+            refused = check_typed_text(plan.first.question)
         elif plan.first.extra_instruction is not None:
-            refused = check_question(plan.first.extra_instruction, words)
+            refused = check_typed_text(plan.first.extra_instruction)
         if refused is not None:
             return self._follow_up_notice(follow_up_refused(refused, MAX_QUESTION_CHARS))
         try:
@@ -5055,25 +5388,29 @@ class CompareApi(Api):
         """ロックの中で呼ぶ。送る文全体の上限が確認の後に下がり、承認した文が収まらないときの返す値(ADR-0259 決定7)。"""
         return self._ok(notice=self._notice(REREAD_NOT_SENT["prompt_chars"], title))
 
-    def _check_edited_instructions(
+    def _check_edited_parts(
         self,
         plan: LlmPlan,
         parts: PromptParts,
-        instructions: tuple[str, ...],
+        edits: tuple[str, ...],
         words: tuple[str, ...],
         confirmed: SendBasis,
         now: SendBasis,
     ) -> str | dict[str, Any]:
-        """ロックの中で呼ぶ。直した指示を確かめる(REQ-266 §3)。送ってよければ直した後の送る文、送れないなら返す値(知らせ)。
+        """ロックの中で呼ぶ。直した部分を確かめる(REQ-266 §3・REQ-431 §4)。送ってよければ直した後の送る文、送れないなら返す値(知らせ)。
 
-        数が合わない・文字列でないときは何も知らせず送らない。直した後の文が今の設定の上限(now.max_prompt_chars)を超えれば、
-        打った文が長すぎるときと同じ知らせ(上限が確認の後に下がったためなら、決まった文。ADR-0259 決定7)。
-        指示の欄の全体(直した部分だけでなく)を、追加の質問と同じ check_question で設定の秘密の語を使って確かめる。
+        edits は直せる部分(指示・質問・差分・全文)すべての文の並び。数が合わない・文字列でないときは何も知らせず送らない。
+        直した後の文が今の設定の上限(now.max_prompt_chars)を超えれば、打った文が長すぎるときと同じ知らせ
+        (上限が確認の後に下がったためなら、決まった文。ADR-0259 決定7)。
+        指示の部分か質問の部分を直したときだけ、指示と質問の部分(直した部分だけでなく全体)を、追加の質問と同じ
+        check_typed_text(空と長さだけ。ADR-0287)で確かめる。差分・全文だけを直したときは、長さの上限だけを見る。
+        ★ 差分・全文の部分は、マスキングの判定にも check_typed_text にも通さず、打ったまま送る(ADR-0284 決定3。決定者が選んだ)。
         ★ 長さの上限だけは追加の質問の 1 つの上限(4,000 字)ではなく、送る文全体の上限で見る(最初から入っている
         指示文だけで 4,000 字に近く、前提と追加の指示を足すと必ず超えるため。判断の記録 1)。断ったときは理由の種類だけを出す(中身は出さない)。
         """
         try:
-            text = parts.compose(instructions)
+            text = parts.compose(edits)
+            checked = parts.checked_texts(edits)
         except ValueError:
             return self._ok()
         if prompt_limit_lowered(confirmed, now, len(text)):
@@ -5081,9 +5418,12 @@ class CompareApi(Api):
         limit = now.max_prompt_chars
         if prompt_too_long(text, limit):
             return self._follow_up_notice(with_prompt_limit_hint(instruction_too_long(limit)))
-        refused = check_question("\n".join(instructions), words, max_chars=limit)
-        if refused is not None:
-            return self._follow_up_notice(prompt_refused_text(refused, limit))
+        if checked != parts.checked_texts(parts.editables):
+            # 指示か質問の部分を直したときだけ確かめる(差分・全文だけを直したときは、確認に出した指示と質問を確かめ直さない。
+            # 利用者のひな形が `{{diff}}` だけなど、指示の部分が空や、元から check_typed_text に断られる形でも、差分だけは直して送れる)
+            refused = check_typed_text("\n".join(checked), max_chars=limit)
+            if refused is not None:
+                return self._follow_up_notice(prompt_refused_text(refused, limit))
         return text
 
     def _answer_follow_up_preview(self, yes: bool) -> tuple[dict[str, Any], bool]:
@@ -5113,23 +5453,36 @@ class CompareApi(Api):
         if basis_change(confirmed, now) == "secret_words":
             # 今の秘密の語で、送る文を追加の質問と同じ道で作り直す。1 字でも違えば送らない
             # 作り直しは、確認の文と同じになるかを見るだけ(上限では断らない)。長さは上の prompt_limit_lowered が見る
-            rebuilt_words = self._check_rebuilt_follow_up(prompt, question, now.secret_words, MAX_MAX_PROMPT_CHARS)
+            # 選んだページだけの PDF の対応の 1 行は、確認で見せたファイルのもの(REQ-438)
+            note = _pages_note(pending.files)
+            if pending.added is not None:
+                rebuilt_words = self._check_rebuilt_added(prompt, question, now.secret_words, pending.added, note)
+            else:
+                rebuilt_words = self._check_rebuilt_follow_up(prompt, question, now.secret_words, MAX_MAX_PROMPT_CHARS, note)
             if isinstance(rebuilt_words, dict):
                 return rebuilt_words, False
             words = rebuilt_words
         # 今の添付の並びから、確認のときと同じ送り先で選び直す。渡すファイルの SHA-256 の並びが確認で見せた並びと 1 つでも違えば送らない
         # (確認の後に添付を足す・外す・中身を変えた。REQ-412 / ADR-0276 決定5)
-        selected = self._follow_up_files(pending.target, client)
+        # (100 ページを超える PDF は、確認のときと同じ差分の材料と質問で選び直す。REQ-438)
+        added_body = pending.added.turn.body if pending.added is not None else None
+        added_picks = pending.added.picks if pending.added is not None else ()
+        selected = self._follow_up_files(pending.target, client, self._follow_up_pick(added_body, question, added_picks))
         if attachment_digests(selected.files) != pending.shown:
             return self._follow_up_notice(FOLLOW_UP_ATTACH_CHANGED), False
-        if not self._send_follow_up(client, prompt, question, last, words, selected.files):
+        if not self._send_follow_up(client, prompt, question, last, words, selected.files, pending.added):
             return self._ok(), False  # 一括比較が走っている
         if pending.full_text:
             self._full_text_confirmed.add(pair)  # 全文を確かめたときだけ(添付だけが理由の確認では、全文は確かめていない)
         return self._ok(), True
 
     def _check_rebuilt_follow_up(
-        self, prompt: str, question: str, secret_words: tuple[str, ...], max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS
+        self,
+        prompt: str,
+        question: str,
+        secret_words: tuple[str, ...],
+        max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
+        pages_note: str | None = None,
     ) -> tuple[str, ...] | dict[str, Any]:
         """ロックの中で呼ぶ。秘密の語が変わったとき、追加の質問で全文を送る文を今の語で作り直して確認の文と比べる(REQ-371 §3)。
 
@@ -5137,20 +5490,21 @@ class CompareApi(Api):
         送らないなら知らせを付けた返す値。作り直しは _ask_follow_up と同じ順(質問の確かめ → 全文の節 → 文を組む)で、
         確認の文と 1 字でも違えば送らない(作った全文の節は _after_sections に入れない)。
         """
+        from driftpilot.llm_analyzer.masking import normalize_words
         refused_reply = self._follow_up_notice(REREAD_NOT_SENT["secret_words"])
         first = self._first_answer()
         if first is None or first.payload is None:
             return refused_reply
         try:
             words = normalize_words([*(first.secret_words or ()), *secret_words])
-            refused = check_question(question, words)
+            refused = check_typed_text(question)
             if refused is not None:
                 return self._follow_up_notice(follow_up_refused(refused, MAX_QUESTION_CHARS))
-            built = self._rebuild_after_text(first, secret_words, max_prompt_chars)
+            built = self._build_full_section(first, secret_words, max_prompt_chars)
             if not isinstance(built, AfterText):
                 return refused_reply
             base = with_after_text(first.payload, built)
-            rebuilt = build_follow_up(base, self._follow_up_turns(first), question, full_text=True)
+            rebuilt = build_follow_up(base, self._follow_up_turns(first), question, full_text=True, pages_note=pages_note)
             same = rebuilt == prompt
         except Exception:  # noqa: BLE001 - 作り直せないときも、送らない(文面は出さない)
             return refused_reply
@@ -5605,6 +5959,7 @@ class CompareApi(Api):
         return self._ok(notice=self._notice(body, COMPARE_FOLLOW_UP_NOTICE_TITLE))
 
     def _ask_follow_up(self, form: Any, question: Any, confirm: Any) -> dict[str, Any]:
+        from driftpilot.llm_analyzer.masking import normalize_words
         with self._lock:
             self._take(form)
             if not isinstance(question, str):
@@ -5626,9 +5981,15 @@ class CompareApi(Api):
             assert first is not None and first.payload is not None and self._result_key() is not None
             # 秘密の語は、最初に送ったときの語と今の設定の語の両方(比較のときと同じ判定。ADR-0081 決定4)
             words = normalize_words([*(first.secret_words or ()), *plan.send.extra_secret_words])
-            refused = check_question(question, words)
+            refused = check_typed_text(question)
             if refused is not None:
                 return self._follow_up_notice(follow_up_refused(refused, MAX_QUESTION_CHARS))
+            # 渡すファイルと送らない添付を選ぶ(会話の間は同じ添付を毎回渡し、外したら次から渡さない。REQ-412 / ADR-0276 決定4)。
+            # 100 ページを超える PDF は、最初に送った差分の行と今の質問で選び直し、対応の 1 行を送る文に足す(REQ-438 / ADR-0288 決定4)
+            client, last = plan.send.client, self._result_key()
+            target = plan.send.attachment_target
+            selected = self._follow_up_files(target, client, self._follow_up_pick(None, question))
+            pages_note = _pages_note(selected.files)
             confirmed = True
             if self._full_text and self._full_text_state()[0]:
                 # 「差分＋全文を送る」(ADR-0158 決定6・7)。最初の解析で全文を送っていれば、その文にもう入っている(足さない)
@@ -5636,21 +5997,18 @@ class CompareApi(Api):
                 if self._first_full_text.get(pair):
                     base = first.payload
                 else:
-                    section = self._after_sections.get(pair)
-                    if section is None:
-                        limit = plan.send.max_prompt_chars  # 質問のたびに読んだ設定の値(ADR-0259 決定3)
-                        built = self._rebuild_after_text(first, plan.send.extra_secret_words, limit)
-                        if built == REBUILD_MISMATCH:
-                            return self._follow_up_notice(COMPARE_FULL_TEXT_MISMATCH)
-                        if built == REBUILD_TOO_LONG:
-                            return self._follow_up_notice(with_prompt_limit_hint(full_text_too_long(full_text_limit(limit))))
-                        assert isinstance(built, AfterText)
-                        section = self._after_sections[pair] = built
+                    limit = plan.send.max_prompt_chars  # 質問のたびに読んだ設定の値(ADR-0259 決定3)
+                    section = self._full_section(first, plan.send.extra_secret_words, limit)
+                    if section == REBUILD_MISMATCH:
+                        return self._follow_up_notice(COMPARE_FULL_TEXT_MISMATCH)
+                    if section == REBUILD_TOO_LONG:
+                        return self._follow_up_notice(with_prompt_limit_hint(full_text_too_long(full_text_limit(limit))))
+                    assert isinstance(section, AfterText)
                     base = with_after_text(first.payload, section)  # 全文の節は最初に送った文の直後
                     confirmed = pair in self._full_text_confirmed
-                prompt = build_follow_up(base, self._follow_up_turns(first), question, full_text=True)
+                prompt = build_follow_up(base, self._follow_up_turns(first), question, full_text=True, pages_note=pages_note)
             else:
-                prompt = build_follow_up(first.payload, self._follow_up_turns(first), question)
+                prompt = build_follow_up(first.payload, self._follow_up_turns(first), question, pages_note=pages_note)
             if prompt_too_long(prompt, plan.send.max_prompt_chars):
                 # 古いやり取りは落とさない
                 return self._follow_up_notice(with_prompt_limit_hint(follow_up_too_long(plan.send.max_prompt_chars)))
@@ -5662,10 +6020,6 @@ class CompareApi(Api):
             asking_confirm = self._destination_check(destination_of(settings), confirm)
             if asking_confirm is not None:
                 return self._ok(confirm=asking_confirm)  # 送り先が変わった。「はい」で呼び直すまで送らない
-            client, last = plan.send.client, self._result_key()
-            # 渡すファイルと送らない添付を選ぶ(会話の間は同じ添付を毎回渡し、外したら次から渡さない。REQ-412 / ADR-0276 決定4)
-            target = plan.send.attachment_target
-            selected = self._follow_up_files(target, client)
             if not confirmed or selected.needs_confirm:
                 # まだ確かめていない全文・まだ確認で見せていない添付は送らずに、送信前の確認を出す(ADR-0081 決定3 の例外。ADR-0158 決定6)。
                 # 質問の文は確認を待っている間だけ持つ。添付だけが理由のときは、全文の帯を出さない
@@ -5691,19 +6045,43 @@ class CompareApi(Api):
         self._session.gate_changed(self)
         return result
 
-    def _follow_up_files(self, target: str | None, client: LLMClient) -> FollowUpAttachments:
+    def _follow_up_pick(
+        self, added_body: str | None, question: str | None, added_lines: tuple[str, ...] = ()
+    ) -> PickSource | None:
+        """ロックの中で呼ぶ。続けての質問で、100 ページを超える PDF のページを選び直す材料(ADR-0288 決定4。REQ-438)。
+
+        差分の行は、表示中の差分への質問なら足した差分(added_body の変わった行と、同じ範囲の単純比較の行 added_lines)、
+        そうでなければ最初に送った差分の行。質問は今の質問。
+        添付が無いときは None。
+        """
+        if len(self._attachments) == 0:
+            return None
+        if added_body is not None:
+            lines = (*added_lines, *pick_body_lines(added_body))
+        else:
+            first = self._attachments.first_source
+            lines = first.diff_lines if first is not None else ()
+        return PickSource(lines, question)
+
+    def _follow_up_files(
+        self, target: str | None, client: LLMClient, pick_from: PickSource | None = None
+    ) -> FollowUpAttachments:
         """ロックの中で呼ぶ。続けての質問で渡すファイルと送らない添付を、今の添付の並びから選ぶ(REQ-411 の follow_up_attachments)。
 
         最初の文に入った文字の添付は何もしない(送る文に入ったまま)。入っていない文字の添付は送る文に足さず、「次の新しい質問から送ります」で返す。
         確認で見せていないファイルがあれば needs_confirm が真(送る前の確認を出す)。
         """
-        return follow_up_attachments(
+        selected = follow_up_attachments(
             self._attachments.items(),
             target,
             accepts_files=accepts_files(client),
             first_texts=self._attachments.first_texts,
             confirmed=self._attachments.shown,
+            pick_from=pick_from,
         )
+        if pick_from is not None:
+            self._attachments.record_selection(selected.files, selected.refused)  # 続けての質問で選んだ結果も一覧の状態に入れる(確認と食い違わない。REQ-438)
+        return selected
 
     def _send_follow_up(
         self,
@@ -5713,8 +6091,11 @@ class CompareApi(Api):
         last: object,
         words: tuple[str, ...] = (),
         files: tuple[Attachment, ...] = (),
+        added: _AddedPending | None = None,
     ) -> bool:
         """ロックの中で呼ぶ。門を取れたら、質問を送るスレッドを始めて True。送る文と質問はスレッドの関数のローカル変数だけ。
+
+        added は会話に足す差分(REQ-434)。答えが届いたとき、その質問の直前に足した差分として会話に入れる。
 
         words は質問を確かめた秘密の語(API が返したエラーの文をもう一度掃除するのに使う。ADR-0168 決定3)。
         files は毎回ファイルのまま渡す添付(REQ-412。あれば ask_with_attachments で送る。確認で見せたファイルとして覚える)。
@@ -5727,7 +6108,7 @@ class CompareApi(Api):
         stream = self._new_stream(TARGET_FOLLOW_UP)
 
         def run(asking: _Asking) -> None:
-            self._ask_in_thread(asking, client, prompt, question, last, stream, words, files)
+            self._ask_in_thread(asking, client, prompt, question, last, stream, words, files, added)
 
         self._attachments.add_shown(attachment_digests(files))  # 見せたファイルとして覚える(同じやり取りの間は見せ直さない)
         if files:
@@ -5755,6 +6136,7 @@ class CompareApi(Api):
         作り直す。まとめて比べたときは、答えを入れた組(_llm_holder)が選んでいる組と同じときだけ、その組 1 つで作り直す
         (その組への最初の送信は、その組だけの差分で行ったため)。形が分からないとき(覚えた値が無いなど)は REBUILD_MISMATCH。
         """
+        from driftpilot.core import llm_inputs
         shape = self._answer_shape
         if shape is not None and self._multi is not None and self._last is None:
             holder = self._llm_holder
@@ -5800,6 +6182,318 @@ class CompareApi(Api):
             mask_secrets=self._first_masked,
             shape=shape,
         )
+
+    # --- 会話に足した差分(REQ-434 / ADR-0285 決定6・7) ---
+
+    def _replay_args(self, first: LlmAnalysis) -> tuple[SingleFirst | None, WholeFirst | None, bool] | None:
+        """ロックの中で呼ぶ。最初の送信を同じ入力・同じ順に作り直す入力(_rebuild_after_text と同じ 3 つの形)と、最初の送信で全文を送ったか。
+
+        最初の送信が表示中の差分への質問のまとめての比較は、答えを入れた組(_llm_holder)1 つで作り直す。形が分からなければ None。
+        """
+        from driftpilot.core import llm_inputs
+        shape = self._answer_shape
+        if shape is not None and self._multi is not None and self._last is None:
+            holder = self._llm_holder
+            if holder is None or not 0 <= holder[0] < len(self._multi[2].pairs):
+                return None
+            pair = self._multi[2].pairs[holder[0]]
+            inputs = llm_inputs(pair.request, pair.outcome)
+            return SingleFirst(pair.outcome.structured, pair.outcome.raw, pair.outcome.show, inputs, shape), None, False
+        if self._last is not None:
+            _inp, request, outcome = self._last
+            single = SingleFirst(outcome.structured, outcome.raw, outcome.show, llm_inputs(request, outcome), shape)
+            return single, None, bool(self._first_full_text.get(self._pair))
+        if self._multi is None:
+            return None
+        _positions, sections, unchanged = whole_sections(self._multi[2], self._multi[2].llm_chosen)
+        return None, WholeFirst(sections, unchanged), False
+
+    def _full_maker(self, pair: int) -> Callable[[Masker], AfterText] | None:
+        """ロックの中で呼ぶ。組 pair の変更後の全文を、与えられた Masker で作る関数(作り直しの記録に入れる)。作れなければ None。"""
+        from driftpilot.core import llm_inputs
+
+        def of(inputs: Any, structured: Any, show: Any) -> Callable[[Masker], AfterText] | None:
+            if inputs is None:
+                return None
+            show_command = inputs.show_command if structured is None and (show is None or show.method != "structured") else None
+            return lambda masker: build_after_text(
+                before_lines=inputs.before_lines,
+                after_lines=inputs.after_lines,
+                before_source=inputs.before_source,
+                after_source=inputs.after_source,
+                show_command=show_command,
+                masker=masker,
+            )
+
+        if self._answer_shape is not None and self._multi is not None and self._last is None:
+            holder = self._llm_holder
+            if holder is None or holder[0] != pair or not 0 <= holder[0] < len(self._multi[2].pairs):
+                return None
+            held = self._multi[2].pairs[holder[0]]
+            return of(llm_inputs(held.request, held.outcome), held.outcome.structured, held.outcome.show)
+        if self._last is not None:
+            _inp, request, outcome = self._last
+            return of(llm_inputs(request, outcome), outcome.structured, outcome.show)
+        if self._multi is None:
+            return None
+        positions, sections, _unchanged = whole_sections(self._multi[2], self._multi[2].llm_chosen)
+        if pair not in positions:
+            return None
+        section = sections[positions.index(pair)]
+        show_command = (
+            section.show_command if section.structured is None and (section.show is None or section.show.method != "structured") else None
+        )
+        return lambda masker: build_after_text(
+            before_lines=section.before_lines,
+            after_lines=section.after_lines,
+            before_source=section.before_source,
+            after_source=section.after_source,
+            show_command=show_command,
+            masker=masker,
+        )
+
+    def _build_full_section(self, first: LlmAnalysis, extra_words: tuple[str, ...], limit: int) -> AfterText | str:
+        """ロックの中で呼ぶ。選んでいる組の変更後の全文を作り直す(覚えている値は使わず、入れもしない)。
+
+        会話に足した差分が無ければ今の _rebuild_after_text のまま(REQ-432 の道。1 字も変えない)。足した差分があれば、記録の順に
+        作り直した Masker の続きで作る(同じ値は会話の中でずっと同じ <secret:N>。REQ-434 §6.4)。
+        """
+        if not any(c.kind == ADDED for c in self._continuations):
+            return self._rebuild_after_text(first, extra_words, limit)
+        replay = self._replay_args(first)
+        make = self._full_maker(self._pair)
+        if replay is None or make is None:
+            return REBUILD_MISMATCH
+        single, whole, first_full = replay
+        masker = replay_masker(
+            first=first,
+            extra_words=extra_words,
+            mask_secrets=self._first_masked,
+            single=single,
+            whole=whole,
+            first_full_text=first_full,
+            continuations=tuple(self._continuations),
+        )
+        if masker is None:
+            return REBUILD_MISMATCH
+        try:
+            built = make(masker)
+        except Exception:  # noqa: BLE001 - 作れないときは送らない
+            return REBUILD_MISMATCH
+        return REBUILD_TOO_LONG if len(built.body) > full_text_limit(limit) else built
+
+    def _full_section(self, first: LlmAnalysis, extra_words: tuple[str, ...], limit: int) -> AfterText | str:
+        """ロックの中で呼ぶ。選んでいる組の全文の節。作っていればそれを使い、無ければ作って覚える(_after_sections と作り直しの記録)。"""
+        pair = self._pair
+        section = self._after_sections.get(pair)
+        if section is not None:
+            return section
+        built = self._build_full_section(first, extra_words, limit)
+        if isinstance(built, AfterText):
+            self._after_sections[pair] = built
+            make = self._full_maker(pair)
+            if make is not None:
+                self._continuations.append(Continuation("full", built, make))
+        return built
+
+    def _added_input(self, info: _ShownInfo) -> AddedInput | None:
+        """ロックの中で呼ぶ。表示中の差分(_shown_info が決めた範囲)から、足す差分の入力を作る。作れなければ None。"""
+        from driftpilot.core import llm_inputs
+        assert info.kind is not None
+        if info.whole:
+            if self._multi is None:
+                return None
+            _positions, sections, unchanged = whole_sections(self._multi[2], tuple(sorted(self._send_pairs)))
+            return AddedInput(kind="whole", sections=sections, unchanged=unchanged)
+        if self._last is not None:
+            _inp, request, outcome = self._last
+        elif self._multi is not None and info.position is not None and 0 <= info.position < len(self._multi[2].pairs):
+            held = self._multi[2].pairs[info.position]
+            request, outcome = held.request, held.outcome
+        else:
+            return None
+        shape = QuestionShape(
+            prefer=info.prefer,  # type: ignore[arg-type]
+            category=info.category,
+            skip_structured=info.skip,
+            skip_raw=info.skip_raw,
+            raw_lines=info.raw_lines,
+        )
+        return AddedInput(
+            kind=info.kind,
+            category=info.category,
+            row=info.raw_lines,
+            shape=shape,
+            structured=outcome.structured,
+            raw=outcome.raw,
+            show=outcome.show,
+            inputs=llm_inputs(request, outcome),
+        )
+
+    def _added_prompt(
+        self,
+        first: LlmAnalysis,
+        extra_words: tuple[str, ...],
+        limit: int,
+        question: str,
+        source: AddedInput,
+        *,
+        store: bool,
+        pages_note: str | None | Callable[[AddedDiff], str | None] = None,
+    ) -> dict[str, Any] | tuple[str, AddedDiff, bool]:
+        """ロックの中で呼ぶ。会話に差分を足した続けての質問の送る文を組む(確かめの順は _ask_follow_up と同じ)。
+
+        返すのは (送る文, 足す差分, 全文をもう確かめたか) か、送らないときの知らせを付けた返す値。store が真なら、作った全文の節を覚える。
+        偽(承認のときの作り直しの確かめ)は何も覚えない。
+        """
+        replay = self._replay_args(first)
+        if replay is None:
+            return self._follow_up_notice(COMPARE_ADDED_DIFF_MISMATCH)
+        single, whole, first_full = replay
+        continuations = list(self._continuations)
+        base = first.payload
+        confirmed = True
+        full = self._full_text and self._full_text_state()[0]
+        if full and not first_full:
+            pair = self._pair
+            section = self._after_sections.get(pair) if store else None
+            if section is None:
+                built_full = self._build_full_section(first, extra_words, limit)
+                if built_full == REBUILD_MISMATCH:
+                    return self._follow_up_notice(COMPARE_FULL_TEXT_MISMATCH)
+                if built_full == REBUILD_TOO_LONG:
+                    return self._follow_up_notice(with_prompt_limit_hint(full_text_too_long(full_text_limit(limit))))
+                assert isinstance(built_full, AfterText)
+                section = built_full
+                make_full = self._full_maker(pair)
+                if make_full is not None:
+                    continuations.append(Continuation("full", section, make_full))
+                    if store:
+                        self._continuations.append(continuations[-1])
+                if store:
+                    self._after_sections[pair] = section
+            base = with_after_text(first.payload, section)
+            confirmed = pair in self._full_text_confirmed
+        built = rebuild_added_diff(
+            first=first,
+            extra_words=extra_words,
+            added=source,
+            mask_secrets=self._first_masked,
+            single=single,
+            whole=whole,
+            first_full_text=first_full,
+            continuations=tuple(continuations),
+        )
+        if built == REBUILD_NOTHING:
+            return self._follow_up_notice(COMPARE_AI_SHOWN_NO_DIFF)
+        if not isinstance(built, AddedDiff):
+            return self._follow_up_notice(COMPARE_ADDED_DIFF_MISMATCH)
+        # 選んだページだけの PDF の対応の 1 行(REQ-438)。足す差分を作った後で選ぶので、関数でも受ける
+        note = pages_note(built) if callable(pages_note) else pages_note
+        prompt = build_follow_up(base, self._follow_up_turns(first), question, full_text=full, added=built.section, pages_note=note)
+        if prompt_too_long(prompt, limit):
+            return self._follow_up_notice(with_prompt_limit_hint(follow_up_too_long(limit)))  # 古いやり取りは落とさない
+        return prompt, built, confirmed
+
+    def _ask_added(self, question: str, info: _ShownInfo, confirm: int | None) -> dict[str, Any]:
+        """ロックの中で呼ぶ。会話があるときの表示中の差分への質問。新しい会話にせず、今の会話に差分を足して続ける(REQ-434 §6)。
+
+        確かめと送る文の組み立ては続けての質問と同じ順。新しい差分を送るので、送る前の確認はいつも出す(自動送信がオンでも。ADR-0218 の今の決まり)。
+        """
+        from driftpilot.llm_analyzer.masking import normalize_words
+        self._pending.clear_follow_up()  # 待っている全文の確認は、新しい質問で置き換える
+        loaded = self._load_plan()  # 質問のたびに設定を読む(作業フォルダの注記は書き換えない)
+        if isinstance(loaded, str):
+            return self._ok(notice=self._notice(loaded, COMPARE_LLM_SETTINGS_TITLE))
+        plan, _notes, settings = loaded
+        if plan.send is None or plan.send.client is None:
+            return self._follow_up_notice(follow_up_unavailable(plan.first.unavailable))
+        first = self._first_answer()
+        assert first is not None and first.payload is not None and self._result_key() is not None
+        words = normalize_words([*(first.secret_words or ()), *plan.send.extra_secret_words])
+        refused = check_typed_text(question)
+        if refused is not None:
+            return self._follow_up_notice(follow_up_refused(refused, MAX_QUESTION_CHARS))
+        source = self._added_input(info)
+        if source is None or first.max_diffs is None:
+            return self._follow_up_notice(COMPARE_ADDED_DIFF_MISMATCH)
+        # 渡すファイルを、足す差分と今の質問で選び直す(REQ-438 / ADR-0288 決定4。足す差分の行は、差分を作る前に送る形で作り直せないので、
+        # 差分を作った後の本文で選ぶ)。対応の 1 行は、足した差分の後ろ・「追加の質問」の前に入れる
+        client, last = plan.send.client, self._result_key()
+        target = plan.send.attachment_target
+        chosen: list[FollowUpAttachments] = []
+
+        def note_for(added_diff: AddedDiff) -> str | None:
+            chosen.append(self._follow_up_files(target, client, self._follow_up_pick(added_diff.body, question, added_diff.pick_lines)))
+            return _pages_note(chosen[-1].files)
+
+        made = self._added_prompt(
+            first, plan.send.extra_secret_words, plan.send.max_prompt_chars, question, source, store=True, pages_note=note_for
+        )
+        if isinstance(made, dict):
+            return made
+        prompt, diff, confirmed = made
+        selected = chosen[-1]
+        asking_confirm = self._destination_check(destination_of(settings), confirm)
+        if asking_confirm is not None:
+            return self._ok(confirm=asking_confirm)  # 送り先が変わった。「はい」で呼び直すまで送らない
+        assert info.target is not None
+        max_diffs = first.max_diffs
+
+        def make(masker: Masker) -> object:
+            added = build_added(masker, source, max_diffs)
+            return None if added is None else added.section
+
+        pending = _AddedPending(_AddedTurn(diff.title, diff.body), make, info.target, info.raw_lines, source, diff.pick_lines)
+        self._pending.hold_follow_up(
+            self._next_serial(),
+            prompt,
+            question,
+            client,
+            last,
+            self._pair,
+            self._follow_up_epoch,
+            words,
+            settings=settings,
+            files=selected.files,
+            refused=selected.refused,
+            full_text=not confirmed,
+            target=target,
+            added=pending,
+        )
+        return self._ok()
+
+    def _check_rebuilt_added(
+        self,
+        prompt: str,
+        question: str,
+        secret_words: tuple[str, ...],
+        pending: _AddedPending,
+        pages_note: str | None = None,
+    ) -> tuple[str, ...] | dict[str, Any]:
+        """ロックの中で呼ぶ。秘密の語が変わったとき、足した差分つきの送る文を今の語で作り直して確認の文と比べる(REQ-371 §3 と同じ決まり)。
+
+        送ってよければ送るときに使う秘密の語。作り直しは足す差分も全文も同じ道で行い、1 字でも違えば送らない(何も覚えない)。
+        """
+        from driftpilot.llm_analyzer.masking import normalize_words
+        refused_reply = self._follow_up_notice(REREAD_NOT_SENT["secret_words"])
+        first = self._first_answer()
+        if first is None or first.payload is None:
+            return refused_reply
+        try:
+            words = normalize_words([*(first.secret_words or ()), *secret_words])
+            refused = check_typed_text(question)
+            if refused is not None:
+                return self._follow_up_notice(follow_up_refused(refused, MAX_QUESTION_CHARS))
+            made = self._added_prompt(
+                first, secret_words, MAX_MAX_PROMPT_CHARS, question, pending.source, store=False, pages_note=pages_note
+            )
+            if isinstance(made, dict):
+                return refused_reply
+            same = made[0] == prompt
+        except Exception:  # noqa: BLE001 - 作り直せないときも、送らない(文面は出さない)
+            return refused_reply
+        return words if same else refused_reply
 
     def _where_user(self) -> dict[str, Any]:
         """利用者ごとの設定ファイルの場所を決める引数(env・platform・home)。"""
@@ -5977,8 +6671,11 @@ class CompareApi(Api):
         stream: AnswerStream | None = None,
         words: tuple[str, ...] = (),
         files: tuple[Attachment, ...] = (),
+        added: _AddedPending | None = None,
     ) -> None:
         """ワーカーのスレッドで1回だけ送る。門はどの終わり方でも返す。失敗は理由の種類と型の名前・状態コードだけにする。
+
+        added があれば、答えが届いて会話に入れるとき、その質問の直前に足した差分として覚える(足した差分・作り直しの記録・会話に入れた対象。REQ-434)。
 
         files があれば、ファイルのままの添付を毎回付けて送る(ask_with_attachments。REQ-412 / ADR-0276 決定4)。無ければ今の ask_with_deltas のまま。
         stream があれば届いたところから出す(ADR-0157)。StreamStopped(中止・閉じる)は失敗にせず、中止として扱う。
@@ -6044,6 +6741,11 @@ class CompareApi(Api):
                     if keep and answer is not None:
                         # 考えは画面の状態にだけ持つ(_turns には質問と答えだけ。ADR-0169 決定5)
                         self._answer_progress.keep_thinking(thought, TARGET_FOLLOW_UP)
+                        if added is not None:
+                            # 足した差分は、その質問の直前に入れる(質問の位置 = 今の質問の数)。作り直しの記録と対象も足す
+                            self._added[len(self._turns)] = added.turn
+                            self._continuations.append(Continuation("added", added.turn.section(), added.make))
+                            self._added_targets.add((added.target, added.row))
                         self._turns.append((question, answer))
                         self._follow_up_revision += 1
                         self._answer_progress.clear_api_error()  # 答えがやり取りに入った
@@ -6087,9 +6789,7 @@ class CompareApi(Api):
                     "raw_prompt": None,
                     "unparsed_note": None,
                     "unparsed_rows": [],
-                    "llm": self._llm_text,
-                    "llm_blocks": answer_blocks(self._llm_text),
-                    "llm_copy": self._llm_copy,
+                    **self._answer_values(None),
                     **_filters(None),
                     # 結果が無いときはどのタブも押せる(ADR-0164 決定1)
                     **_tab_states(None),
@@ -6100,6 +6800,7 @@ class CompareApi(Api):
                     "raw_set_aside": None,
                     "raw_set_aside_rows": [],
                     "raw_line_rules": [],
+                    "raw_same_counts": [],
                     "raw_mark_labels": dict(RAW_MARK_LABEL),
                     "raw_move_labels": [],
                 }
@@ -6160,9 +6861,7 @@ class CompareApi(Api):
                     "unparsed_rows": [{"op": row.op, "line": row.line, "parents": row.parents} for row in view.unparsed_rows],
                     # llm は知らせの行と AI が返したままの答え(頭の行は除く。ADR-0148 決定8)。llm_blocks はそれを読み取った
                     # ブロック(画面は textContent だけで描く。REQ-204 §3・ADR-0146 決定4)。llm_copy はコピーの文(<red> を外した答え)
-                    "llm": self._llm_text,
-                    "llm_blocks": answer_blocks(self._llm_text),
-                    "llm_copy": self._llm_copy,
+                    **self._answer_values(view),
                     # 差分の要約と絞り込み(ADR-0155 / REQ-215)。既存のキーの形は変えず、別のキーで渡す
                     **_filters(view, self._raw_context),
                     # 構造化比較が動いていない組で押せなくするタブ(ADR-0164 決定1・2)。別のキーで渡す
@@ -6181,11 +6880,36 @@ class CompareApi(Api):
                     # 行ごとに効いているルール(REQ-366 §5)。当たったルールのある行だけ。index は raw_rows の番号。
                     # 保存した結果で line_hits を持たない古い保存・ルールの無い結果は空
                     "raw_line_rules": raw_line_rules(view.raw_rows, outcome_raw_options(self._raw_rules_outcome())),
+                    # 行ごとの「同じ変更」の行の数 N(REQ-443。raw_rows と同じ数・同じ順。鍵の無い行は 0。鍵は Python が決め、窓は N だけを使う)
+                    "raw_same_counts": raw_same_counts(view.raw_rows),
                 }
-            # キャラクターの絵の場面(ADR-0174 決定2)。差分なしの絵は、比べ終わって差分が 0 件のとき。
-            # 空の窓の絵は、この窓でまだ一度も比べていないとき。既存のキーの形は変えず、別のキーで渡す
-            result["no_diff"] = view is not None and view.status == "no_difference"
-            result["never_compared"] = not self._compared_once
+            # AI の答えの部分とキャラクターの絵の場面(no_diff・never_compared)は _answer_values が入れる
+            return self._ok(result=result)
+
+    def _answer_values(self, view: OutcomeView | None) -> dict[str, Any]:
+        """result() と ai_result() が共に返す AI の答えの部分(ADR-0289)。ロックの中で呼ぶ。
+
+        llm は知らせの行と AI が返したままの答え(頭の行は除く。ADR-0148 決定8)。llm_blocks はそれを読み取ったブロック(画面は textContent だけで
+        描く。REQ-204 §3・ADR-0146 決定4)。llm_copy はコピーの文(<red> を外した答え)。
+        no_diff・never_compared はキャラクターの絵の場面(ADR-0174 決定2)。差分なしの絵は、比べ終わって差分が 0 件のとき。
+        空の窓の絵は、この窓でまだ一度も比べていないとき。
+        """
+        return {
+            "llm": self._llm_text,
+            "llm_blocks": answer_blocks(self._llm_text),
+            "llm_copy": self._llm_copy,
+            "no_diff": view is not None and view.status == "no_difference",
+            "never_compared": not self._compared_once,
+        }
+
+    def _answer_result(self) -> dict[str, Any]:
+        """ai_result()(ADR-0289)。結果の番号・表の番号と、AI の答えの部分だけ。結果の行は入れない。"""
+        with self._lock:
+            result = {
+                "revision": self._result_revision,
+                "rows_revision": self._rows_revision,
+                **self._answer_values(self._outcome),
+            }
             return self._ok(result=result)
 
     def _ai_result(self) -> dict[str, Any]:
@@ -6229,8 +6953,8 @@ class CompareApi(Api):
                 raise _BadRequest
             if isinstance(step, bool) or step not in (1, -1):
                 raise _BadRequest
-            if self._table_filters.raw_filtering():
-                # 印の列・文字で絞っている間は、見えている差分の行の間だけで動く(REQ-391 §4・REQ-395 §4)
+            if self._table_filters.raw_hiding():
+                # 印の列・文字・同じ変更で隠している間は、見えている差分の行の間だけで動く(REQ-391 §4・REQ-395 §4・REQ-443 §5)
                 hidden = set(self._table_filters.raw_hidden_rows(self._outcome))
                 return self._ok(row=find_visible_diff(rows, hidden, current, step))
             return self._ok(row=find_diff(rows, current, step))
@@ -6247,6 +6971,7 @@ class CompareApi(Api):
             first_request=self._first_request,
             profile=sent[1] if sent is not None else None,
             turns=tuple(self._turns),
+            added=tuple((index, item.title, item.body) for index, item in sorted(self._added.items())),
         )
 
     def _save(self, form: Any) -> dict[str, Any]:
@@ -6467,6 +7192,8 @@ class CompareApi(Api):
         conversation = saved.conversation
         if conversation is not None:
             self._turns = list(conversation.turns)
+            # 足した差分も戻す(開いた後も続けて質問でき、足した差分は送る文のやり取りに入る。REQ-434 §6.6)
+            self._added = {index: _AddedTurn(title, body) for index, title, body in conversation.added}
             self._first_request = conversation.first_request
             if conversation.profile is not None:
                 self._sent_profiles = {0: ("", conversation.profile)}
@@ -6903,6 +7630,7 @@ _READ_ONLY = frozenset(
         CompareApi._state,
         CompareApi._state_for,
         CompareApi._result,
+        CompareApi._answer_result,  # ai_result()(ADR-0289)。result() の AI の部分だけ
         CompareApi._ai_result,
         CompareApi._jump,
         CompareApi._all,

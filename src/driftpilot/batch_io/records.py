@@ -209,4 +209,7 @@ def summary_dict(
         "manifest_error": manifest_error,
         "saved": saved,
         "unpaired": unpaired,
+        # 片側にしかないファイルの数(名前は unpaired)。差分ありの数(counts)には混ぜない。manifest からの実行では 0
+        "before_only_count": len(unpaired["before_only"]) if unpaired else 0,
+        "after_only_count": len(unpaired["after_only"]) if unpaired else 0,
     }

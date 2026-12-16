@@ -18,11 +18,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from driftpilot.compare_parts import config_parser_first
 from driftpilot import i18n
-from driftpilot.config_parser import FlatNode, FlatTree, InterpretedLines, parse_config_traced
-from driftpilot.config_parser.fortinet_tree import PLATFORM as FORTINET
-from driftpilot.config_parser.gaia import scope_side_not_plain
-from driftpilot.config_parser.platforms import FLAT_PLATFORMS, config_patterns
+if TYPE_CHECKING:
+    from driftpilot.config_parser import FlatNode, FlatTree, InterpretedLines
 from driftpilot.coverage_report.fold import FOLD_VERSION, fold_line, scope_label
 from driftpilot.coverage_report.fortinet_dedicated import block_name, is_default_table, is_generic
 from driftpilot.segmentation import classify_exposure
@@ -152,6 +151,8 @@ class Group:
     @property
     def unhit_patterns(self) -> list[str]:
         """一度も当たらなかったパターンの ID(行を読むパターンだけ)。"""
+        config_parser_first()
+        from driftpilot.config_parser.platforms import config_patterns
         hits = self.hits
         return [p.id for p in config_patterns(self.platform) if p.match is not None and hits[p.id] == 0]
 
@@ -209,6 +210,7 @@ def _read_index(index: Path) -> list[InputFile]:
 
 def measure_text(text: str, path: str = "", exposure: str = "normal", platform: str | None = None) -> FileResult:
     """config のテキスト1つを測る。"""
+    from driftpilot.config_parser import FlatTree, parse_config_traced
     result = FileResult(path, exposure)
     _, tree, interpreted = parse_config_traced(text, platform)
     if isinstance(tree, FlatTree):
@@ -253,6 +255,8 @@ _NUMBERED_SECRET = re.compile(r"<secret:\d+>")
 
 def _reads_by_scope_table(platform: str | None) -> bool:
     """行頭スコープ表で読む機種(FLAT_PLATFORMS の scopes が空でないもの)か。"""
+    config_parser_first()
+    from driftpilot.config_parser.platforms import FLAT_PLATFORMS
     flat = FLAT_PLATFORMS.get(platform) if platform is not None else None
     return flat is not None and bool(flat.scopes)
 
@@ -267,6 +271,8 @@ def unresolved_shape(text: str, ancestors: tuple[str, ...] = (), platform: str |
 
     記号の番号が行の間で続かないよう、行ごとに使い捨ての記号表で判定する。
     """
+    config_parser_first()
+    from driftpilot.config_parser.gaia import scope_side_not_plain
     from driftpilot.llm_analyzer.masking import scope_label as unsent_scope_label
 
     if ancestors and _reads_by_scope_table(platform) and scope_side_not_plain(_default_masker(), ancestors):
@@ -285,12 +291,16 @@ def unresolved_shape(text: str, ancestors: tuple[str, ...] = (), platform: str |
 
 def _fold_flat(text: str, platform: str | None) -> str:
     """B型・D型の行の形。fortinet の edit の行はキーを `<key>` にする(A型・B型は fold_line のまま)。"""
+    config_parser_first()
+    from driftpilot.config_parser.fortinet_tree import PLATFORM as FORTINET
     if platform == FORTINET and text.startswith("edit "):
         return "edit <key>"
     return fold_line(text)
 
 
 def _measure_flat(result: FileResult, tree: FlatTree, interpreted: InterpretedLines) -> None:
+    config_parser_first()
+    from driftpilot.config_parser.fortinet_tree import PLATFORM as FORTINET
     by_line: dict[int | None, list[FlatNode]] = {}
     for node in tree.all_children():
         by_line.setdefault(node.line_no, []).append(node)

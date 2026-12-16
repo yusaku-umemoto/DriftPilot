@@ -22,7 +22,7 @@ RuleAi(gui_web/rule_ai.py。「AI に式を頼む…」の確認と送信)と同
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from driftpilot.gui_web.bridge import _failure
 from driftpilot.llm_analyzer import LLMClient, LLMConnectionError, LLMResponseError
@@ -32,12 +32,12 @@ from driftpilot.llm_analyzer.follow_up import (
     MAX_TURNS,
     QUESTION,
     build_follow_up,
-    check_question,
+    check_typed_text,
     prompt_too_long,
     question_count,
 )
-from driftpilot.llm_analyzer.mask_patterns import secret_show_command
-from driftpilot.llm_analyzer.masking import Masker, normalize_words
+if TYPE_CHECKING:
+    from driftpilot.llm_analyzer.masking import Masker
 from driftpilot.llm_analyzer.payload import WHOLE_NAME_OMITTED, build_after_text
 from driftpilot.llm_analyzer.prompt import with_premise
 from driftpilot.llm_constants import DEFAULT_MAX_PROMPT_CHARS, MAX_MAX_PROMPT_CHARS, full_text_limit
@@ -132,6 +132,8 @@ def build_log_prompt(
     超えたら一部だけ送らない。知らせには上限を変えられる場所の 1 文を添える。
     words は normalize_words を通した秘密の語(設定の語)。
     """
+    from driftpilot.llm_analyzer.masking import Masker
+    from driftpilot.llm_analyzer.mask_patterns import secret_show_command
     masker = Masker(secret_words=words)
     parts: list[str] = []
     sent_lines = omitted_lines = omitted_sections = 0
@@ -368,6 +370,7 @@ class LogAsk:
         self, log: LoadedLog | None, positions: Sequence[Position], question: str
     ) -> tuple[str | None, _Pending | None, dict[str, Any] | None]:
         """(送れない理由の文, 確認を待つもの, 確認の中身)。ロックの中で呼ぶ。"""
+        from driftpilot.llm_analyzer.masking import normalize_words
         if log is None:
             return LOG_ASK_NO_LOG, None, None
         try:
@@ -383,7 +386,7 @@ class LogAsk:
         if first is None:
             if premise is not None and premise_text_problem(premise, plan.send.extra_secret_words) is not None:
                 return premise_refused_text(), None, None
-            refusal = check_question(question, settings_words)
+            refusal = check_typed_text(question)
             if refusal is not None:
                 return follow_up_refused(refusal, MAX_QUESTION_CHARS), None, None
             built = build_log_prompt(
@@ -396,7 +399,7 @@ class LogAsk:
             if question_count(self._turns) >= MAX_TURNS:
                 return follow_up_limit(MAX_TURNS), None, None
             words = normalize_words([*first.words, *plan.send.extra_secret_words])
-            refusal = check_question(question, words)
+            refusal = check_typed_text(question)
             if refusal is not None:
                 return follow_up_refused(refusal, MAX_QUESTION_CHARS), None, None
             composed = self._compose_follow_up(log, first, question, words, settings.max_prompt_chars)
@@ -477,6 +480,7 @@ class LogAsk:
         (最初の質問のとき)。秘密の語が違えば、今の語で送る文を作り直し、断られるか確認の文と 1 字でも違えば送らない(同じなら送ってよい)。
         設定を読めないときは、理由の文(_prepare と同じ)。
         """
+        from driftpilot.llm_analyzer.masking import normalize_words
         if log is not pending.log:
             return LOG_ASK_LOG_CHANGED, pending.words
         try:
@@ -505,7 +509,7 @@ class LogAsk:
                 if first is None:
                     return refused, pending.words
                 words = normalize_words([*first.words, *now.secret_words, *pending.words])
-                if check_question(pending.question, words) is not None:
+                if check_typed_text(pending.question) is not None:
                     return refused, pending.words
                 composed = self._compose_follow_up(log, first, pending.question, words, now.max_prompt_chars)
                 if composed is None or composed[0] is not None or composed[1] != pending.prompt:
@@ -514,7 +518,7 @@ class LogAsk:
                 words = normalize_words(now.secret_words)
                 if pending.premise is not None and premise_text_problem(pending.premise, now.secret_words) is not None:
                     return refused, pending.words
-                if check_question(pending.question, words) is not None:
+                if check_typed_text(pending.question) is not None:
                     return refused, pending.words
                 built = build_log_prompt(
                     log,

@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection, Sequence
 
-from driftpilot.screen_model.model import StructuredRow
+from driftpilot.screen_model.model import RawRow, StructuredRow
 
 # 項目の道すじの区切り(model._structured_rows が " > " でつなぐ)
 _PATH_SEP = " > "
@@ -81,4 +81,56 @@ def same_counts_of(rows: Sequence[StructuredRow], hidden_keys: Collection[SameKe
     if only is not None:
         return sum(1 for key in keys if key in only), 1
     present = {key for key in keys if key in hidden_keys}
+    return sum(1 for key in keys if key in present), len(present)
+
+
+# --- 単純比較の表の「同じ変更」(REQ-443 / ADR-0292)。構造化比較の鍵とは別に持つ ---
+
+# (印, 変更前の行の文字の strip(), 変更後の行の文字の strip())
+RawSameKey = tuple[str, str, str]
+_RAW_KEYED_MARKS = ("-", "+", "~")
+
+
+def raw_same_key(row: RawRow) -> RawSameKey | None:
+    """単純比較の表の行の「同じ変更」の鍵。印が - + ~ の行だけに作り、ほかの行(移動 < >・変わらない・無視 x・同じとみなした =)は None。
+
+    入れるもの: 印・変更前の行の文字の strip()・変更後の行の文字の strip()。片側だけの行は、行番号の無い側を空として入れる。
+    """
+    if row.mark not in _RAW_KEYED_MARKS:
+        return None
+    before = row.before_text.strip() if row.before_no is not None else ""
+    after = row.after_text.strip() if row.after_no is not None else ""
+    return (row.mark, before, after)
+
+
+def raw_same_keys(rows: Sequence[RawRow]) -> list[RawSameKey | None]:
+    """行ごとの鍵(rows と同じ数・同じ順。鍵の無い行は None)。"""
+    return [raw_same_key(row) for row in rows]
+
+
+def raw_same_counts(rows: Sequence[RawRow]) -> list[int]:
+    """行ごとの、同じ鍵の行の数 N(rows と同じ数・同じ順。鍵の無い行は 0)。印の列・文字の絞り込みにはかかわらない。"""
+    keys = raw_same_keys(rows)
+    counts = Counter(key for key in keys if key is not None)
+    return [0 if key is None else counts[key] for key in keys]
+
+
+def raw_same_hidden_rows(
+    rows: Sequence[RawRow], hidden_keys: Collection[RawSameKey], only_key: RawSameKey | None
+) -> list[int]:
+    """隠す行の番号(昇順)。だけ表示のときは、その鍵ではない行の全部(変わらない行も)。何も隠していなければ空。"""
+    keys = raw_same_keys(rows)
+    if only_key is not None:
+        return [i for i, key in enumerate(keys) if key != only_key]
+    return [i for i, key in enumerate(keys) if key is not None and key in hidden_keys]
+
+
+def raw_same_counts_of(
+    rows: Sequence[RawRow], hidden_keys: Collection[RawSameKey], only_key: RawSameKey | None
+) -> tuple[int, int]:
+    """表の上の文に入れる数 (件数, 種類の数)。隠したときは (隠した行の数, 隠した鍵の種類の数)。だけ表示のときは (残す行の数, 1)。何も隠していなければ (0, 0)。"""
+    keys = raw_same_keys(rows)
+    if only_key is not None:
+        return sum(1 for key in keys if key == only_key), 1
+    present = {key for key in keys if key is not None and key in hidden_keys}
     return sum(1 for key in keys if key in present), len(present)

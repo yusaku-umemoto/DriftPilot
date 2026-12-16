@@ -13,7 +13,7 @@ from driftpilot import i18n
 from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
 from driftpilot.llm_analyzer.api_error import ApiErrorText, for_display
 from driftpilot.llm_analyzer.approval import ApprovedPromptClient, PromptNotApproved
-from driftpilot.llm_analyzer.attachments import AttachmentPlan, plan_attachments
+from driftpilot.llm_analyzer.attachments import Attachment, AttachmentPlan, PickSource, plan_attachments
 from driftpilot.llm_analyzer.client import (
     LLMConnectionError,
     LLMResponseError,
@@ -24,7 +24,7 @@ from driftpilot.llm_analyzer.client import (
 )
 from driftpilot.llm_analyzer.mask_patterns import masking_fingerprint
 from driftpilot.llm_analyzer.masking import Masker, PlainMasker, make_masker, normalize_words
-from driftpilot.llm_analyzer.follow_up import check_question, prompt_too_long
+from driftpilot.llm_analyzer.follow_up import check_typed_text, prompt_too_long
 from driftpilot.llm_analyzer.question_shape import narrow_for_question, shape_of
 from driftpilot.llm_analyzer.payload import (
     WHOLE_NAME_OMITTED,
@@ -32,6 +32,8 @@ from driftpilot.llm_analyzer.payload import (
     WholeSection,
     build_after_text,
     build_payload,
+    pick_body_lines,
+    pick_lines,
     whole_body,
 )
 from driftpilot.llm_analyzer.prompt import (
@@ -44,17 +46,19 @@ from driftpilot.llm_analyzer.prompt import (
     build_prompt_span,
     diff_format_text,
     diff_region,
+    pdf_pages_note,
     prompt_version_of,
     template_for,
     with_after_text,
+    text_attachment_spans,
     text_attachments_section,
     with_extra_instruction,
     with_premise,
-    with_question,
+    with_question_span,
     with_text_attachments,
     with_whole_rules,
 )
-from driftpilot.llm_analyzer.prompt_parts import ATTACHMENT, DIFF, FULL, InstructionEdit, PromptParts
+from driftpilot.llm_analyzer.prompt_parts import ATTACHMENT, DIFF, FULL, QUESTION, InstructionEdit, PromptParts
 from driftpilot.llm_analyzer.types import LlmAnalysis, LlmReason, LlmRequest, LlmSource
 from driftpilot.llm_constants import full_text_limit
 
@@ -200,7 +204,7 @@ def _analyze(
         unsent_lines=payload.unsent.lines,
         template=template,
     )
-    # 直せない範囲(差分の欄と全文の節。REQ-266)。以降の文は後ろに足すだけなので、この位置は動かない
+    # 差分の範囲(直せる。全文・質問の範囲もこの後に足す。REQ-266・REQ-431)。以降の文は後ろに足すだけなので、この位置は動かない
     spans = [(*diff_region(prompt, diff_start, diff_end), DIFF)]
     after_text = payload.after_text  # show の比較でも足す(ADR-0182 決定2)
     if after_text is not None:
@@ -216,7 +220,24 @@ def _analyze(
         spans.append((len(prompt) - len(after_text_section(after_text)), len(prompt), FULL))
     # 文字の添付(ADR-0276 決定4)は全文の節の後ろ、前提の前に入れる。下の長さの確かめは添付を入れる前の文で今までどおりに行い、
     # 添付を入れた後の全体を最後にもう一度見る
-    attachment_plan = _attachment_plan(request)
+    extra = (
+        pick_lines(
+            structured=structured,
+            raw=raw,
+            show=show,
+            before_lines=before_lines,
+            after_lines=after_lines,
+            masker=masker,
+            max_diffs=request.max_diffs,
+            before_source=sources[0],
+            after_source=sources[1],
+            show_command=show_command,
+            prefer=request.prefer_source,
+        )
+        if request.attachments
+        else ()
+    )  # 手元でページを選ぶ材料にだけ足す単純比較の行(送る文には入れない)
+    attachment_plan = _attachment_plan(request, _pick_source(request, payload.body, extra))
     attachment_items = _attachment_items(attachment_plan)
     before_attachments = prompt
     # 毎回付ける前提の文(ADR-0172 決定2)。全文の節の後ろ、打った文の前。送らない1回目にも入る(確認の全文と照合に同じ文が出る)
@@ -236,16 +257,19 @@ def _analyze(
     if attachment_items:
         with_attachments = with_text_attachments(before_attachments, attachment_items)
         section = text_attachments_section(attachment_items)
-        spans.append((len(with_attachments) - len(section), len(with_attachments), ATTACHMENT))  # 直せない範囲(伏せずに送る添付)
+        # 直せない範囲(伏せずに送る添付。添付ごとに 1 つ。REQ-431)
+        spans += [(a, b, ATTACHMENT) for a, b in text_attachment_spans(attachment_items, len(with_attachments) - len(section))]
         prompt = with_premise(with_attachments, request.premise)
         if (refused := _too_long(request, prompt, built)) is not None:
             # 添付と前提を足した後が上限を超えたら、全文があるときもないときも送らない(添付の節は作ったので印は付ける)
             return _attachments_marked(attachment_plan, refused)
     # 利用者が解析の前に打った文(REQ-206)。前提の後ろに置く。送らない1回目にも入るので、送信前の確認の全文と送る直前の照合に同じ文が出る
     prompt = with_extra_instruction(prompt, request.extra_instruction)
-    # 表示中の差分への質問の節(REQ-312)。前提の後ろ。extra_instruction とは同時に持たない。後ろに足すだけなので直せる指示の部分に入る
+    # 表示中の差分への質問の節(REQ-312)。前提の後ろ。extra_instruction とは同時に持たない。後ろに足すだけ。質問の文だけを QUESTION の部分(直せる)に区切る(REQ-431)
     if question is not None:
-        prompt = with_question(prompt, question, _question_target_name(request, masker))
+        prompt, asked = with_question_span(prompt, question, _question_target_name(request, masker))
+        if asked is not None:
+            spans.append((asked[0], asked[1], QUESTION))  # 質問の文だけの範囲(送る文を作るときに記録した位置。REQ-431)
     return _send(request, prompt, built, clock, spans, attachment_plan)
 
 
@@ -272,30 +296,44 @@ def _too_long(request: LlmRequest, prompt: str, built: dict) -> LlmAnalysis | No
 
 
 def _premise_refusal(request: LlmRequest, words: Sequence[str], built: dict) -> LlmAnalysis | None:
-    """前提の文に伏せる対象か送れない行があれば、送る文を作らずに返す結果(ADR-0172 決定4)。無い・送れるなら None。
+    """前提の文が空か長すぎれば、送る文を作らずに返す結果(ADR-0172 決定4)。無い・送れるなら None。
 
-    確かめは追加の質問と同じ check_question で、語は Masker に使う語と同じ。dry_run でも同じに止める(確認にも進まない)。
+    確かめは空と長さの上限だけ(check_typed_text。ADR-0287 決定1b。秘密語では止めない)。dry_run でも同じに止める(確認にも進まない)。
     payload は入れず、detail は理由の種類だけ(前提の中身は入れない)。
     """
     if request.premise is None:
         return None
-    refused = check_question(request.premise, words)
+    refused = check_typed_text(request.premise)  # 空と長さだけ(ADR-0287 決定1b)。words は呼び出し側との互換のために残す
     if refused is None:
         return None
     return LlmAnalysis(status="skipped", reason="premise_refused", detail={"refused": refused}, **built)
 
 
-def _attachment_plan(request: LlmRequest) -> AttachmentPlan:
+def _pick_source(request: LlmRequest, body: str, extra: Sequence[str] = ()) -> PickSource | None:
+    """100 ページを超える PDF のページを選ぶ材料(ADR-0288 決定2)。送る差分の本文の行と、質問(無ければ打った文)。全文は使わない。
+
+    添付が無ければ None(計算しない)。区切りの行(=== … ===)は材料にしない。
+    extra は、送る差分が構造化のときに足す、同じ比較の単純比較の差分の行(payload.pick_lines。手元の材料だけで、送る文には入れない)。
+    先に置く(コマンドの形の行なので)。
+    """
+    if not request.attachments:
+        return None
+    lines = (*extra, *pick_body_lines(body))  # 変わった行だけ(文脈の行・見出し・親の行は材料にしない)
+    return PickSource(lines, request.question if request.question is not None else request.extra_instruction)
+
+
+def _attachment_plan(request: LlmRequest, pick_from: PickSource | None = None) -> AttachmentPlan:
     """添付を、送り先に合わせて files・texts・refused に分ける(ADR-0276 決定3)。添付が無ければ空の計画。
 
     接続が添付の口を持つかは client で見る。dry_run(送らない確認の 1 回目)と client が無いときは、送り先の形(attachment_target)
     だけで見る(送る 2 回目と同じ分け方になる)。
+    pick_from があれば、100 ページを超える PDF は、差分の行と質問で選んだページだけの PDF にする(ADR-0288。ページを選べないときは refused)。
     """
     if not request.attachments:
         return AttachmentPlan()
     client = request.client
     accepts = True if request.dry_run or client is None else accepts_files(client)
-    return plan_attachments(request.attachments, request.attachment_target, accepts_files=accepts)
+    return plan_attachments(request.attachments, request.attachment_target, accepts_files=accepts, pick_from=pick_from)
 
 
 def _attachment_name(name: str) -> str:
@@ -303,14 +341,26 @@ def _attachment_name(name: str) -> str:
     return name if name.isprintable() else WHOLE_NAME_OMITTED
 
 
+def pages_notes(files: Sequence[Attachment]) -> list[str]:
+    """送るファイルのうち、選んだページだけの PDF の対応の 1 行(ADR-0288 決定4)。files の順。名前に見えない文字があれば省略の文にする。"""
+    return [
+        pdf_pages_note(_attachment_name(item.name), item.pick.original_pages, item.pick.pages)
+        for item in files
+        if item.pick is not None
+    ]
+
+
 def _attachment_items(plan: AttachmentPlan) -> list[tuple[str, AfterText]]:
     """文字の添付を、伏せずに送る行にする(ADR-0276 の追記 2026-12-12。差分と同じ masker は使わない)。
 
     伏せない判定(PlainMasker。ADR-0270 決定2 と同じ道)で変更後の全文と同じ道を通すので、秘密語の行もそのまま入り、
-    記号の番号(`<secret:N>`)は使わない(差分・全文の番号は添付が無いときと同じ)。見えない文字の行・PEM ブロックは
-    今の決まりのとおり送らない(秘密語の扱いではなく文の安全のため。送らなかった行数は見出しに添える)。
+    記号の番号(`<secret:N>`)は使わない(差分・全文の番号は添付が無いときと同じ)。見えない文字の行・PEM ブロックも
+    止めずにそのまま送る(ADR-0287。添付もマスキングの有無を問わず何も止めない。送らなかった行数は 0 になるので見出しに添えない)。
     """
     items: list[tuple[str, AfterText]] = []
+    for item, note in zip(plan.picked, pages_notes(plan.files), strict=True):
+        # 選んだページだけの PDF の対応の 1 行(ADR-0288 決定4)。文字の添付の前(files の順)。同じ「添付」の節に入れる
+        items.append((_attachment_name(item.name), AfterText(note, 1, 0)))
     for item in plan.texts:
         lines = (item.text or "").splitlines()  # 比較の入力と同じ行の分け方
         items.append(
@@ -358,7 +408,7 @@ def _send_prompt(
     """送る段(1組の解析と、全部の組をまとめた解析で共有する)。dry_run・client なし・承認と違う・中止・接続の失敗を同じ形にする。
 
     built は結果に入れる件数などの値(source・diff_total・sent_diffs・truncated・unsent と共通の値)。
-    spans は送る文の中の直せない範囲(始まり, 終わり, 種類)。送信前の確認で指示を直せるようにするために使う(REQ-266)。
+    spans は送る文の中の区切る範囲(始まり, 終わり, 種類)。送信前の確認で指示・質問・差分・全文を直せるようにするために使う(REQ-266・REQ-431)。
     attachment_plan は添付の分け方(ADR-0276。REQ-411)。添付が無ければ None か空で、今の送り方のまま。
     """
     plan = attachment_plan or AttachmentPlan()
@@ -384,8 +434,9 @@ def _send_prompt(
         return LlmAnalysis(status="skipped", reason="attachments_unconfirmed", model=model, payload=prompt, **built)
     edit = request.instruction_edit
     if edit is not None:
-        # 直した指示で送る(REQ-266 §3)。組み立て直した文が確認に出した文と1字でも違えば(前提や差分が変わった)送らない。
-        # 送る文は、組み立て直した差分・全文の部分に、直した指示の部分を合わせてつないだ文(差分は画面から受け取らない)
+        # 直した部分で送る(REQ-266 §3・REQ-431 §4)。組み立て直した文が確認に出した文と1字でも違えば(前提や差分が変わった)送らない。
+        # 送る文は、画面から受け取った直せる部分(指示・質問・差分・全文)をつないだ文。直した差分・全文は、マスキングの判定に通さず
+        # 打ったまま送る(ADR-0284 決定3)。組み立て直した差分は、照合(shown と同じか)にだけ使う
         composed = _compose_edit(parts, prompt, edit)
         if composed is None:
             return LlmAnalysis(status="skipped", reason="changed_after_approval", model=model, payload=prompt, **built)
@@ -427,7 +478,7 @@ def _send_prompt(
 
 
 def _compose_edit(parts: PromptParts, prompt: str, edit: InstructionEdit) -> str | None:
-    """組み立て直した文(prompt)が確認に出した文(edit.shown)と同じなら、直した指示の部分でつないだ文。違う・つなげないときは None。"""
+    """組み立て直した文(prompt)が確認に出した文(edit.shown)と同じなら、直せる部分(指示・質問・差分・全文)をつないだ文。違う・つなげないときは None。"""
     if prompt != edit.shown:
         return None
     try:
@@ -542,15 +593,33 @@ def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tupl
     )
     # 答える内容の決まりは送る文に入れる(確認の全文に出る)。見え方の決まり(LOOK_RULES)は本物の client が後ろに足す。
     # 前提の文(ADR-0172 決定2)は WHOLE_RULES の後ろ、打った文の前
-    spans = [(*diff_region(prompt, diff_start, diff_end), DIFF)]  # 直せない範囲。以降は後ろに足すだけ(REQ-266)
+    spans = [(*diff_region(prompt, diff_start, diff_end), DIFF)]  # 差分の範囲(直せる)。以降は後ろに足すだけ(REQ-266・REQ-431)
     prompt = with_whole_rules(prompt)
     # 文字の添付(ADR-0276 決定4)は WHOLE_RULES の後ろ、前提の前
-    attachment_plan = _attachment_plan(request)
+    extra = tuple(
+        line
+        for number in whole.sent
+        for line in pick_lines(
+            structured=sections[number].structured,
+            raw=sections[number].raw,
+            show=sections[number].show,
+            before_lines=sections[number].before_lines,
+            after_lines=sections[number].after_lines,
+            masker=masker,
+            max_diffs=request.max_diffs,
+            before_source=sections[number].before_source,
+            after_source=sections[number].after_source,
+            show_command=sections[number].show_command,
+            prefer=request.prefer_source,
+        )
+    ) if request.attachments else ()
+    attachment_plan = _attachment_plan(request, _pick_source(request, whole.body, extra))
     attachment_items = _attachment_items(attachment_plan)
     if attachment_items:
         with_attachments = with_text_attachments(prompt, attachment_items)
         section = text_attachments_section(attachment_items)
-        spans.append((len(with_attachments) - len(section), len(with_attachments), ATTACHMENT))  # 直せない範囲(伏せずに送る添付)
+        # 直せない範囲(伏せずに送る添付。添付ごとに 1 つ。REQ-431)
+        spans += [(a, b, ATTACHMENT) for a, b in text_attachment_spans(attachment_items, len(with_attachments) - len(section))]
         prompt = with_attachments
     prompt = with_premise(prompt, request.premise)
     if (refused := _too_long(request, prompt, built)) is not None:
@@ -558,7 +627,9 @@ def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tupl
         return _attachments_marked(attachment_plan, refused), ()
     prompt = with_extra_instruction(prompt, request.extra_instruction)
     if request.question is not None:
-        prompt = with_question(prompt, request.question, _question_target_name(request, masker))
+        prompt, asked = with_question_span(prompt, request.question, _question_target_name(request, masker))
+        if asked is not None:
+            spans.append((asked[0], asked[1], QUESTION))
     return _send(request, prompt, built, clock, spans, attachment_plan), whole.sent
 
 

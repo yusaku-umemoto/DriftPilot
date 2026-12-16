@@ -6,3 +6,15 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 The distributed applications (Windows zip, macOS dmg) bundle third-party
 components. Their licenses are listed in THIRD_PARTY_LICENSES.txt inside
 each distribution.
+
+Character artwork and names
+
+The character artwork and icons in this repository and in the distributed
+applications (the image and icon files under src/driftpilot/gui_web/static/character/ and
+packaging/icons/, including the application icons) and the character names
+"Rudy", "Mirarin" and "Pyunta" are NOT licensed under the Apache License,
+Version 2.0. Copyright 2026 Yusaku Umemoto. All rights reserved.
+
+You may redistribute them unmodified, together with DriftPilot. You may not
+modify them, and you may not use them for any other product, service or
+purpose, without prior written permission from the copyright holder.

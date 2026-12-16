@@ -2,13 +2,25 @@
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from driftpilot.core import Manifest, ManifestError, parse_manifest
-from driftpilot.diff_engine import NormalizationRule, load_rules
+if TYPE_CHECKING:
+    from driftpilot.diff_engine import NormalizationRule
 from driftpilot.messages import BATCHIO_TEXTS as _T
+
+
+def load_rules(path: str | os.PathLike[str]) -> "list[NormalizationRule]":
+    """diff_engine.load_rules を呼ぶだけの関数(ADR-0290 決定1)。
+
+    比較の部品(diff_engine。hier_config・pydantic を読む)を、窓を作るまでに読まないよう、呼ぶときに読む。
+    テストがこの名前で差し替える(今までと同じ)。
+    """
+    from driftpilot.diff_engine import load_rules as real
+
+    return real(path)
 
 
 class ManifestWriteError(Exception):

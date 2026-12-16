@@ -16,6 +16,8 @@ dependencies = [
     "tomlkit==0.15.2",
     # 更新の署名(Ed25519)の確かめ(ADR-0188 決定4 / REQ-253 §9。Apache-2.0 または BSD-3-Clause)
     "cryptography>=50,<51",
+    # 大きな PDF の添付で、ページ数と各ページの文字を読み、選んだページだけの PDF を作る(ADR-0288 決定5 / REQ-438。BSD-3-Clause)
+    "pypdf>=7.3,<8",
 ]
 
 [project.scripts]

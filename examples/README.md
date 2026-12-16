@@ -66,7 +66,7 @@ DriftPilot を試すための、変更前と変更後の小さな組です。値
 
 ## 画面で
 
-`before` と `after` のファイルを DriftPilot の窓に落とします。`before` の名前のほうが「変更前」になり、比較が自動で始まります。AI プロファイルを作ってあれば（[手引き](../docs/guide/ja/gui.md#5-ai-での解析)）、「定型の質問で解析」を押します。「AI に送る内容の確認」に伏せた後の文が出て、「送信する」を押すまで何も送りません。
+`before` と `after` のファイルを DriftPilot の窓に落とします。`before` の名前のほうが「変更前」になり、比較が自動で始まります。AI プロファイルを作ってあれば（[手引き](../docs/guide/ja/gui.md#5-ai-での解析)）、「定型の質問で解析」を押します。「AI に送る内容の確認」にマスキング後の文が出て、「送信する」を押すまで何も送りません。
 
 ## コマンドで
 
@@ -75,6 +75,6 @@ DriftPilot を試すための、変更前と変更後の小さな組です。値
 - `driftpilot compare examples/cisco/before.cfg examples/cisco/after.cfg` — 意味の比較と行の比較
 - `--platform auto` — 機種を中身から決めます（FortiGate・Si-R の例で使います）
 - `driftpilot compare examples/logs/before.log examples/logs/after.log --all-segments --platform cisco_ios` — 端末のログの全部のコマンドを比べます（show は表で）
-- `--mode raw --llm-dry-run` — AI に送る文（伏せた後）を出します。送信はせず、API キーも要りません
+- `--mode raw --llm-dry-run` — AI に送る文（マスキング後）を出します。送信はせず、API キーも要りません
 
 `driftpilot compare` は、差分があると終了コード 1 で終わります（`diff` と同じ）。

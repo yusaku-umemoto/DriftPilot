@@ -2,12 +2,15 @@
 
 比較の中身を知らない(決定1)。ファイルを開かない(ADR-0015 決定5)。マニフェストの読み込み、入力の読み込み、
 結果の書き出しは入口の責務で、ここは解釈済みのデータと、入口が渡す prepare / on_result を受け取る。
-並列化はしない(決定7)。キーと既定値の一覧は docs/notes/req-15-batch.md。
+既定は 1 つずつ比べる(決定7)。並べて比べるのは、入口が ParallelPlan を渡したとき(使う数が 2 以上。
+AI の解析と一緒のときは渡さない)だけで、別のプロセスで 1 組を比べる所だけを並べる(ADR-0291。core.batch_parallel)。
+キーと既定値の一覧は docs/notes/req-15-batch.md。
 
 LLM 解析(ADR-0031)は実行時の指定だけで、マニフェストには書けない(決定6)。入口が作った LlmRequest を1つ受け取り、
 全 job で使い回す。2段目(送る段)では、job ごとに確認で承認した内容だけを送る包みを被せる。要約と承認の段取りは core.batch_llm。
 """
 
+import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -15,10 +18,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from driftpilot.compare_parts import config_parser_first
 from driftpilot import i18n
-from driftpilot.config_parser.family_hint import AUTO_PLATFORM
-from driftpilot.config_parser.platforms import CONFIG_PLATFORM_NAMES
-from driftpilot.core.compare import run_compare
+from driftpilot.platform_names import AUTO_PLATFORM
+if TYPE_CHECKING:
+    from driftpilot.diff_engine import NormalizationRule
 from driftpilot.core.types import (
     SIDES,
     CompareError,
@@ -31,7 +35,6 @@ from driftpilot.core.types import (
     SideSelection,
     Status,
 )
-from driftpilot.diff_engine import NormalizationRule
 from driftpilot.llm_analyzer import ApprovedPromptClient, LlmAnalysis, LlmRequest
 from driftpilot.raw_keys import DEFAULT_RAW_OPTIONS, RawOptions, RawOptionsError, options_from_plain
 from driftpilot.segmentation import InputNote
@@ -39,6 +42,17 @@ from driftpilot.segmentation import InputNote
 if TYPE_CHECKING:
     # core.compare_all はこのモジュールの _LlmPerJob を読むので、実行時は関数の中で読む(循環を避ける)
     from driftpilot.core.compare_all import MultiCompareOutcome
+
+
+def run_compare(*args: Any, **kwargs: Any) -> CompareOutcome:
+    """core.compare.run_compare を呼ぶだけの関数(ADR-0290 決定1)。
+
+    比較の部品(core.compare。diff_engine・config_parser を読む)を、窓を作るまでに読まないよう、呼ぶときに読む。
+    run_batch がこの名前で呼ぶので、テストが差し替えられる(今までと同じ)。引数も戻り値も本物のまま渡す。
+    """
+    from driftpilot.core.compare import run_compare as real
+
+    return real(*args, **kwargs)
 
 # 利用者に見える文。言語に合わせて読み込むときに 1 回だけ選ぶ(messages は読まない決まりのため、ここに持つ)
 _TEXTS_JA = {
@@ -208,6 +222,39 @@ class BatchSummary:
     overall_status: Status
 
 
+@dataclass(frozen=True)
+class ParallelPlan:
+    """組を別のプロセスで並べて比べる指定(ADR-0291)。入口が作って run_batch に渡す。
+
+    workers は使う数(effective_workers で決めた 2 以上の数)。make_prepare は上の階層の関数で、material
+    (pickle できる材料)から、子プロセスの中で prepare(ファイルを開く部品)を作り直す。
+    on_wait は結果を待つ前に毎回呼ぶ口(CLI は 2 回目の Ctrl+C を受ける構えを渡す)。on_fallback は
+    別のプロセスを使えず 1 つずつに切り替えるときに 1 回だけ呼ぶ口。executor_factory が None なら本物
+    (spawn の ProcessPoolExecutor)を使う。テストが差し替える口。
+    """
+
+    workers: int
+    make_prepare: Callable[[Any], Callable[[Job], CompareRequest]]
+    material: Any
+    on_wait: Callable[[], None] | None = None
+    on_fallback: Callable[[], None] | None = None
+    executor_factory: Callable[..., Any] | None = None
+
+
+# Windows の ProcessPoolExecutor が持てる子プロセスの数の上限(concurrent.futures.process._MAX_WINDOWS_WORKERS)
+_MAX_WINDOWS_WORKERS = 61
+
+
+def effective_workers(requested: int, job_count: int) -> int:
+    """使う数 = min(依頼の数, 機械の CPU の数, 組の数)。1 以下にはしない。1 なら、別のプロセスは立てない(ADR-0291)。"""
+    count_cpus = getattr(os, "process_cpu_count", os.cpu_count)
+    cpus = count_cpus() or 1
+    limit = min(requested, cpus, job_count)
+    if sys.platform == "win32":
+        limit = min(limit, _MAX_WINDOWS_WORKERS)
+    return max(limit, 1)
+
+
 class ManifestError(ValueError):
     """マニフェストとして成立していない。1件も実行しない(決定5)。problems は (場所, 内容) の一覧。"""
 
@@ -325,6 +372,8 @@ def _present(data: dict, key: str) -> bool:
 
 
 def _check_defaults(defaults: dict, problems: _Problems) -> dict:
+    config_parser_first()
+    from driftpilot.config_parser.platforms import CONFIG_PLATFORM_NAMES
     for key in defaults:
         if key in _JOB_ONLY_KEYS:
             problems.add(f"defaults.{key}", _T["job_only"])
@@ -576,6 +625,7 @@ def run_batch(
     llm: LlmRequest | None = None,
     approved: Mapping[str, str] | None = None,
     clock: Callable[[], float] = time.monotonic,
+    parallel: ParallelPlan | None = None,
 ) -> BatchSummary:
     """job を順に実行し、1件終わるたびに on_result を呼ぶ。結果は保持せず、件数だけ数える。
 
@@ -593,6 +643,11 @@ def run_batch(
     そのため入口は、on_result の中で結果を書き始めた後や、on_result が返った後に KeyboardInterrupt を起こさないこと。
     起こすと、書いた行が集計と終了コードから漏れる。CLI は、比較の途中でだけ2回目の Ctrl+C で止め、
     結果の書き出し中に受けたときは、書き終えてから次の job の境界で止める。
+
+    parallel は、使う数が 2 以上で llm が無いときだけ効く(それ以外は今までの 1 つずつの回し方のまま)。
+    1 組を比べる所だけを別のプロセスに並べ、on_progress・on_result・件数の数え方は、ここ(親のプロセス)で
+    組の順に行う(後ろの組が先に終わっても、前の組が出るまで持つ)。別のプロセスを使えないときは、まだ出していない
+    組を、ここで 1 つずつ比べ直す。should_cancel が真になったら、新しい組を渡さず、動いている組を待って順に出してから止める。
     """
     total = len(jobs)
     counts: dict[Status, int] = dict.fromkeys(STATUSES, 0)
@@ -612,9 +667,32 @@ def run_batch(
             overall_status=overall_status(counts),
         )
 
+    def deliver(position: int, result: JobResult) -> None:
+        """並べた道で、1 組の結果を親のプロセスで出す(組の順。1 つずつの道と同じ順序: 進み具合 → 結果 → 数える)。"""
+        nonlocal executed
+        if on_progress is not None:
+            job = jobs[position]
+            on_progress(BatchProgress(position + 1, total, job.id, job.label))
+        on_result(result)
+        counts[result.outcome.status] += 1
+        executed += 1
+
     try:
-        for index, job in enumerate(jobs, start=1):
-            if should_cancel is not None and should_cancel():
+        begin = 0  # 1 つずつ比べ始める位置(0 始まり)。並べた道で別のプロセスを使えなかったときだけ進む
+        handed_out = 0  # この番号(1 始まり)までの組は、取り消しを確かめずに比べる(子プロセスに渡した後の取り消し)
+        if parallel is not None and parallel.workers >= 2 and llm is None and total >= 2:
+            # 子プロセスの部品(concurrent.futures・multiprocessing)は、並べるときだけ読む(§6.4)
+            from driftpilot.core.batch_parallel import run_parallel
+
+            ended = run_parallel(jobs, parallel, deliver, should_cancel)
+            cancelled = ended.cancelled
+            begin = total if ended.resume is None else ended.resume
+            if ended.handed_out is not None:
+                handed_out = ended.handed_out  # 取り消しの後に壊れた。渡した組は、取り消しを確かめずに比べて出す(知らせは出さない)
+            elif ended.resume is not None and parallel.on_fallback is not None:
+                parallel.on_fallback()
+        for index, job in enumerate(jobs[begin:], start=begin + 1):
+            if index > handed_out and should_cancel is not None and should_cancel():
                 cancelled = True
                 break
             if on_progress is not None:

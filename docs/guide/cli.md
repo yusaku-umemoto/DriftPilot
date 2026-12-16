@@ -48,7 +48,7 @@ All the examples on this page use the sample files in [`examples/`](../../exampl
 
 | Topic | Rule |
 |---|---|
-| Exit code of `compare` and `batch` | `0` no differences · `1` differences found · `2` error (the message is on standard error) · `3` needs a selection (the file has several command outputs; choose one, see [Terminal logs](#terminal-logs-with-several-commands)). `batch` returns the most serious status of all its jobs (2 > 3 > 1 > 0). |
+| Exit code of `compare` and `batch` | `0` no differences · `1` differences found · `2` error (the message is on standard error) · `3` needs a selection (the file has several command outputs; choose one, see [Terminal logs](#terminal-logs-with-several-commands)). `batch` returns the most serious status of all its jobs (2 > 3 > 1 > 0). If a file exists on only one side, the exit code is `1` even when every pair has no differences (the number of one-sided files is shown after the totals). Stopping with Ctrl+C returns `130`. |
 | Exit code of `llm-check` | `0` connected · `1` sent but failed · `2` not sent (no model, no key, or not confirmed) |
 | Exit code of `selfcheck` | `0` all OK · `1` something is missing |
 | Standard output | The result only (text or JSON). Safe to pipe or redirect. |
@@ -460,6 +460,7 @@ Options of `batch`:
 | `--summary PATH` | Write a JSON summary (below) |
 | `--save DIR` | Save each job's full result as its own file (the folder must exist) |
 | `--quiet` | Do not print the summary to standard error |
+| `--jobs N` | Compare up to N pairs at the same time in separate processes (default 1 = one at a time; never more than the number of CPUs and pairs). Output and exit code are the same as with `--jobs 1`, and lines stay in manifest order. Not used together with `--llm` / `--llm-dry-run` |
 | AI options | `--llm`, `--llm-dry-run`, `--llm-max-diffs N`, `--llm-max-total-diffs N`, `--llm-profile`, `--llm-prompt-profile`, `--llm-no-premise` ([AI analysis](#ai-analysis)) |
 
 Each line of the JSON Lines has `job` (`id`, `label`, `index`), `settings` (`mode`, `kind`, `platform`, …), `inputs`, `result` (the same shape as `compare --format json`) and `tools`. Example: list each job and its status:

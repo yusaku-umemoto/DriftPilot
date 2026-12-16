@@ -39,7 +39,7 @@ AI の接続のプロファイルの読み込み(settings_view)は指示文の�
 
 AI に毎回付ける前提の文(ADR-0172 決定6 / REQ-234 §5)の読み(premise_values)と保存(save_premise)もここに置く。
 llm-premise.txt の読み書きは premise の関数だけを通す(画面の側で premise を読むのはこのモジュールだけ)。保存の前に上限と、
-追加の質問と同じ check_question(語は設定の窓が今読んでいる伏せる語)を通し、当たれば書かない。前提の文はログ・例外の文に入れない。
+空と長さの上限だけ確かめる(premise_text_problem。ADR-0287 決定1b。秘密語では止めない)。前提の文はログ・例外の文に入れない。
 """
 
 import importlib.util
@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any
 
 import driftpilot
-from driftpilot.config_parser.platforms import patterns_fingerprint
+from driftpilot.compare_parts import config_parser_first
 from driftpilot.llm_analyzer import (
     AUTH_API_KEY,
     AUTH_BEARER,
@@ -74,7 +74,6 @@ from driftpilot.llm_analyzer import (
     check_prompt_template,
     custom_problem,
     json_text,
-    masking_fingerprint,
     normalize_newlines,
     parse_json_text,
     wire_problem,
@@ -170,6 +169,7 @@ from driftpilot.messages import (
     profile_bundle_partly_imported,
     profile_bundle_unreadable,
     PROFILE_TEMPLATE_LABEL,
+    REDIRECT_EXAMPLE_NAME,
     SETTINGS_FIELD_THINKING_OFF,
     SETTINGS_FIELD_THINKING_ON,
     THINKING_CHOICE,
@@ -229,7 +229,6 @@ from driftpilot.messages import (
     limit_now_line,
     llm_check_confirm_lines,
     llm_check_key_source,
-    llm_check_no_model_profile,
     llm_check_outcome_line,
     llm_check_result,
     llm_check_unreadable,
@@ -427,6 +426,17 @@ PROFILE_TEMPLATES: dict[str, ProfileTemplate] = {
 }
 DEFAULT_TEMPLATE = "custom"
 TEMPLATE_CHOICES: list[tuple[str, str]] = [(key, PROFILE_TEMPLATE_LABEL[key]) for key in PROFILE_TEMPLATES]
+
+
+def redirect_example(api_format: str | None) -> tuple[str, str] | None:
+    """転送(3xx)の文に添える(例の名前, 接続先)。API の形式の、ひな形の表で最初の接続先を使う(REQ-433 §2)。
+
+    接続先が無いひな形(custom・CLI)と <リソース名> の目印が残るひな形は使わない。ひな形の無い形式は None(例を出さない)。
+    """
+    for key, template in PROFILE_TEMPLATES.items():
+        if template.api_format == api_format and template.base_url is not None and not has_placeholder(template.base_url):
+            return REDIRECT_EXAMPLE_NAME.get(key, PROFILE_TEMPLATE_LABEL[key]), template.base_url
+    return None
 
 
 def _lines(text: str) -> str:
@@ -874,6 +884,9 @@ def folder_to_open(path: Path) -> Path:
 
 
 def fingerprint_rows() -> list[FingerprintRow]:
+    from driftpilot.llm_analyzer import masking_fingerprint
+    config_parser_first()
+    from driftpilot.config_parser.platforms import patterns_fingerprint
     masking = masking_fingerprint()
     rows = [FingerprintRow(MASKING_TABLE, masking.count, masking.digest)]
     for name, platform in PATTERN_TABLES:
@@ -2387,8 +2400,8 @@ def save_premise(
     """「前提を保存」。保存できたら None、断ったら知らせの文(どの文にも前提の中身は入れない)。
 
     順に: 上限(改行をそろえて前後の空白を除いた文で数える) → 前提のファイルが読めるか(読めない中身を確かめずに上書きしない) →
-    設定の窓が今読んでいる伏せる語(load_settings(read_prompt=False) の extra_secret_words)で check_question
-    (設定が読めず語が分からないときは保存しない) → write_premise。空の文は確かめずに空のファイルを書く(付けない)。
+    設定が読めるか(load_settings(read_prompt=False)。語は確かめに使わない。ADR-0287) → premise_text_problem(空と長さだけ)
+    (設定が読めないときは保存しない) → write_premise。空の文は確かめずに空のファイルを書く(付けない)。
     """
     body = normalize_newlines(text).strip()
     if len(body) > PREMISE_MAX_CHARS:
@@ -2847,10 +2860,8 @@ def connection_check_start(
         return ConnectionCheckStart(path, refused=llm_check_unreadable(str(exc)))
     plan = prepare_connection_check(settings, client_factory=client_factory)
     if isinstance(plan, ConnectionCheckResult):
-        if plan.kind == "no_model" and settings.profile_id is not None:
-            # プロファイルを使っているときは、設定ファイルではなく「モデル」の欄を案内する
-            return ConnectionCheckStart(path, refused=llm_check_no_model_profile())
-        return ConnectionCheckStart(path, refused=llm_check_result(plan, config_path=path))
+        # 画面では、プロファイルのファイルが無いときも、設定ファイルでなく「モデル」の欄を案内する(REQ-433 §3)
+        return ConnectionCheckStart(path, refused=llm_check_result(plan, config_path=path, screen=True))
     store = store_name(sys.platform if platform is None else platform)
     source = llm_check_key_source(plan.key_source, store, plan.key_env_name)
     confirm = "\n".join(
@@ -2860,10 +2871,20 @@ def connection_check_start(
 
 
 def connection_check_outcome(
-    result: ConnectionCheckResult, config_path: Path, *, cli: bool = False, now: datetime | None = None
+    result: ConnectionCheckResult,
+    config_path: Path,
+    *,
+    cli: bool = False,
+    now: datetime | None = None,
+    api_format: str | None = None,
 ) -> tuple[str, bool]:
-    """結果の行に出す文(時:分を添える)と、成功か(色を変えるかどうか)。cli は CLI の形式か(CLI 向けの文にする)。"""
-    text = llm_check_result(result, config_path=config_path, cli=cli)
+    """結果の行に出す文(時:分を添える)と、成功か(色を変えるかどうか)。cli は CLI の形式か(CLI 向けの文にする)。
+
+    api_format は転送(3xx)の文に添える例の接続先を選ぶ(REQ-433 §2)。
+    """
+    text = llm_check_result(
+        result, config_path=config_path, cli=cli, screen=True, example=redirect_example(api_format)
+    )
     time = (datetime.now() if now is None else now).strftime("%H:%M")
     return llm_check_outcome_line(result, text, time), result.ok
 

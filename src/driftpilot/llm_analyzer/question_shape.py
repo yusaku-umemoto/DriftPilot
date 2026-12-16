@@ -6,9 +6,10 @@ diff_engine の型と dataclasses だけを使う(analyze と follow_up の両�
 """
 
 import dataclasses
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
+if TYPE_CHECKING:
+    from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
 
 
 @dataclasses.dataclass(frozen=True)

@@ -1,7 +1,7 @@
-"""人に渡す出力(HTML・CSV)の差分の行を伏せる(ADR-0156 決定2・3)。
+"""人に渡す出力(HTML・CSV)の差分の行をマスキングする(ADR-0156 決定2・3)。
 
 ★ 判定を新しく書かない。AI に送るときと同じ payload.py の判定の道(_Sides・_raw_line・_judge_line・_judge_parent・
-_mask_tree・show の masker.gated)をそのまま呼ぶ。伏せる表(mask_patterns)と判定(masking)を直すと、出力にも同じに効く。
+_mask_tree・show の masker.gated)をそのまま呼ぶ。マスキングの表(mask_patterns)と判定(masking)を直すと、出力にも同じに効く。
 
 | 判定 | 出力 |
 |---|---|
@@ -15,19 +15,21 @@ _mask_tree・show の masker.gated)をそのまま呼ぶ。伏せる表(mask_pat
 - 行の形(unsent_shape)は出さない。省いた行の数だけを omitted_lines に数える
 - 区間の行が取れないのに差分があるとき(PEM のかたまりを判定できない)は RedactError。出力は失敗にする
 
-既定は伏せる。伏せずに出すのは、利用者が出力のたびに選んだときだけ(ADR-0257)。そのときは判定を通さない plain_result を使う
+既定はマスキングする。マスキングせずに出すのは、利用者が出力のたびに選んだときだけ(ADR-0257)。そのときは判定を通さない plain_result を使う
 (redact_result・redact_text を通らない)。
 """
 
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
+from driftpilot.compare_parts import diff_engine_first
 from driftpilot import i18n
-from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
-from driftpilot.diff_engine.types import Diff
-from driftpilot.llm_analyzer.masking import Masker, normalize_words
+if TYPE_CHECKING:
+    from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
+    from driftpilot.diff_engine.types import Diff
+    from driftpilot.llm_analyzer.masking import Masker
 from driftpilot.llm_analyzer.payload import (
     _DROP,
     CONTEXT_LINES,
@@ -44,7 +46,6 @@ from driftpilot.llm_analyzer.payload import (
     secret_value_texts,
     unseen_target,
 )
-from driftpilot.diff_engine.secret_values import CATEGORY as SECRET_VALUES
 
 # llm_analyzer は messages を読まないので、利用者に見える文はここに持つ(日本語・英語。REQ-258)。鍵の組と差し込みの名前は両方で同じ
 _TEXTS_JA = {
@@ -52,7 +53,7 @@ _TEXTS_JA = {
     # show の差分でキーの無い行の対象。画面の言葉(messages.SM_WHOLE_ROW)と同じ
     "whole_row": "(行全体)",
     "show_gate_shape": "[show] 列 {column} の値が秘密語を含む …",
-    "no_section_rows": "区間の行が無いため、伏せる判定ができません",
+    "no_section_rows": "区間の行が無いため、マスキングの判定ができません",
 }
 _TEXTS_EN = {
     "omitted": "(not output because it may contain a secret)",
@@ -73,7 +74,7 @@ _PARENT_JOIN = " > "
 
 
 class RedactError(Exception):
-    """伏せる判定ができない(区間の行が取れないのに差分がある)。文に行の中身を入れない。"""
+    """マスキングする判定ができない(区間の行が取れないのに差分がある)。文に行の中身を入れない。"""
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,7 @@ def _dump(value: Any) -> str:
 
 
 def _masker(secret_words: Iterable[str]) -> Masker:
+    from driftpilot.llm_analyzer.masking import Masker, normalize_words
     return Masker(secret_words=normalize_words(secret_words))
 
 
@@ -149,6 +151,8 @@ def _omitted_diff(op: str, category: str) -> RedactedDiff:
 def _structured_row(
     diff: Diff, masker: Masker, sides: _Sides, rec: _Recorder, platform: str | None = None
 ) -> RedactedDiff:
+    diff_engine_first()
+    from driftpilot.diff_engine.secret_values import CATEGORY as SECRET_VALUES
     op, category = diff["op"], diff["category"]
     if category == "unparsed":
         line_path = diff["before"] if op == "removed" else diff["after"]
@@ -169,7 +173,7 @@ def _structured_row(
     if unseen_target(diff, rec):  # 対象の名前・項目に見えない文字があれば出さない(AI に送るときと同じ。REQ-422)
         return _omitted_diff(op, category)
     if category == SECRET_VALUES:
-        # 伏せる値だけが変わった行(ADR-0269)。AI に送るときと同じ判定で、同じ値は同じ記号、違う値は違う記号になる
+        # マスキングする値だけが変わった行(ADR-0269)。AI に送るときと同じ判定で、同じ値は同じ記号、違う値は違う記号になる
         shown, masked_before, masked_after = secret_value_texts(diff, masker, sides, rec)
         if masked_before is None or masked_after is None:
             return _omitted_diff(op, category)
@@ -219,16 +223,16 @@ def _raw_side(side: str, number: int | None, masker: Masker, sides: _Sides, rec:
 
 def redact_result(
     *,
-    structured: CompareResult | None,
-    raw: RawCompareResult | None,
-    show: ShowCompareResult | None,
+    structured: "CompareResult | None",
+    raw: "RawCompareResult | None",
+    show: "ShowCompareResult | None",
     before_body: Sequence[str] | None,
     after_body: Sequence[str] | None,
     raw_rows: Sequence[_RawRowLike],
     secret_words: Iterable[str],
     platform: str | None = None,
 ) -> RedactedResult:
-    """1 組の結果を伏せる。判定器(Masker)は組ごとに 1 つ(同じ値は同じ `<secret:N>`、番号は組ごとに 1 から)。
+    """1 組の結果をマスキングする。判定器(Masker)は組ごとに 1 つ(同じ値は同じ `<secret:N>`、番号は組ごとに 1 から)。
 
     before_body・after_body は区間の行(segmentation の selected.body。画面の単純比較の表と同じ行)。raw_rows は画面の
     単純比較の表の行(model.align_raw)。出すのは差分の行とその前後 CONTEXT_LINES 行だけで、ほかの行は判定もしない。
@@ -274,7 +278,7 @@ def plain_result(
     show: ShowCompareResult | None,
     raw_rows: Sequence[_RawRowLike],
 ) -> RedactedResult:
-    """伏せずに出す 1 組の結果(ADR-0257 決定2)。伏せる判定(Masker・ゲート)を一度も通さず、画面と同じ値をそのまま出す。
+    """マスキングせずに出す 1 組の結果(ADR-0257 決定2)。マスキングする判定(Masker・ゲート)を一度も通さず、画面と同じ値をそのまま出す。
 
     形は redact_result の出力とそろえる(構造化比較の行・show の行・単純比較の差分の行と前後 CONTEXT_LINES 行)。
     単純比較の文字は画面の表と同じ元の行(raw_rows の before_text・after_text)。区間の行が無くても RedactError は出さず、
@@ -300,6 +304,8 @@ def plain_result(
 
 
 def _plain_structured_row(diff: Diff) -> RedactedDiff:
+    diff_engine_first()
+    from driftpilot.diff_engine.secret_values import CATEGORY as SECRET_VALUES
     op, category = diff["op"], diff["category"]
     if category == "unparsed":
         line_path = diff["before"] if op == "removed" else diff["after"]

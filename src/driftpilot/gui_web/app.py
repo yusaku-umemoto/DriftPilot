@@ -39,9 +39,13 @@
   画像が無い・ほかの OS なら icon= を渡さない。保存したときの切り替えは WebSession.publish(--settings だけのときは
   SettingsApi の保存の後の口)が AppIcon.follow を呼ぶ
 
+- 窓を作るまでに比較の部品(diff_engine・config_parser・マスキングの表・core.compare。hier_config・pydantic を読む)を読まない
+  (ADR-0290)。窓の最初の読み込みの後に、daemon のスレッド(driftpilot-warmup)が warm_up でまとめて読んでおく(start_warmup)
+
 webview は run() の中で読む(このモジュールは pywebview 無しでも読める。テストは偽物に差し替える)。
 """
 
+import importlib
 import os
 import platform
 import sys
@@ -104,6 +108,45 @@ EXIT_WAIT_SECONDS = 2.0
 # 音声入力の子を止める処理を、終わるまで待つ時間の上限(秒。ADR-0233 決定2。止めるのは 5 秒+2 秒まで)
 VOICE_STOP_WAIT_SECONDS = 8.0
 _exit = os._exit
+
+# 窓が出た後の裏の先読み(ADR-0290 決定3・4)。窓を作るまでに読まなかった比較の部品を、daemon のスレッド 1 本で読んでおく。
+# 先読みが済む前に来た操作は、Python の import の仕組みが読み込みの済むのを待たせる(待つ画面は作らない)。
+# 先読みの中の例外は握る(窓を閉じない。今はログの口が無いので何も書かない。その部品を使う操作のときに今のエラーの出し方で出る)。
+# 窓を閉じるときに待たない(daemon)。テストはスレッドを立てる関数 start_warmup を差し替えて止める
+WARMUP_THREAD = "driftpilot-warmup"
+WARMUP_MODULES = (
+    "hier_config",
+    "pydantic",
+    "ntc_templates",
+    "textfsm",
+    "driftpilot.config_parser",
+    "driftpilot.diff_engine",
+    "driftpilot.llm_analyzer.mask_patterns",
+    "driftpilot.llm_analyzer.masking",
+    "driftpilot.llm_analyzer.analyze",
+    "driftpilot.core.compare",
+    "driftpilot.core.config_facts",
+    "driftpilot.core.state_summary",
+)
+
+
+def warm_up(modules: tuple[str, ...] | None = None) -> None:
+    """比較の部品(WARMUP_MODULES)を 1 つずつ読む。読めない部品があっても例外は出さず、残りを読む。"""
+    for name in WARMUP_MODULES if modules is None else modules:
+        try:
+            importlib.import_module(name)
+        except Exception:  # noqa: BLE001 - 先読みは窓を止めない。その部品を使う操作のときに、今のエラーの出し方で出る
+            pass
+
+
+def start_warmup() -> threading.Thread | None:
+    """先読み(warm_up)を、名前 WARMUP_THREAD の daemon のスレッド 1 本で始める。スレッドを立てられなくても例外は出さない(None)。"""
+    try:
+        thread = threading.Thread(target=warm_up, name=WARMUP_THREAD, daemon=True)
+        thread.start()
+    except Exception:  # noqa: BLE001 - 立てられなくても窓は動く(使うときに読む)
+        return None
+    return thread
 
 
 def page_path(page: str = PAGE) -> Path:
@@ -362,7 +405,16 @@ def run(
             )
             session.attach_compare(compare, window)  # 知らせ・閉じる・ファイルのダイアログと、閉じたら設定・一括比較の窓も閉じる
             # ファイルのドロップは、読み込みの後に Python の側で受ける(画面のスクリプトからパスを受け取る口は作らない)
-            window.events.loaded += lambda: watch_drop(window, compare._on_drop)
+            # 最初の読み込みの後(窓が出た後)に、比較の部品の先読みを 1 回だけ始める(ADR-0290 決定3)
+            warmed: list[bool] = []
+
+            def on_loaded() -> None:
+                if not warmed:
+                    warmed.append(True)
+                    start_warmup()
+                watch_drop(window, compare._on_drop)
+
+            window.events.loaded += on_loaded
     except Exception as exc:  # noqa: BLE001 - 窓を開く前の想定外の例外。型名だけを添えて案内して終わる
         if voice is not None:
             voice.close()

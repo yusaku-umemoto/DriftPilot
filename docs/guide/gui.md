@@ -57,9 +57,9 @@ Differences by meaning. **Summary | Table** at the top switches the view. The wi
 
 The change list (one sentence per change) is on the left, and the details of the selected change are on the right. When the window is narrower than 900px, the details appear below the list.
 
-- The list starts with **Needs attention** (passwords, ACLs, login settings, SNMP and so on), then **Added, changed, removed**, then **Grouped changes** (the same change on two or more targets). Each entry shows a mark (`+` added, `~` changed, `−` removed), the sentence, and the category and path in small text.
+- The list has two groups: **Added, changed, removed**, then **Grouped changes** (the same change on two or more targets). Each entry shows a mark (`+` added, `~` changed, `−` removed), the sentence, and the category and path in small text.
 - Click an entry or use the up and down arrow keys to select it. **Previous difference** and **Next difference** also move to the previous and next entry.
-- The chips above the list (action, **Needs attention**, category) and the **Filter by text** box narrow the list, and they work together. Text matches the sentence and the values in the details, ignoring upper and lower case.
+- The chips above the list (action, category) and the **Filter by text** box narrow the list, and they work together. Text matches the sentence and the values in the details, ignoring upper and lower case.
 - The details show the sentence, the category and path, and an item table (Item | Before | After). A changed entry shows only the items that changed; **Show unchanged items** opens all of them. A grouped change also lists its targets.
 - When a Simple compare result exists, **Original lines** shows the original lines with one line before and after, with line numbers. **Open in raw compare** moves to the Simple compare tab with that line selected.
 - **Hide the same change** and **Show only the same change** in the details of a grouped change work on all rows of that entry. **Show all** puts them back.
@@ -108,6 +108,10 @@ Timestamps and counters that change every time can be turned into rules with a *
 | **Make this line a rule for lines to ignore** | Does not compare lines like this one |
 | **Show the rules that apply to this line** | Shows which rules matched |
 | **Ask AI about this difference** | Lets you ask a question in the AI area |
+| **Hide the same change (N rows)** | Hides every row with the same mark and the same text. You can hide several kinds at once |
+| **Show only the same change (N rows)** | Shows only the rows with that change |
+
+The two "same change" items appear only when the same change is on two or more rows. While rows are hidden, the count is shown above the table and **Show all** puts them back. This only changes the view: the result, saved files and exports stay the same (hidden rows are not sent when you ask about the shown differences).
 
 When there are rules, **Active rules** appears above the table. Open it to see how many lines each rule matched and to turn rules on or off.
 
@@ -172,15 +176,15 @@ You need an AI profile first ([Settings → AI profiles](#ai-profiles)).
 
 There are two ways to ask:
 
-- **The preset question:** choose an **AI profile** and a **Prompt** at the bottom of the AI area on the right, then click **Insert prompt**. The body of the selected prompt is put in the input box below (nothing is sent). Read it, edit it if you like, then send it with the send button or Shift+Enter. A text that contains the diff mark `{{diff}}` is analyzed as the prompt for this one time, and the confirmation appears first. The AI explains the key points and the impact, for example.
-- **Your own question:** type it in the box (Shift+Enter to send, Enter for a new line). The arrow button at the bottom right of the box also sends it. The AI looks only at the differences in the tab shown now. Rows hidden by a filter are not sent. **Question target** shows what you are asking about.
+- **The preset question:** choose an **AI profile** at the top of the AI area on the right, then pick a prompt under **Prepared questions** in the **+** menu at the bottom right of the input box. The body of the prompt is put in the box (nothing is sent; if the box already has text, you are asked before it is replaced). Read it, edit it if you like, then send it with the send button below or Shift+Enter. Sending an empty box analyzes with the prompt in use. A text that contains the diff mark `{{diff}}` is analyzed as the prompt for this one time, and the confirmation appears first. The AI explains the key points and the impact, for example.
+- **Your own question:** type it in the box (Shift+Enter to send, Enter for a new line). The send button below the box also sends it (it reads **Review what is sent →** when a confirmation comes first, and **Send →** when it is sent right away). The AI looks only at the differences in the tab shown now. If you show another tab or row in the middle of a conversation and ask, that difference is added to the current conversation and the conversation continues (you can see the added difference in the confirmation). Rows hidden by a filter are not sent. **Question target** shows what you are asking about.
 
 In both cases **Confirm what will be sent to AI** appears first:
 
-<img src="../images/guide-ai-confirm-en.png" alt="The Confirm what will be sent to AI dialog, with editable instructions and the masked differences, where SNMP community names are shown as secret markers" width="800">
+<img src="../images/guide-ai-confirm-en.png" alt="The Confirm what will be sent to AI dialog, with the masked differences as cards and the folded instructions, where SNMP community names are shown as secret markers" width="800">
 
-- **Instructions (editable)** — the prompt. You can change it for this send only; **Reset** puts it back.
-- **Differences (masked, read only)** — exactly what will be sent. In the example, the SNMP community names became `<secret:1>` and `<secret:2>`.
+- Your own question is shown at the top. Open **Instructions to AI** to see the prompt; you can change it for this send only, and **Reset** puts it back.
+- The differences are exactly what will be sent, shown as one card per change. **Edit as text** lets you change them for this send only (they are then marked **Edited**). In the example, the SNMP community names became `<secret:1>` and `<secret:2>`.
 - The first line tells you how many differences are sent (`Sending 5 of 5 differences`).
 - Click **Send** or **Don't send**.
 
@@ -192,15 +196,16 @@ What DriftPilot does before sending:
 - A line where only a password or key value changed also appears in the structured comparison (`secret_values`). On screen you see the original values. The AI gets the masked form, and for lines that cannot be masked safely it is only told that the value changed.
 - Lines it cannot mask safely (unknown secret formats, PEM blocks, lines with invisible characters) are not sent at all.
 - IP addresses, host names, interface names and descriptions are not hidden.
+- Questions and prompts you write yourself are sent as written (not masked). Do not put secret values in them.
 - You can add your own words to mask in **Settings… → Settings file → Extra masked words**.
 
 Built-in prompts: **Key points and impact** (default), **Incident investigation**, **Check status** (used for `show` output). You can write your own in **Settings… → Prompt**.
 
 ### Attachments (ask with files)
 
-Below the input box in the AI area there is a list of attachments and an **Attach…** button. You can hand the AI reference files, such as a diagram or a specification, together with your question.
+With **Attach files…** in the **+** menu of the input box in the AI area, you can hand the AI reference files, such as a diagram or a specification, together with your question. The attachments are listed below the box.
 
-- **Adding files:** click **Attach…** and choose files (you can choose several). In the compare window you can also drop them. PDF, image (PNG, JPEG, GIF, WebP), Word (`.docx`) and Excel (`.xlsx`) files become attachments. Of the text files you drop, the first and the second become **Before** and **After**, and the third onwards become attachments. If you drop only attachments, Before and After stay as they are and no comparison starts. A file that cannot be read or is not an attachable type is not added; its name and the reason are shown in a notice.
+- **Adding files:** choose **+** → **Attach files…** and pick files (you can choose several). In the compare window you can also drop them. PDF, image (PNG, JPEG, GIF, WebP), Word (`.docx`) and Excel (`.xlsx`) files become attachments. Of the text files you drop, the first and the second become **Before** and **After**, and the third onwards become attachments. If you drop only attachments, Before and After stay as they are and no comparison starts. A file that cannot be read or is not an attachable type is not added; its name and the reason are shown in a notice.
 - **The list:** each entry shows the file name, its size and its kind. The **×** on the right removes it. **Clear** and closing the window empty the list (nothing is saved). When the AI window is open separately, it shows the same list.
 - **Limits:** 20 MB per file, 25 MB in total, 10 files.
 - **Which kinds can be sent to which destination:** the kinds that can be passed as files depend on the destination (the API format of the AI profile in use). An attachment that cannot be sent shows **Can't be sent to this destination** and is not sent. The list is redrawn when you switch profiles. Text files can be sent to every destination.
@@ -215,16 +220,21 @@ Below the input box in the AI area there is a list of attachments and an **Attac
   | Custom API (custom-http-json) | no | no | no |
 
 - **Sent without masking:** attachments, text files included, are sent to the AI as they are, without masking secret words. Do not attach a file that holds passwords or keys. The differences and full text of the configs you compare are still masked as before (that is separate from attachments).
-- **Lines that are not sent even in a text attachment:** a line that holds an invisible character (such as a control character) and a block of a certificate or key (from `-----BEGIN …-----` to `-----END …-----`) are not sent, even in a text attachment. The number of lines left out is shown in the attachment's heading in the sent prompt. A name that holds an invisible character is replaced by an omitted-name text.
+- **Nothing is held back in a text attachment:** a line that holds an invisible character (such as a control character) and a block of a certificate or key (from `-----BEGIN …-----` to `-----END …-----`) also reach the AI as they are in a text attachment. Do not attach a file that holds a private key or a certificate. Only a name that holds an invisible character is replaced by an omitted-name text.
 - **The answer to a send with attachments is not in the export:** the answer, the first request and the follow-up exchange of an analysis sent with attachments are not put in the masked HTML export. A single line, "Not included, because this answer came from a send with attachments that were not masked.", is shown instead (the unmasked HTML export does include them; CSV is unchanged). Saving with **Save result…** includes them as before.
 - **Confirmation before sending:** when there are attachments, the confirmation appears even if **Send to the AI automatically after comparing** is on. It starts with the band "Attachments are sent as they are, without masking", then lists the attachments to send (name, size, kind) and the ones not sent (name and reason). If you add or remove an attachment after the confirmation, nothing is sent.
+- **Large PDFs (over 100 pages):** the whole file is not sent. Only the pages related to the commands in the differences (up to 30) are picked on your computer, without AI or OCR, and sent. PDFs of 100 pages or fewer are sent whole. A **Pages to send** box appears under the PDF in the list.
+  - Leave it empty to pick automatically; the list shows, for example, "Sending original pages 821, 822, 405 (automatic)". If more than 30 pages are picked, only the first 30 are sent and you are told so.
+  - To choose the pages yourself, enter them like `800-830, 405`; the list then says "(specified)". If it cannot be read, that PDF is not sent.
+  - If the PDF has no text layer (a scan, for example) or no page matches, it says "No pages could be picked. Enter the pages to send" and that PDF is not sent. The question, the differences and the other attachments are still sent.
+  - If you change the box after the confirmation, nothing is sent. A PDF that needs a password to open, or that is damaged, cannot be attached.
 - **Follow-up questions:** when you keep asking after the first question, the same files (images, PDFs and so on) are attached every time, because the AI does not remember the earlier request. A removed attachment is not sent from the next question on. A file you add during the conversation is confirmed once before it is sent. A text attachment that went into the first question stays in the text sent for the whole conversation (the list says "Included in the prompt for this conversation"). A text attachment added after the first question shows "Will be sent from the next new question" and is not added to follow-up questions.
 
 Other options:
 
-- **Send differences + full text** also sends both files (masked). More kinds of secret may be involved, so it is off by default.
-- **Mask secret words when sending** is on by default. If you clear it, password and key values are sent unmasked (the confirmation shows a warning band). It turns back on when you change the input or compare again.
-- **Copy everything to be sent** in the confirmation copies the whole text the AI receives, including the answer-format rules.
+- **Send differences + full text** (under **Send settings** below the input box) also sends both files (masked). More kinds of secret may be involved, so it is off by default.
+- **Mask secret words when sending** (also under **Send settings**) is on by default. If you clear it, nothing is held back: password and key values, lines with invisible characters and certificate or key blocks are all sent as they are (the confirmation shows a warning band). It turns back on when you change the input or compare again.
+- **Copy the whole prompt to be sent** in the confirmation copies the whole text the AI receives, including the answer-format rules.
 - **Send to the AI automatically after comparing** (Settings → Compare and automation) skips the confirmation for the preset question. It is off by default. Your own questions are always confirmed, even when this is on.
 - **»** hides the AI area and **↗** opens it in a separate window, so the result can use the whole width.
 - If PartsPilot is installed, you can speak instead of typing with the microphone button in the box (see [Voice input](#voice-input)).

@@ -32,6 +32,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from driftpilot.llm_analyzer import pdf_pages
 from driftpilot.llm_analyzer.cli_client import CLAUDE_CODE_CLI, CODEX_CLI
 from driftpilot.llm_analyzer.custom_http import CUSTOM_HTTP_JSON
 from driftpilot.llm_analyzer.wire import ANTHROPIC_MESSAGES, CHAT_COMPLETIONS, RESPONSES
@@ -78,6 +79,8 @@ TOTAL_TOO_LARGE = "total_too_large"  # 合計の上限を超える
 TOO_MANY = "too_many"  # 数の上限を超える
 NOT_FOR_DESTINATION = "not_for_destination"  # この送り先には送れない
 NEXT_NEW_QUESTION = "next_new_question"  # 次の新しい質問から送る(続けての質問で、最初の文に入っていない文字の添付)
+PAGES_NOT_PICKED = "pages_not_picked"  # 100 ページを超える PDF で、送るページを選べなかった(ADR-0288 決定3)
+PAGES_SPEC_INVALID = "pages_spec_invalid"  # 「送るページ」の欄の書き方が読めない(ADR-0288 決定3)
 REASONS = (
     UNSUPPORTED_KIND,
     UNREADABLE,
@@ -86,6 +89,8 @@ REASONS = (
     TOO_MANY,
     NOT_FOR_DESTINATION,
     NEXT_NEW_QUESTION,
+    PAGES_NOT_PICKED,
+    PAGES_SPEC_INVALID,
 )
 
 
@@ -104,9 +109,29 @@ def kind_group(kind: str) -> str:
         raise ValueError("unknown attachment kind") from None  # 文に中身を入れない
 
 
+@dataclass(frozen=True)
+class PagePick:
+    """選んだページだけの PDF の対応(ADR-0288 決定4)。送る文の 1 行・確認・一覧に使う。
+
+    original_pages は元の PDF のページ数、pages は元のページ番号(1 始まり)の並び(送った PDF の n ページ目 = pages[n-1])、
+    auto は自動で選んだか(偽は欄に書いた)、truncated は上限で後ろを落としたか、source は元のファイルの SHA-256(一覧の件に結びつける)。
+    """
+
+    original_pages: int
+    pages: tuple[int, ...]
+    auto: bool
+    truncated: bool
+    source: str
+
+
 @dataclass(frozen=True, repr=False)
 class Attachment:
     """添付 1 つ。name はフォルダーを除いたファイル名だけ。text は文字のファイルの、読めた文(伏せる前)。
+
+    PDF だけは、次の欄を持つ(どれも repr に出さない。保存する形には入れない。ADR-0288 / REQ-438)。
+    page_count は PDF のページ数、page_texts は 100 ページを超える PDF の各ページの文字(添付したときに 1 度だけ読む。比べない)、
+    pages_spec は「送るページ」の欄の文字(比べる。欄を変えると確認のときと違う並びになる)、
+    pick は選んだページだけの PDF のときの、元のページとの対応、cache は選ぶときの作り置き(件を外す・クリア・窓を閉じると一緒に消える)。
 
     repr には種類と大きさだけを出す(名前・中身・SHA-256 は出さない)。
     """
@@ -116,6 +141,12 @@ class Attachment:
     data: bytes
     sha256: str
     text: str | None = field(default=None)
+    page_count: int | None = field(default=None, repr=False)
+    page_texts: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
+    pages_spec: str = field(default="", repr=False)
+    pick: PagePick | None = field(default=None, repr=False)
+    # 100 ページを超える PDF の作り置き(引き用の値・選んだ結果・選んだページだけの PDF)。件と一緒に消える。比べない
+    cache: pdf_pages.PageCache = field(default_factory=pdf_pages.PageCache, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name or "/" in self.name or "\\" in self.name:
@@ -128,6 +159,8 @@ class Attachment:
             raise ValueError("attachment sha256 does not match the data")
         if (self.kind == KIND_TEXT) != isinstance(self.text, str):
             raise ValueError("only a text attachment has text")
+        if self.kind != KIND_PDF and (self.page_count is not None or self.page_texts is not None or self.pages_spec or self.pick):
+            raise ValueError("only a pdf attachment has pages")
 
     @property
     def group(self) -> str:
@@ -153,9 +186,19 @@ class Refusal:
             raise ValueError("unknown refusal reason")
 
 
-def make_attachment(name: str, kind: str, data: bytes, text: str | None = None) -> Attachment:
-    """SHA-256 を計算して Attachment を作る。"""
-    return Attachment(name=name, kind=kind, data=data, sha256=digest(data), text=text)
+def make_attachment(
+    name: str,
+    kind: str,
+    data: bytes,
+    text: str | None = None,
+    *,
+    page_count: int | None = None,
+    page_texts: tuple[str, ...] | None = None,
+) -> Attachment:
+    """SHA-256 を計算して Attachment を作る。page_count・page_texts は PDF だけ(classify が読んだ値)。"""
+    return Attachment(
+        name=name, kind=kind, data=data, sha256=digest(data), text=text, page_count=page_count, page_texts=page_texts
+    )
 
 
 # --- 見分け(拡張子と先頭のバイトの両方) ---
@@ -239,6 +282,16 @@ def classify(name: str, data: bytes) -> Attachment | Refusal:
     by_magic = _magic_kind(data)
     if by_extension is not None:
         if by_magic == by_extension:
+            if by_extension == KIND_PDF:
+                # PDF は pypdf で開けるものだけ(開くのにパスワードが要る・壊れたものは、ページ数に関係なく読めないファイル。ADR-0288 決定5)。
+                # 100 ページを超えるときは、各ページの文字をここで 1 度だけ読む(送るたびに読み直さない)
+                info = pdf_pages.inspect(data)
+                if info is None:
+                    return Refusal(short, UNREADABLE)
+                made = make_attachment(short, by_extension, data, page_count=info.page_count, page_texts=info.texts)
+                if info.texts is not None:
+                    made.cache.index(info.texts)  # 引き用の値は、添付したときに 1 度だけ作る(選ぶたびには作らない)
+                return made
             return make_attachment(short, by_extension, data)
         return Refusal(short, UNSUPPORTED_KIND)  # 拡張子だけ合う
     if by_magic is not None:
@@ -329,15 +382,86 @@ class AttachmentPlan:
     files: tuple[Attachment, ...] = ()
     texts: tuple[Attachment, ...] = ()
     refused: tuple[Refusal, ...] = ()
+    # ページを選んだときの材料(差分の行と質問。REQ-438)。窓が「最初に送った差分の行」を会話の間だけ覚えるのに使う。比べない・repr に出さない
+    pick_from: "PickSource | None" = field(default=None, compare=False, repr=False)
+
+    @property
+    def picked(self) -> tuple[Attachment, ...]:
+        """files のうち、選んだページだけの PDF(元のページとの対応を持つ物。REQ-438)。"""
+        return tuple(item for item in self.files if item.pick is not None)
+
+
+@dataclass(frozen=True)
+class PickSource:
+    """100 ページを超える PDF のページを選ぶ材料(ADR-0288 決定2)。送る差分の本文の行と、質問(無ければ打った文)。全文は使わない。"""
+
+    diff_lines: tuple[str, ...] = ()
+    question: str | None = None
+
+    def __repr__(self) -> str:
+        return f"PickSource(lines={len(self.diff_lines)})"  # 差分・質問の中身は出さない
+
+
+def _needs_pick(item: Attachment) -> bool:
+    """100 ページを超える PDF(まだ選んでいない丸ごとの物)か。"""
+    return (
+        item.kind == KIND_PDF
+        and item.pick is None
+        and item.page_count is not None
+        and item.page_count > pdf_pages.PDF_WHOLE_MAX_PAGES
+    )
+
+
+def pick_pages(item: Attachment, source: PickSource) -> Attachment | Refusal:
+    """100 ページを超える PDF から、送るページだけの PDF を作る(ADR-0288 決定2・3)。
+
+    欄(pages_spec)に文字があれば、その範囲(読めなければ pages_spec_invalid)。空なら差分の行と質問から自動で選ぶ
+    (文字の層が無い・1 ページも当たらないときは pages_not_picked)。作った PDF は同じ名前の添付(pick 付き)で、
+    SHA-256 は作った PDF の値(同じ入力なら毎回同じ)。元のファイルは変えない。
+    """
+    count = item.page_count or 0
+    spec = item.pages_spec.strip()
+    if spec:
+        picked = pdf_pages.parse_pages(spec, count)
+        if picked is None or not picked.pages:
+            return Refusal(item.name, PAGES_SPEC_INVALID)
+        auto = False
+    else:
+        texts = item.page_texts
+        if not texts or not any(text.strip() for text in texts):
+            return Refusal(item.name, PAGES_NOT_PICKED)  # 文字の層が無い
+        picked = item.cache.pick(texts, source.diff_lines, source.question)
+        if not picked.pages:
+            return Refusal(item.name, PAGES_NOT_PICKED)
+        auto = True
+    try:
+        data = item.cache.subset(item.data, picked.pages)
+    except Exception:  # noqa: BLE001 - 選んだページを書き出せない PDF は読めないファイル(文に中身を入れない)
+        return Refusal(item.name, UNREADABLE)
+    return Attachment(
+        name=item.name,
+        kind=KIND_PDF,
+        data=data,
+        sha256=digest(data),
+        page_count=len(picked.pages),
+        pages_spec=item.pages_spec,
+        pick=PagePick(count, picked.pages, auto, picked.truncated, item.sha256),
+    )
 
 
 def plan_attachments(
-    attachments: Sequence[Attachment], target: str | None, *, accepts_files: bool
+    attachments: Sequence[Attachment],
+    target: str | None,
+    *,
+    accepts_files: bool,
+    pick_from: PickSource | None = None,
 ) -> AttachmentPlan:
     """添付を files・texts・refused に分ける(並びは元のまま)。
 
     文字の添付は常に texts。ほかは、接続が添付の口を持ち(accepts_files)、送り先の表で送れる物だけ files、それ以外は
     not_for_destination で refused に入れる。
+    pick_from があるとき、files に入る 100 ページを超える PDF は、選んだページだけの PDF(pick 付き)に替える
+    (選べない・欄が読めないときは refused)。pick_from が無い・100 ページ以下・PDF 以外は、今までと同じ。
     """
     files: list[Attachment] = []
     texts: list[Attachment] = []
@@ -346,10 +470,17 @@ def plan_attachments(
         if item.kind == KIND_TEXT:
             texts.append(item)
         elif accepts_files and can_send(target, item.kind):
-            files.append(item)
+            if pick_from is not None and _needs_pick(item):
+                chosen = pick_pages(item, pick_from)
+                if isinstance(chosen, Attachment):
+                    files.append(chosen)
+                else:
+                    refused.append(chosen)
+            else:
+                files.append(item)
         else:
             refused.append(Refusal(item.name, NOT_FOR_DESTINATION))
-    return AttachmentPlan(tuple(files), tuple(texts), tuple(refused))
+    return AttachmentPlan(tuple(files), tuple(texts), tuple(refused), pick_from)
 
 
 def must_confirm(attachments: Sequence[Attachment]) -> bool:
@@ -373,6 +504,7 @@ def follow_up_attachments(
     accepts_files: bool,
     first_texts: Collection[str],
     confirmed: Collection[str],
+    pick_from: PickSource | None = None,
 ) -> FollowUpAttachments:
     """続けての質問で渡す添付を選ぶ(ADR-0276 決定4。会話の間は同じ添付を毎回渡し、外したら次から渡さない)。
 
@@ -380,6 +512,8 @@ def follow_up_attachments(
     - 文字の添付: 最初の文に入れた物(first_texts = その SHA-256)は何もしない(送る文に入ったまま)。
       入っていない物は送る文に入れず、next_new_question で返す(続けての質問の文を作る道に文字の添付を差し込まない)
     - needs_confirm: 渡すファイルの SHA-256 が confirmed(確認で見せた添付の SHA-256)に無いものがあれば真
+    - pick_from があるとき、100 ページを超える PDF は、その時の差分と質問で選び直した PDF を渡す(ADR-0288 決定4)。
+      選び直した PDF の SHA-256 が見せた物に無ければ、needs_confirm が真になる
     """
     files: list[Attachment] = []
     refused: list[Refusal] = []
@@ -388,7 +522,14 @@ def follow_up_attachments(
             if item.sha256 not in first_texts:
                 refused.append(Refusal(item.name, NEXT_NEW_QUESTION))
         elif accepts_files and can_send(target, item.kind):
-            files.append(item)
+            if pick_from is not None and _needs_pick(item):
+                chosen = pick_pages(item, pick_from)
+                if isinstance(chosen, Attachment):
+                    files.append(chosen)
+                else:
+                    refused.append(chosen)
+            else:
+                files.append(item)
         else:
             refused.append(Refusal(item.name, NOT_FOR_DESTINATION))
     needs = any(item.sha256 not in confirmed for item in files)

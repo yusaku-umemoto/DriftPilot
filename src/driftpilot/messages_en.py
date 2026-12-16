@@ -529,6 +529,14 @@ def batch_summary_lines(summary: BatchSummary, exit_code: int) -> list[str]:
     return lines
 
 
+def batch_unpaired_line(before_only: int, after_only: int) -> str:
+    """One line after the summary when some files exist on one side only (counted as a difference in the exit code)."""
+    return (
+        f"Files on one side only: {before_only + after_only} (before only {before_only}, after only {after_only}). "
+        "They were not compared, so the exit code is the same as for a difference"
+    )
+
+
 def batch_cancel_accepted() -> str:
     return "Stop request accepted. It will stop when the pair being compared now finishes (press Ctrl+C again to stop immediately)"
 
@@ -789,10 +797,18 @@ LLM_CANCELLED_AFTER_SEND = "Cancelled after sending, so there is no answer"
 # When the API returns 429 (ADR-0168 decision 4). "(HTTP 429)" is always appended last. Seconds are not saved
 LLM_RATE_LIMITED = "The AI rate limit was reached"
 RATE_LIMIT_STATUS = 429
+# When the API returns a redirect (3xx; REQ-433). Waiting does not help; the base URL is wrong, so point at checking it.
+# The range is the same as REDIRECT_STATUS_CODES in llm_analyzer.connection_check (messages does not import llm_analyzer, so it is repeated here)
+LLM_REDIRECTED = "The base URL redirected to another URL. Check that the base URL is the API's URL"
+REDIRECT_STATUS_CODES = range(300, 400)
 
 
 def _rate_limited(llm: LlmAnalysis) -> bool:
     return llm.reason == "api_error" and llm.detail.get("status_code") == RATE_LIMIT_STATUS
+
+
+def _is_redirect(reason: str | None, status_code: object) -> bool:
+    return reason == "api_error" and type(status_code) is int and status_code in REDIRECT_STATUS_CODES
 
 
 def llm_rate_limited(retry_after: int | None, *, cli: bool = False) -> str:
@@ -827,6 +843,8 @@ def llm_reason(llm: LlmAnalysis) -> str:
         # Saved result, Batch compare column, CLI text field (seconds are not saved, so not shown; ADR-0168 decision 4)
         text = f"{LLM_RATE_LIMITED}. Wait a while, then try again"
     status_code = llm.detail.get("status_code")
+    if _is_redirect(llm.reason, status_code):
+        text = LLM_REDIRECTED
     return f"{text} (HTTP {status_code})" if status_code is not None else text
 
 
@@ -2079,28 +2097,56 @@ CLI_MODEL_HINT = {
 }
 
 
-def llm_check_result(result: ConnectionCheckResult, *, config_path: Path, cli: bool = False) -> str:
+# Names shown in "example: …" of the redirect message (REQ-433). Templates not listed here use their PROFILE_TEMPLATE_LABEL
+REDIRECT_EXAMPLE_NAME = {"anthropic": "Claude"}
+
+
+def _check_field_names(*, screen: bool, model: bool, base_url: bool) -> str:
+    """Words that point at the fields to fix in connection test messages. The window uses field names only; the command also adds the settings-file keys (REQ-433 §3)."""
+    fields = [f'"{name}"' for name, wanted in ((SETTINGS_FIELD_MODEL, model), (SETTINGS_FIELD_BASE_URL, base_url)) if wanted]
+    keys = [key for key, wanted in (("llm.model", model), ("llm.base_url", base_url)) if wanted]
+    text = f'{" and ".join(fields)} under "{PROFILES_TITLE}"'
+    return text if screen else f"{text} ({' and '.join(keys)} in the settings file)"
+
+
+def llm_check_result(
+    result: ConnectionCheckResult,
+    *,
+    config_path: Path,
+    cli: bool = False,
+    screen: bool = False,
+    example: tuple[str, str] | None = None,
+) -> str:
     """For each kind, what happened and what to do next. config_path is the per-user settings file (hint for no_model).
 
     cli is whether the type is a CLI type. For CLI not found, timeout, or error, a CLI-specific message is used.
+    screen is whether the settings window called this (REQ-433). The window points at field names only; the command (driftpilot llm-check) also adds the settings-file keys.
+    example is (name, base URL) added to the redirect (3xx) message. Without it, no "example: …" is added.
     """
     kind = result.kind
     if kind == "cli_not_found" or (cli and kind == "unavailable"):
         return LLM_CHECK_CLI_NOT_FOUND
     if cli and kind == "connection":
         return LLM_CHECK_CLI_TIMEOUT
-    if cli and kind in ("error", "auth", "not_found", "rate_limited"):
+    if cli and kind in ("error", "auth", "not_found", "rate_limited", "redirect"):
         return LLM_CHECK_CLI_ERROR
     if kind == "ok":
         return "Connected. AI analysis can be used with these settings (the response content is not shown)."
     if kind == "auth":
         return "The key was not accepted. Check that the key is correct and that it has permission to use this model."
     if kind == "not_found":
-        return "The model or base URL was not found (404). Check llm.model and llm.base_url in the settings file."
+        fields = _check_field_names(screen=screen, model=True, base_url=True)
+        return f"The model or base URL was not found (404). Check {fields}."
     if kind == "rate_limited":
         return "The rate limit or billing limit has been reached (429). Wait a while, or check your plan and billing status."
     if kind == "connection":
-        return "Could not connect to the base URL. Check the network and llm.base_url in the settings file."
+        fields = _check_field_names(screen=screen, model=False, base_url=True)
+        return f"Could not connect to the base URL. Check the network and {fields}."
+    if kind == "redirect":
+        # The redirect target (Location) is not put in the text (the content is not shown). The example is the base URL of the template for the API type
+        code = f" (status code {result.status_code})" if result.status_code is not None else ""
+        hint = f" (example: {example[0]} is {example[1]})" if example is not None else ""
+        return f"The base URL redirected to another URL{code}. Check that the base URL is the API's URL{hint}."
     if kind == "error":
         code = f" (status code {result.status_code})" if result.status_code is not None else ""
         return f"The base URL returned an error{code}. Wait a while, then try again."
@@ -2110,7 +2156,12 @@ def llm_check_result(result: ConnectionCheckResult, *, config_path: Path, cli: b
             'Save the key with "Save to key store" in the settings window, or set the profile\'s environment variable name.'
         )
     if kind == "no_model":
-        return f"{STATUS_NO_MODEL}. Nothing was sent. Write the model name in llm.model of the settings file ({config_path})."
+        if screen:
+            return llm_check_no_model_profile()
+        return (
+            f'{STATUS_NO_MODEL}. Nothing was sent. Enter a model name in "{SETTINGS_FIELD_MODEL}" under "{PROFILES_TITLE}" '
+            f"(llm.model in the settings file {config_path})."
+        )
     if kind == "unavailable":
         return f"{NO_LLM_EXTRA}. Nothing was sent. Install it with {LLM_EXTRA_INSTALL}."
     if kind == "placeholder_base_url":
@@ -2294,14 +2345,44 @@ LLM_PREVIEW_DONT_SEND = "Don't send"
 LLM_PREVIEW_CHANGED = "The confirmation changed. Nothing was sent. Check the new confirmation and choose again."
 # The confirmation before sending lets the user edit the instructions (REQ-266 / ADR-0193 decision 4). pywebview compare window and AI window only
 LLM_PREVIEW_INSTRUCTIONS = "Instructions (editable)"
-LLM_PREVIEW_INSTRUCTIONS_AFTER = "Question and more instructions (editable)"
-LLM_PREVIEW_DIFF = "Differences (masked, read only)"
-LLM_PREVIEW_FULL = "Full text after the change (masked, read only)"
-LLM_PREVIEW_ATTACHMENT = "Text attachments (not masked, read only)"
+# Titles of the boxes in the confirmation before sending (REQ-431 / ADR-0284 decision 5; no "(editable)" or "(read only)")
+LLM_PREVIEW_FULL = "Full text after the change"
+LLM_PREVIEW_ATTACHMENT = "Text attachment contents (not masked, read only)"
 LLM_PREVIEW_RESET = "Reset"
-LLM_PREVIEW_EDIT_NOTE = "You can edit the instructions for this send only. The differences cannot be edited."
-# "Copy everything to be sent" in the confirmation before sending (ADR-0270 decision 3). Includes the answer-format rules not shown in the boxes
-LLM_PREVIEW_COPY = "Copy everything to be sent"
+# Layout, boxes and operations of the confirmation before sending (REQ-431 / ADR-0284 decisions 1-5)
+LLM_PREVIEW_SUMMARY_HEAD = "Content to send to AI: "
+LLM_PREVIEW_QUESTION = "Question to AI"
+LLM_PREVIEW_INSTRUCTIONS_FOLD = "Instructions to AI"
+LLM_PREVIEW_EDIT_AS_TEXT = "Edit as text"
+LLM_PREVIEW_VIEW_AS_CARDS = "View as cards"
+LLM_PREVIEW_EDITED_MARK = "Edited"
+LLM_PREVIEW_MASKED_MARK = "After masking"
+LLM_PREVIEW_SHOW_CONTEXT = "Show surrounding lines"
+LLM_PREVIEW_CARD_BEFORE = "Before"
+LLM_PREVIEW_CARD_AFTER = "After"
+# One band when the send is unmasked and has attachments (ADR-0284 decision 5)
+LLM_PREVIEW_SEND_BAND_TITLE = "Sending without masking"
+LLM_PREVIEW_SEND_BAND = "Password and key values in the differences, and the contents of the attachments, reach the AI as they are"
+
+
+def llm_preview_diff_title(count: int) -> str:
+    """Title of the differences box in the confirmation (the number of differences to send)."""
+    return f"Differences: {count}"
+
+
+def llm_preview_attach_count(count: int) -> str:
+    """Title of the attachments box and the attachment part of the one-line summary (the number of attachments to send)."""
+    return f"Attachments: {count}"
+
+
+def llm_preview_summary_line(summary: str, attachments: int) -> str:
+    """The one line under the title (ADR-0284 decision 1). summary is the existing summary; attachments is the number to send (0 leaves the attachment part out)."""
+    line = f"{LLM_PREVIEW_SUMMARY_HEAD}{summary}"
+    return f"{line} · {llm_preview_attach_count(attachments)}" if attachments > 0 else line
+
+
+# "Copy the whole prompt to be sent" in the confirmation before sending (ADR-0270 decision 3). Includes the answer-format rules not shown in the boxes
+LLM_PREVIEW_COPY = "Copy the whole prompt to be sent"
 LLM_PREVIEW_COPY_DONE = "Copied (including the answer-format rules)"
 # Band in the confirmation when secret words are sent unmasked (ADR-0270 decision 2)
 LLM_PREVIEW_UNMASKED = "Secret words will be sent unmasked. Password and key values reach the AI as they are."
@@ -2613,6 +2694,8 @@ def follow_up_failed(
     text = _LLM_REASON.get(reason, f"Reason: {reason}")
     if reason == "api_error" and status_code == RATE_LIMIT_STATUS:
         text = llm_rate_limited(retry_after)
+    if _is_redirect(reason, status_code):
+        text = LLM_REDIRECTED
     body = f"Could not ask the AI: {text} ({detail})"
     if has_api_text:
         body += f'. The text returned by the API is in "{COMPARE_API_ERROR_TITLE}" below the AI area'
@@ -2646,17 +2729,15 @@ COMPARE_MULTI_SPLIT_LABEL = "Divider between the command pairs and the compare t
 # Note when the answer is stopped at what has arrived (ADR-0157 decision 7). Shown below the partial answer bubble
 COMPARE_PARTIAL_STOPPED = "Stopped. This is a partial answer. Not saved."
 COMPARE_AI_EMPTY = (
-    'After comparing, click "Insert prompt" and the selected prompt (the preset question) is put in the box below. Read it, edit it if you like, then send it. '
+    'After comparing, choose a prepared question from the "+" menu in the box below and its text is put in the box. Read it, edit it if you like, then send it. '
     "Type a question in the box and send it, and the AI examines only the differences shown now."
 )
 COMPARE_AI_INPUT = "Question for the AI (asks about the differences shown now)"
-COMPARE_AI_INPUT_HINT = "Shift+Enter to send, Enter for a new line"
 COMPARE_AI_SEND = "Send the question (Shift+Enter)"
 COMPARE_AI_PROFILE = "AI profile"
-COMPARE_AI_PROMPT = "Prompt"
-COMPARE_AI_ANALYZE = "Analyze with preset question"  # button of the batch compare window (the compare window and AI window use "Insert prompt" below. REQ-410)
+COMPARE_AI_PROMPT = "Prompt"  # Name of the select box in the batch compare window (the compare window and AI window choose it in the "+" menu. REQ-434)
+COMPARE_AI_ANALYZE = "Analyze with preset question"  # button of the batch compare window (the compare window and AI window use the "+" menu of the input box. REQ-434)
 # Button when the box is empty (REQ-410 / ADR-0275). Pressing it puts the body of the selected prompt in the box (nothing is sent)
-COMPARE_AI_INSERT_PROMPT = "Insert prompt"
 # Why the text in the box is refused before it is sent as this one-time prompt, when it has {{diff}} (REQ-410 section 3). No text content
 _COMPARE_BOX_PROMPT_PROBLEM = {
     "type": "must be a string",
@@ -2674,9 +2755,6 @@ def compare_box_prompt_invalid(kind: str) -> str:
 
 
 # Button names when a question is typed, and texts for when it cannot be pressed or the target differs (REQ-312 / ADR-0218 decision 3). No question content
-COMPARE_AI_ASK_SHOWN = "Ask about the shown differences"
-COMPARE_AI_ASK_FOLLOW_UP = "Ask a follow-up"
-COMPARE_AI_ASK_TARGET_NOTE = "The display differs from the previous answer, so this is sent as a new question (the previous conversation is cleared)."
 COMPARE_AI_SHOWN_UNREAD = "The shown content could not be read. Select the tab again."
 COMPARE_AI_SHOWN_UNPARSED = "Lines not structured are not differences, so they cannot be asked about."
 COMPARE_AI_SHOWN_ROW = "This row (a pair not sent to AI, a segment with no partner, or a one-time command) cannot be asked about."
@@ -2691,6 +2769,56 @@ COMPARE_AI_TARGET_WHOLE = "All command results (selected pairs)"
 COMPARE_AI_ROW_QUESTION = "Please explain what this difference means and how it affects things"
 
 
+# AI pane redesign (REQ-434 / ADR-0285)
+COMPARE_AI_TARGET_PREFIX = "Question target: "
+COMPARE_AI_TARGET_LABEL = "Question target"
+# Text of the send button (decided by Python: "review" when a confirmation is shown before sending, "send" when it is sent at once)
+COMPARE_AI_BUTTON_CONFIRM = "Review what is sent →"
+COMPARE_AI_BUTTON_SEND = "Send →"
+COMPARE_AI_PLACEHOLDER_FOLLOW_UP = "Ask a follow-up"
+COMPARE_AI_BLANK_REASON = "Enter a question"  # Why the send button is disabled when there is a conversation and the field is empty
+COMPARE_AI_SEND_SETTINGS = "Send settings ▾"
+COMPARE_AI_MARK_FULL = "Full text too"
+COMPARE_AI_MARK_UNMASKED = "No masking"
+# One band, shown even when the send settings are closed
+COMPARE_AI_BAND_UNMASKED_ATTACH = "Password and key values and the contents of attached files reach the AI as they are"
+COMPARE_AI_BAND_UNMASKED = "Password and key values reach the AI as they are"
+COMPARE_AI_BAND_ATTACH = "Attached files reach the AI as they are, without masking"
+# The "+" menu inside the input field
+COMPARE_AI_PLUS_LABEL = "Attachments and prepared questions"
+COMPARE_AI_PLUS_ATTACH = "Attach files…"
+COMPARE_AI_PLUS_PROMPTS = "Prepared questions"
+COMPARE_AI_PLUS_USED = "In use"
+COMPARE_AI_PROMPT_REPLACE = "Replace the text in the input field with the prepared question?"
+COMPARE_AI_PROMPT_REPLACE_YES = "Replace"
+COMPARE_AI_PROMPT_REPLACE_NO = "Keep my text"
+COMPARE_AI_ROW_CLEAR = "Back to asking about all the shown differences"
+COMPARE_AI_ADDED_LABEL = "Added differences"
+# Adding differences to the conversation failed because the rebuild of the first send did not match (not sent. Same handling as COMPARE_FULL_TEXT_MISMATCH)
+COMPARE_ADDED_DIFF_MISMATCH = "Could not build the differences to add. Compare again before sending."
+
+
+def compare_ai_key_hint(button: str) -> str:
+    """The small key hint under the input field. button is the text of the send button (shown without the " →")."""
+    return f"Enter for a new line, Shift+Enter: {button.removesuffix(' →').lower()}"
+
+
+def compare_ai_placeholder_empty(name: str) -> str:
+    """Dim text of the empty input field when there is no answer yet. name is the prompt in use."""
+    return f'If you send it empty, "{name}" is used for the analysis'
+
+
+def compare_ai_fold(count: int, head: str) -> str:
+    """Text of the folded earlier conversation row (the screen adds "▶ "). head is the first 30 characters of the first question."""
+    return f"Earlier conversation: {count} · {head}"
+
+
+def compare_ai_row_title(row: tuple[int | None, int | None]) -> str:
+    """Title of the mark for the one row chosen with a right click (for example "Simple compare after line 1393"). No line text."""
+    parts = [f"{label} line {no}" for label, no in zip(("before", "after"), row) if no is not None]
+    return f"{COMPARE_AI_TARGET_RAW} {', '.join(parts)}"
+
+
 def compare_ai_target(
     kind: str,
     category: str | None = None,
@@ -2700,6 +2828,7 @@ def compare_ai_target(
     """Shown in the AI pane as "Question target: ..." (screen only; not included in the sent text). kind is structured, raw or whole.
 
     row is (before line number, after line number) when asking about only one row of the simple comparison. No line text (REQ-366 section 6).
+    Can be used as the prefix (COMPARE_AI_TARGET_PREFIX) and the name (the screen shows only the name in bold. REQ-434).
     """
     if kind == "whole":
         name = COMPARE_AI_TARGET_WHOLE
@@ -2712,7 +2841,7 @@ def compare_ai_target(
         if row is not None:
             parts = [f"{label} line {no}" for label, no in zip(("before", "after"), row) if no is not None]
             name = f"{name}, this line only ({', '.join(parts)})"
-    return f"Question target: {name}"
+    return f"{COMPARE_AI_TARGET_PREFIX}{name}"
 
 # Choose which command pairs to send to AI in a multi-command compare (REQ-265, ADR-0193 decision 3)
 COMPARE_AI_NO_PAIRS = "Select at least one command pair to send to AI."
@@ -2724,12 +2853,12 @@ def compare_send_pairs(on: int, total: int) -> str:
 
 
 def compare_same_hidden(count: int, kinds: int) -> str:
-    """The line above the structured table while the same changes are hidden (REQ-389 section 4)."""
+    """The line above the structured table while the same changes are hidden (REQ-389 section 4). The raw table uses the same text (REQ-443)."""
     return f"{count} rows of the same changes are hidden ({kinds} {'kind' if kinds == 1 else 'kinds'})"
 
 
 def compare_same_only(count: int) -> str:
-    """The line above the structured table while showing only the same change (REQ-389 section 4)."""
+    """The line above the structured table while showing only the same change (REQ-389 section 4). The raw table uses the same text (REQ-443)."""
     return f"Showing only {count} rows of the same change"
 
 
@@ -2737,6 +2866,8 @@ def compare_same_only(count: int) -> str:
 COMPARE_FILTER_BLANK = "(Blanks)"
 COMPARE_FILTER_OVER = "More than 1,000 values. Narrow them down with the search."
 COMPARE_FILTER_RAW_BLOCKED = "Not available while filtered. Clear filters to restore it."
+# While only the same change is hidden in the raw table (no Mark/text filter): why "Differences only" cannot be used (REQ-443 / ADR-0292 decision 3)
+COMPARE_FILTER_RAW_SAME_BLOCKED = "Not available while the same change is hidden. Use Show all to restore it."
 # Values of the Mark column of the raw table (keys are screen_model.column_filters.RAW_MARK_VALUES)
 COMPARE_FILTER_RAW_VALUES = {
     "changed": "Changed (~)",
@@ -2764,9 +2895,8 @@ def compare_filtered_no_match(columns: Sequence[str]) -> str:
 CHARACTER_NAME = "Mirarin"
 CHARACTER_AVATAR_TITLE = "The answer is written by the model of the selected AI profile"
 COMPARE_AI_ANALYZE_CHARACTER = "Ask Mirarin the preset question"
-COMPARE_AI_INSERT_PROMPT_CHARACTER = "Insert Mirarin's prompt"  # REQ-410. "Insert prompt" when the character name is shown
 COMPARE_AI_EMPTY_CHARACTER = (
-    'After comparing, click "Insert Mirarin\'s prompt" and the selected prompt (the preset question) is put in the box below. Read it, edit it if you like, then send it. '
+    'After comparing, choose a prepared question from the "+" menu in the box below and its text is put in the box. Read it, edit it if you like, then send it. '
     "Type a question in the box and send it, and Mirarin examines only the differences shown now."
 )
 COMPARE_COPY = "Copy"
@@ -2814,7 +2944,7 @@ def COMPARE_FIRST_REQUEST_AUTO(name: str) -> str:  # noqa: N802 (name as in REQ-
 
 def COMPARE_FIRST_REQUEST_EDITED(text: str) -> str:  # noqa: N802 (name as in REQ-266 section 4)
     """Text of the first request bubble when sent with edited instructions (REQ-266 section 4). text is the unedited text, which this adds to."""
-    return f"{text} (instructions edited)"
+    return f"{text} (sent content edited)"
 
 
 # Spoken name of the first request bubble (same "Question" as the follow-up bubble)
@@ -2842,9 +2972,7 @@ def instruction_too_long(max_chars: int) -> str:
 # No sentence includes the full text or the question contents.
 COMPARE_FULL_TEXT = "Send differences + full text"
 # Short note under the checkbox, shown only while it is on
-COMPARE_FULL_TEXT_NOTE = "Sending the full text adds more lines that match secrets that cannot be masked. IP addresses, hostnames and descriptions are sent as they are."
 # Note when "Mask secret words when sending" is cleared (ADR-0270 decision 2)
-COMPARE_SEND_UNMASKED_NOTE = "Secret words will be sent unmasked. Password and key values reach the AI as they are. Lines with invisible characters and certificate blocks are still not sent."
 # Rebuilding the full text for a follow-up question failed or the numbering was off
 COMPARE_FULL_TEXT_MISMATCH = "Could not build the full text. Compare again, then send."
 # Reasons the option cannot be selected (note right under the checkbox, and title)
@@ -2867,7 +2995,7 @@ def COMPARE_FULL_TEXT_PAIR(name: str) -> str:  # noqa: N802 (name fixed by REQ-2
 COMPARE_HANDED_ANSWER_TITLE = "Batch compare answer"
 # The re-compared differences differ from what batch compare sent, so the answer was not attached
 COMPARE_HANDED_ANSWER_UNUSED = (
-    "The differences are different from what batch compare sent, so the batch compare answer was not used. Send again with \"Insert prompt\"."
+    "The differences are different from what batch compare sent, so the batch compare answer was not used. Send again with the send button in the AI pane."
 )
 
 
@@ -2925,10 +3053,20 @@ GUI_WEB_TEXTS.update(
         "character.name": CHARACTER_NAME,
         "character.avatar.title": CHARACTER_AVATAR_TITLE,
         "compare.ai.input": COMPARE_AI_INPUT,
-        "compare.ai.input.hint": COMPARE_AI_INPUT_HINT,
         "compare.ai.send": COMPARE_AI_SEND,
         "compare.ai.profile": COMPARE_AI_PROFILE,
-        "compare.ai.prompt": COMPARE_AI_PROMPT,
+        # AI pane redesign (REQ-434). The dim text of the input field, the send button text and the key hint come from Python in the view
+        "compare.ai.send_settings": COMPARE_AI_SEND_SETTINGS,
+        "compare.ai.target_label": COMPARE_AI_TARGET_LABEL,
+        "compare.ai.mark.full": COMPARE_AI_MARK_FULL,
+        "compare.ai.mark.unmasked": COMPARE_AI_MARK_UNMASKED,
+        "compare.ai.plus": COMPARE_AI_PLUS_LABEL,
+        "compare.ai.plus.attach": COMPARE_AI_PLUS_ATTACH,
+        "compare.ai.plus.prompts": COMPARE_AI_PLUS_PROMPTS,
+        "compare.ai.replace.title": COMPARE_AI_PLUS_PROMPTS,
+        "compare.ai.replace.body": COMPARE_AI_PROMPT_REPLACE,
+        "compare.ai.replace.yes": COMPARE_AI_PROMPT_REPLACE_YES,
+        "compare.ai.replace.no": COMPARE_AI_PROMPT_REPLACE_NO,
         "compare.button.copy": COMPARE_COPY,
         "compare.settings": COMPARE_SETTINGS,
         "compare.mode": COMPARE_MODE,
@@ -4474,6 +4612,11 @@ def update_not_writable(place: str) -> str:
     )
 
 
+def update_no_space(place: str) -> str:
+    """Return the text for when the install volume does not have enough free space for the new version."""
+    return f"Not enough free space to replace DriftPilot ({place}). Free up some space, then update again"
+
+
 # Progress of "Update" on the Update tab and the confirmation window (REQ-253 section 7)
 UPDATE_TITLE = "Update"
 UPDATE_VERIFYING = "Verifying…"
@@ -5084,6 +5227,7 @@ CLI_BATCH_HELP = {
     "llm_dry_run": "Show the summary of what would be sent to the AI (with values masked) and the shapes of lines that are not sent. Nothing is sent to the AI",
     "llm_max_diffs": "Maximum number of differences to send to the AI per pair. 1 or more (default: llm.max_diffs in the per-user settings file config.toml, otherwise {default})",
     "llm_max_total_diffs": "Maximum total number of differences to send to the AI across all pairs. If exceeded, nothing is sent. 1 or more (default: llm.max_total_diffs in the per-user settings file config.toml, otherwise {default})",
+    "jobs": "Compare pairs side by side in up to N separate processes. An integer of 1 or more (default: 1 = one at a time. Never more than the number of CPUs and the number of pairs. Not used together with AI analysis)",
 }
 
 # Errors for combinations of arguments
@@ -5100,6 +5244,17 @@ CLI_BATCH_NO_PAIRS = "There are no paired files"
 CLI_BATCH_PAIR_NOT_RUN = "The comparison has not been run. To run it for these pairs, add --confirm. To save them as a manifest file, add --write-manifest PATH"
 CLI_BATCH_SAVE_STOPPED = "Not saved because the run was stopped"
 CLI_BATCH_NONE = "(none)"
+CLI_BATCH_JOBS_POSITIVE = "Must be an integer of 1 or more"
+
+
+def batch_jobs_llm_sequential() -> str:
+    """Notice (one line on standard error): with AI analysis, pairs are compared one at a time even if --jobs is 2 or more."""
+    return "Pairs are compared one at a time together with AI analysis (--jobs is not used)"
+
+
+def batch_jobs_fallback() -> str:
+    """Notice (one line on standard error): the comparison could not run in other processes, so it continues one at a time."""
+    return "Could not compare in separate processes, so pairs are compared one at a time"
 
 
 def cli_batch_err_only_when_comparing(names: str) -> str:
@@ -6146,7 +6301,6 @@ STRUCTURED_VALUE_NAMES = {
 STRUCTURED_EMPTY_VALUE = "(none)"
 STRUCTURED_JOIN = ", "
 STRUCTURED_LINE_ITEM = "Line"
-STRUCTURED_GROUP_ATTENTION = "Needs attention"
 STRUCTURED_GROUP_CHANGES = "Added, changed, removed"
 STRUCTURED_GROUP_GROUPED = "Grouped changes"
 
@@ -6193,10 +6347,6 @@ def structured_list_op_chip(op: str, count: int) -> str:
     return f"{names[op]} {count}"
 
 
-def structured_list_attention_chip(count: int) -> str:
-    return f"{STRUCTURED_GROUP_ATTENTION} {count}"
-
-
 def structured_list_category_chip(name: str, count: int) -> str:
     return f"{name} {count}"
 
@@ -6218,7 +6368,18 @@ ATTACH_REASONS = {
     "too_many": "Up to 10 files",
     "not_for_destination": "Can't be sent to this destination",
     "next_new_question": "Will be sent from the next new question",
+    # Page picking for a PDF over 100 pages (REQ-438 / ADR-0288 decision 3)
+    "pages_not_picked": "No pages could be picked. Enter the pages to send",
+    "pages_spec_invalid": "The pages to send can't be read (example: 800-830, 405)",
 }
+# The "Pages to send" field for a PDF over 100 pages (REQ-438 / ADR-0288 decisions 3 and 4). The text comes from Python (JavaScript holds none)
+ATTACH_PAGES_LABEL = "Pages to send"
+ATTACH_PAGES_EMPTY_HINT = "Leave empty to pick automatically (example: 800-830, 405)"
+ATTACH_PAGES_TRUNCATED = "Too many pages were picked, so only the first {limit} pages are sent"
+ATTACH_PAGES_ORIGINAL_JOIN = ", "
+ATTACH_PAGES_SENT = "Sending original pages {pages}{mark}"
+ATTACH_PAGES_MARK_AUTO = " (automatic)"
+ATTACH_PAGES_MARK_GIVEN = " (specified)"
 # A text attachment that went into the first prompt stays in the prompt for the whole conversation (never told by color alone)
 ATTACH_IN_PROMPT = "Included in the prompt for this conversation"
 # Kind names shown in the list and in the confirmation
@@ -6232,7 +6393,7 @@ ATTACH_KIND_LABELS = {
 ATTACH_SIZE_BYTES = "{n} bytes"
 # Confirmation before sending (ADR-0276 decision 5). Attachments, text files included, are sent without masking (decision of 2026-12-12)
 LLM_PREVIEW_ATTACH_BAND = "Attachments are sent as they are, without masking"
-LLM_PREVIEW_ATTACH_SENT = "Attachments to send"
+LLM_PREVIEW_ATTACH_SENT = "Attachments"
 LLM_PREVIEW_ATTACH_NOT_SENT = "Attachments not sent"
 # A follow-up question whose attachments changed after the confirmation (not sent)
 FOLLOW_UP_ATTACH_CHANGED = "The attachments changed after the confirmation, so nothing was sent. Ask again"
@@ -6256,3 +6417,14 @@ def attach_size(size: int) -> str:
 def attach_refused_line(name: str, reason: str) -> str:
     """One line of the notice for a file that was not added ("name: reason"). reason is a key of ATTACH_REASONS."""
     return f"{name}: {ATTACH_REASONS[reason]}"
+
+
+def attach_pages_sent(pages: "Sequence[int]", auto: bool) -> str:
+    """Text of the pages that will be sent ("Sending original pages 821, 822, 405 (automatic)"; "(specified)" when typed in the field. REQ-438 section 6)."""
+    joined = ATTACH_PAGES_ORIGINAL_JOIN.join(str(number) for number in pages)
+    return ATTACH_PAGES_SENT.format(pages=joined, mark=ATTACH_PAGES_MARK_AUTO if auto else ATTACH_PAGES_MARK_GIVEN)
+
+
+def attach_pages_truncated(limit: int) -> str:
+    """Text shown when the pages after the limit were dropped (REQ-438 section 6.3)."""
+    return ATTACH_PAGES_TRUNCATED.format(limit=limit)

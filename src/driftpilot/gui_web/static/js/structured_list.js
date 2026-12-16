@@ -81,25 +81,22 @@ export function reselect(order, posOf, previousPos) {
   return before < 0 ? -1 : order[before];
 }
 
-// 押されたチップ・文字から、Python の filter_structured_list に渡す 4 つの値 [ops, attention, category, text] を作る。
-// state は view.structured_list（ops・attention・category・text）。change は次のどれか:
-// { op: 鍵 }（押して入れる・外す）・{ attention: true }（入れる・外す）・{ category: 鍵か null }・{ text: 文字 }
+// 押されたチップ・文字から、Python の filter_structured_list に渡す 3 つの値 [ops, category, text] を作る。
+// state は view.structured_list（ops・category・text）。change は次のどれか:
+// { op: 鍵 }（押して入れる・外す）・{ category: 鍵か null }・{ text: 文字 }
 export function nextFilter(state, change) {
   let ops = [...state.ops];
-  let attention = state.attention;
   let category = state.category;
   let word = state.text;
   if (Object.hasOwn(change, "op")) {
     ops = ops.includes(change.op) ? ops.filter((op) => op !== change.op) : [...ops, change.op];
     ops = OP_KEYS.filter((op) => ops.includes(op));
-  } else if (Object.hasOwn(change, "attention")) {
-    attention = !attention;
   } else if (Object.hasOwn(change, "category")) {
     category = change.category;
   } else if (Object.hasOwn(change, "text")) {
     word = change.text;
   }
-  return [ops, attention, category, word];
+  return [ops, category, word];
 }
 
 // 元の設定の行: 見つかった単純比較の行の番号（hits）と、その前後 1 行の、番号の昇順の [{index, hit}]（hit は見つかった行）。count は単純比較の行の数
@@ -164,7 +161,7 @@ export function createStructuredList(deps) {
   const { $, texts, act, lookup, canFindSource, rawCount, rawCells, openRaw, onChange, onRepaint } = deps;
   const wrap = $("structured-list-wrap");
   const table = $("structured-list-table");
-  let data = { items: [], groups: [], chips: { ops: [], attention: null, categories: [], all: "" } };
+  let data = { items: [], groups: [], chips: { ops: [], categories: [], all: "" } };
   let state = null; // view.structured_list
   let hidden = new Set();
   let hiddenKey = "";
@@ -403,10 +400,9 @@ export function createStructuredList(deps) {
 
   function drawChips() {
     const chips = data.chips;
-    const current = state === null ? { ops: [], attention: false, category: null } : state;
+    const current = state === null ? { ops: [], category: null } : state;
     const first = [
       ...chips.ops.map((chip) => chipButton(chip.label, current.ops.includes(chip.key), { op: chip.key })),
-      ...(chips.attention === null ? [] : [chipButton(chips.attention.label, current.attention, { attention: true })]),
     ];
     const box = $("structured-list-chips");
     box.hidden = first.length === 0;
@@ -480,7 +476,7 @@ export function createStructuredList(deps) {
   // --- 外から呼ぶ ---
 
   function setResult(next) {
-    data = next || { items: [], groups: [], chips: { ops: [], attention: null, categories: [], all: "" } };
+    data = next || { items: [], groups: [], chips: { ops: [], categories: [], all: "" } };
     hidden = new Set();
     hiddenKey = "";
     stateKey = "";

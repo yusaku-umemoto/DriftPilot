@@ -6,8 +6,10 @@
 
 import re
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
-from driftpilot.llm_analyzer.masking import LineJudgement, Masker, ancestors_by_indent
+if TYPE_CHECKING:
+    from driftpilot.llm_analyzer.masking import LineJudgement, Masker
 
 _SECRET_MARK = re.compile(r"<secret:\d+>")
 
@@ -73,6 +75,7 @@ class _SecretLineGuard:
         self._ancestors: Sequence[tuple[str, ...]] = ()
 
     def __call__(self, line_no: int, before: str, after: str) -> bool:
+        from driftpilot.llm_analyzer.masking import Masker, ancestors_by_indent
         if self._masker is None:  # ルールが当たらなければ作らない(REQ-419 §2.7)
             self._masker = Masker()
             self._ancestors = ancestors_by_indent(self._text.splitlines(), self._masker)

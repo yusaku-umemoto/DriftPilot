@@ -9,7 +9,8 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
-from driftpilot.core import CompareCancelled, CompareOutcome, CompareRequest, LlmRequest, run_compare
+from driftpilot.core import CompareCancelled, CompareOutcome, CompareRequest, LlmRequest
+from driftpilot.core.batch import run_compare
 from driftpilot.llm_analyzer import ConnectionCheckResult, LLMClient, send_connection_check
 
 Post = Callable[..., Any]

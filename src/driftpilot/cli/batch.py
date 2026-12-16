@@ -34,7 +34,9 @@ from driftpilot.batch_io import (
 )
 from driftpilot.cli.commands import (
     EXIT_BY_STATUS,
+    EXIT_DIFF,
     EXIT_ERROR,
+    EXIT_INTERRUPTED,
     EXIT_SAME,
     CliError,
     add_llm_profile_argument,
@@ -55,12 +57,15 @@ from driftpilot.messages import (
     CLI_BATCH_ERR_TOTAL_NEEDS_LLM,
     CLI_BATCH_ERR_WRITE_NEEDS_PAIR,
     CLI_BATCH_HELP,
+    CLI_BATCH_JOBS_POSITIVE,
     CLI_BATCH_NO_PAIRS,
     CLI_BATCH_NONE,
     CLI_BATCH_PAIR_NOT_RUN,
     CLI_BATCH_SAVE_STOPPED,
     CLI_ERROR_PREFIX,
     batch_cancel_accepted,
+    batch_jobs_fallback,
+    batch_jobs_llm_sequential,
     batch_llm_confirm_hint,
     batch_llm_gave_up,
     batch_llm_nothing_to_send,
@@ -69,6 +74,7 @@ from driftpilot.messages import (
     batch_llm_preview_row,
     batch_saved_notice,
     batch_summary_lines,
+    batch_unpaired_line,
     cli_batch_dry_head,
     cli_batch_dry_side,
     cli_batch_dry_total,
@@ -87,6 +93,7 @@ from driftpilot.messages import (
 )
 from driftpilot.cli.output import machine_stdout, open_machine_file
 from driftpilot.cli.render import visible
+from driftpilot.core.batch import ParallelPlan, effective_workers
 from driftpilot.core import (
     AUTO_PLATFORM,
     DEFAULT_MAX_TOTAL_DIFFS,
@@ -113,6 +120,19 @@ from driftpilot.llm_analyzer import DEFAULT_MAX_DIFFS, LlmReason
 from driftpilot.llm_settings import build_request as build_llm_request
 from driftpilot.llm_settings import display_model, with_cli_limits
 from driftpilot.storage import JOB_KEY, StorageError, default_filename, save
+from driftpilot.storage.files import write_new_atomic
+
+
+def _jobs_count(value: str) -> int:
+    """--jobs の値。1 以上の整数だけ(0 以下・数でない値は argparse のエラー。ほかのオプションと同じ形)。"""
+    try:
+        count = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(CLI_BATCH_JOBS_POSITIVE) from None
+    if count < 1:
+        raise argparse.ArgumentTypeError(CLI_BATCH_JOBS_POSITIVE)
+    return count
+
 
 def add_parser(sub: Any) -> None:
     text = CLI_BATCH_HELP
@@ -141,6 +161,7 @@ def add_parser(sub: Any) -> None:
         metavar="N",
         help=text["llm_max_total_diffs"].format(default=DEFAULT_MAX_TOTAL_DIFFS),
     )
+    bat.add_argument("--jobs", type=_jobs_count, default=1, metavar="N", help=text["jobs"])
     add_llm_profile_argument(bat)
     add_llm_prompt_profile_argument(bat)
     add_llm_no_premise_argument(bat)
@@ -377,6 +398,33 @@ def _two_stages(
     return combined_summary(s1, results, later=later)
 
 
+def _parallel_plan(
+    args: argparse.Namespace,
+    manifest: Manifest,
+    rules: dict,
+    plan: _LlmPlan | None,
+    interrupts: _Interrupts,
+) -> ParallelPlan | None:
+    """--jobs で並べて比べる指定(使う数が 2 以上のときだけ。1 なら None = 別のプロセスを立てない。ADR-0291)。
+
+    AI の解析(--llm・--llm-dry-run)と一緒のときは、1 つずつ比べて 1 行知らせる。子プロセスへ渡すのは rules(パス → 規則の表)だけで、
+    prepare(ファイルを開く部品)は子プロセスの中で make_prepare(rules) から作り直す。
+    """
+    workers = effective_workers(args.jobs, len(manifest.jobs))
+    if workers < 2:
+        return None
+    if plan is not None:
+        print(batch_jobs_llm_sequential(), file=sys.stderr)
+        return None
+    return ParallelPlan(
+        workers=workers,
+        make_prepare=make_prepare,
+        material=rules,
+        on_wait=interrupts.arm,  # 待っている間も、2回目の Ctrl+C ですぐ止める
+        on_fallback=lambda: print(batch_jobs_fallback(), file=sys.stderr),
+    )
+
+
 def _execute(
     args: argparse.Namespace,
     manifest: Manifest,
@@ -393,6 +441,7 @@ def _execute(
     save_failures: list[dict[str, str]] = []
     interrupts = _Interrupts()
     read_inputs = make_prepare(rules)
+    parallel = _parallel_plan(args, manifest, rules, plan, interrupts)
     width = len(str(len(manifest.jobs)))
 
     def prepare(job: Job) -> CompareRequest:
@@ -444,6 +493,8 @@ def _execute(
 
     def run_stage(jobs, on_job_result, llm: LlmRequest | None, approved: dict[str, str] | None = None) -> BatchSummary:
         options: dict[str, Any] = {} if llm is None else {"llm": llm, "approved": approved}
+        if parallel is not None and llm is None:
+            options["parallel"] = parallel
         try:
             return run_batch(
                 jobs, prepare=prepare, on_result=on_job_result, should_cancel=interrupts.should_cancel, **options
@@ -480,8 +531,14 @@ def _execute(
     if gave_up := gave_up_count(collected):
         print(batch_llm_gave_up(gave_up), file=sys.stderr)
     exit_code = EXIT_BY_STATUS[summary.overall_status]
+    n_before_only = len(unpaired["before_only"]) if unpaired else 0
+    n_after_only = len(unpaired["after_only"]) if unpaired else 0
+    if n_before_only + n_after_only and exit_code == EXIT_SAME:
+        exit_code = EXIT_DIFF  # 片側にしかないファイルは差分あり(ADR-0020 決定3)。エラー・選択待ちの方が重いので、それは変えない
     if save_failures:
         exit_code = EXIT_ERROR  # REQ-14 と同じく、保存の失敗は比較結果の終了コードより優先する
+    if summary.cancelled or summary.interrupted:
+        exit_code = EXIT_INTERRUPTED  # 取り消しで終わった(残りを比べていない)。compare と同じ 130
     # --summary を先に書く。書けなければ 2 にしてから、確定した終了コードを標準エラーに出す(表示と実際を食い違わせない)。
     # 書けたファイルの exit_code は、書けた場合の終了コード(=実際の終了コード)と一致する
     if args.summary is not None:
@@ -494,15 +551,18 @@ def _execute(
     if not args.quiet:
         for line in batch_summary_lines(summary, exit_code):
             print(line, file=sys.stderr)
+        if n_before_only + n_after_only:
+            print(batch_unpaired_line(n_before_only, n_after_only), file=sys.stderr)
     if saved_count:
         print(batch_saved_notice(Path(args.save), saved_count), file=sys.stderr)
     return exit_code
 
 
 def _write_summary(path: str, data: dict[str, Any]) -> bool:
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     try:
-        with open_machine_file(path, "x") as fh:
-            fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        # 同じフォルダーの一時ファイルに全部書いて fsync し、置く。途中で止まっても半分の JSON は最終の名前に残らない
+        write_new_atomic(path, lambda fh: fh.write(text), text=True)
     except FileExistsError:
         print(f"{CLI_ERROR_PREFIX}{cli_batch_err_exists('--summary', path)}", file=sys.stderr)
         return False

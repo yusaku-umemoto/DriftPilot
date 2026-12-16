@@ -9,10 +9,49 @@ import { make } from "./dom.js";
 // × の字（ソースを ASCII に保つため、エスケープで書く）
 const CROSS = "\u00d7";
 
+// 100 ページを超える PDF の件の「送るページ」の欄（REQ-438 / ADR-0288 決定3）。item.pages は Python の
+// {label, hint, value, state, note}。欄の題・案内・状態の文は Python の文を textContent と属性で入れるだけ。
+// 確定（change・Enter）で onPages(id, 値) を呼ぶ。読めるか・範囲に収まるかは Python が決める（ここでは見ない）。
+function pagesBox(item, enabled, onPages) {
+  const pages = item.pages;
+  const box = make("div", "pilot-attach-pages", null);
+  const label = make("span", "pilot-attach-pages-label", pages.label);
+  const input = make("input", "pilot-input pilot-attach-pages-input", null);
+  input.type = "text";
+  input.value = pages.value;
+  input.placeholder = pages.hint;
+  input.setAttribute("aria-label", pages.label);
+  input.title = pages.hint;
+  input.disabled = !enabled;
+  let committed = pages.value;
+  const commit = () => {
+    if (input.value !== committed) {
+      committed = input.value;
+      onPages(item.id, input.value);
+    }
+  };
+  input.addEventListener("change", commit);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commit();
+    }
+  });
+  box.append(label, input);
+  if (pages.state !== null && pages.state !== undefined) {
+    box.append(make("span", "pilot-attach-status", pages.state));
+  }
+  if (pages.note !== null && pages.note !== undefined) {
+    box.append(make("span", "pilot-attach-status", pages.note));
+  }
+  return box;
+}
+
 // 一覧の 1 件。名前・大きさ・種類と、状態の文（あれば。色だけで分けないため文字でも出す）、外すボタン。
+// 100 ページを超える PDF の件には「送るページ」の欄を足す。
 // item は Python の view.ai.attachments.items の 1 件、onRemove は外すボタンを押したときに id を受ける関数、
-// enabled は外せるか（比較中・質問中は偽）。
-function itemRow(item, enabled, onRemove) {
+// enabled は外せるか（比較中・質問中は偽）、onPages は「送るページ」の欄を確定したときに id と値を受ける関数。
+function itemRow(item, enabled, onRemove, onPages) {
   const row = make("li", "pilot-attach-item", null);
   row.append(
     make("span", "pilot-attach-name", item.name),
@@ -29,12 +68,15 @@ function itemRow(item, enabled, onRemove) {
   remove.disabled = !enabled;
   remove.addEventListener("click", () => onRemove(item.id));
   row.append(remove);
+  if (item.pages !== null && item.pages !== undefined && typeof onPages === "function") {
+    row.append(pagesBox(item, enabled, onPages));
+  }
   return row;
 }
 
 // AI の面の添付の一覧（ul）を描く。view は Python の view.ai.attachments（{title, button, can_change, items}）。
 // 件が無ければ隠す。前と同じ内容なら作り直さない（外すボタンのフォーカスを描き直しで失わないため）。
-export function renderAttachmentList(list, view, onRemove) {
+export function renderAttachmentList(list, view, onRemove, onPages) {
   const items = view === null || view === undefined ? [] : view.items;
   const key = JSON.stringify(view ?? null);
   if (list.dataset.key === key) {
@@ -42,7 +84,18 @@ export function renderAttachmentList(list, view, onRemove) {
   }
   list.dataset.key = key;
   list.hidden = items.length === 0;
-  list.replaceChildren(...items.map((item) => itemRow(item, view.can_change === true, onRemove)));
+  list.replaceChildren(...items.map((item) => itemRow(item, view.can_change === true, onRemove, onPages)));
+}
+
+// 選んだページだけの PDF の行に、「元の 821・822 ページを送ります（自動）」と、上限で落としたときの文を足す（REQ-438 §6.2・§6.3）。
+// 文は Python の値（item.pages・item.pages_note）。選んだ PDF でない行には何も足さない。
+export function appendPagesLines(row, item) {
+  if (typeof item.pages === "string") {
+    row.append(make("span", "pilot-attach-pages-sent", item.pages));
+  }
+  if (typeof item.pages_note === "string") {
+    row.append(make("span", "pilot-attach-status", item.pages_note));
+  }
 }
 
 // 確認の窓の先頭の帯（添付があるとき。Python が band の文を渡す）。
@@ -64,6 +117,7 @@ export function attachmentBody(attachments) {
         make("span", "pilot-attach-size", item.size),
         make("span", "pilot-attach-kind", item.kind),
       );
+      appendPagesLines(row, item);
       list.append(row);
     }
     parts.push(list);

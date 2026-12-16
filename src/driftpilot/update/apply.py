@@ -7,25 +7,41 @@
 2. 準備のフォルダーに applier-ready を書く(今の版はこれを見てから閉じる)
 3. 今の版(pid)が終わるのを 60 秒まで待つ。終わらなければ入れ替えずに記録を残し、古い版を --update-failed で起動して 1
 4. (一覧があれば)準備のフォルダーの新しい中身を一覧と照らし直す。違えば入れ替えず、元の版を --update-failed で起動して 1
-   古い中身を控えに移し、新しい中身を入れる。1 つの操作が失敗したら 0.5 秒あけて 10 回まで繰り返す。
-   (一覧があれば)入れた後の中身も一覧と照らし、違えば元に戻す
-   - windows_zip: 新しい DriftPilot\\ の直下にある名前だけ。古い物は名前の変更で _update\\backup-<古い版>\\ へ移し、
-     新しい物は準備のフォルダー(署名の確かめを通った new\\DriftPilot\\)から写す(判断の記録 1。動いている新しい版自身が
-     _internal の中のファイルを開いているので、フォルダーごとの名前の変更では移せないため)。
-     settings・_update と、新しい版に無い名前(利用者が置いた物)には触らない
-   - mac_app: .app を丸ごと。.DriftPilot-<古い版>-backup.app に名前を変え、ditto で新しい .app を元の場所に写す
-5. 入れ替えた場所の DriftPilot を --update-started <準備のフォルダー>/started-ok で起動する
-6. started-ok が 120 秒以内に書かれたら控えを消して 0。起動した物が先に終わったら元に戻す。動いたまま 120 秒たったら控えを残して 0
+5. 前の入れ替えの途中の記録(swap.json)が残っていれば、先に進めるか戻す(recover)。片づかなければ入れ替えない
+6. 始める前に、入れ替える場所に書けるか・空きが足りるかを確かめる。足りなければ入れ替えず、元の版を --update-failed で起動して 1
+7. 入れ替え(2026-12-16。途中で落ちても、古い版か新しい版の丸ごとに戻れる形)。1 つの操作が失敗したら 0.5 秒あけて 10 回まで繰り返す
+   a. 記録を copying にする(一時ファイル → fsync → 置き換え。swap.py)
+   b. 新しい中身を、同じボリュームの入れる前の置き場に全部写す(元の版にはまだ触らない)
+      - windows_zip: 新しい DriftPilot\\ の直下の名前ごとに _update\\incoming-<新しい版>\\ へ写す(判断の記録 1。
+        動いている新しい版自身が準備のフォルダーの _internal を開いているので、そこからは名前の変更で移せないため)
+      - mac_app: ditto で .app の隣の .DriftPilot-<新しい版>-incoming.app へ写す
+   c. 写した物をディスクに書き出し(fsync)、一覧と照らす(一覧が無い前の版の準備なら、準備のフォルダーの中身と照らす)。
+      違えば置き場を消して入れ替えない
+   d. 記録を committing にしてから、名前の変更だけで入れ替える
+      - windows_zip: 名前ごとに「古い物を _update\\backup-<古い版>\\ へ → 置き場の新しい物を元の名前へ」。順は、ほかの名前 →
+        _internal → DriftPilot.exe(古い exe を最後まで残す)。settings・_update と、新しい版に無い名前(利用者が置いた物)には触らない
+      - mac_app: .app を .DriftPilot-<古い版>-backup.app へ → 置き場の .app を元の名前へ(名前の変更 2 回)
+   e. 記録を committed にする
+8. 入れ替えた場所の DriftPilot を --update-started <準備のフォルダー>/started-ok で起動する
+9. started-ok が 120 秒以内に書かれたら、記録を done にして置き場・控え・記録を消して 0。起動した物が先に終わったら元に戻す。
+   動いたまま 120 秒たったら控えと記録(committed)を残して 0(次の起動の掃除が消す)
 
-失敗したときは、入れた新しい中身を取り除いて控えを元の名前に戻し、記録を last-failed.log に写して、
+失敗したときは、記録を rolling-back にして、名前の変更で控えを元の名前に戻し、置き場と記録を消す。記録を last-failed.log に写して、
 元の版を --update-failed <last-failed.log> で起動する(1)。起動できなくても次に手で起動したときに知らせが出るよう、
-準備の場所に failed-notice の印を書く。一部を戻せなかった控えは backup-keep-… の名前に変えて残す(掃除が消さない)。
+準備の場所に failed-notice の印を書く。一部を戻せなかった控えは backup-keep-… の名前に変えて残し(掃除が消さない)、記録も残す
+(次の起動・次の更新でもう一度戻す)。
+
+途中で止まった(電源断・強制終了)ときは、次の起動(packaging/gui_main.py → prepare.recover_interrupted)か次の更新の始めに
+recover が記録を読み、committing・committed・done なら進め、copying・rolling-back・読めない記録なら戻す。進められなければ戻し、
+戻せなければ進める。どちらもできなければ何も消さずに記録を残す。
+
 記録(update.log)は時刻・段・移した/写した名前・誤りの型と文だけ(設定・キーは扱わないので書かない)。
-待つ・起動する・移す・写す・消す関数は差し替えられる(Ops。テストは偽物)。
+待つ・起動する・移す・写す・消す・記録を書く関数は差し替えられる(Ops。テストは偽物や、n 回目で止まる物)。
 """
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,23 +54,28 @@ from typing import Any
 
 from driftpilot import __version__
 from driftpilot.messages import UPDATE_TEXTS as _T
+from driftpilot.update import swap as _swap
 from driftpilot.update.check import INSTALL_MAC_APP, INSTALL_WINDOWS_ZIP, install_kind, parse_version
-from driftpilot.update.download import APP_BINARY, DITTO, SUBPROCESS_TIMEOUT_SECONDS, ZIP_FORBIDDEN_TOP, ZIP_ROOT
+from driftpilot.update.download import APP_BINARY, DITTO, SUBPROCESS_TIMEOUT_SECONDS, ZIP_FORBIDDEN_TOP
 from driftpilot.update.prepare import (
     APPLIER_READY,
     CREATE_NEW_PROCESS_GROUP,
     DETACHED_PROCESS,
     FAILED_NOTICE,
     LAST_FAILED_LOG,
+    MAC_BACKUP_APP,
     NEW_DIR,
     PLAN_NAME,
+    STALE_SECONDS,
     STARTED_OK,
     SUPPORTED_KINDS,
     UPDATE_DIR,
     UPDATE_LOG,
     VERSION_DIR,
+    WINDOWS_BACKUP_DIR,
     install_target,
     read_verified_manifest,
+    staged_root,
     staging_root,
     verify_staged,
 )
@@ -194,9 +215,16 @@ def _now_text() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def _make_dir(path: Path) -> None:
+    Path(path).mkdir(parents=True, exist_ok=True)
+
+
 @dataclass
 class Ops:
-    """差し替えられる操作。copy_in を省くと、入れ方に合う既定(Windows は copy2・copytree、Mac は ditto)。"""
+    """差し替えられる操作(OS に頼る呼び出しの薄い層)。copy_in を省くと、入れ方に合う既定(Windows は copy2・copytree、Mac は ditto)。
+
+    Windows の手順も Mac の手順も、ここを差し替えればどちらの OS の上でも試せる(名前の変更・写す・消す・記録を書く・書き出す・起動)。
+    """
 
     is_alive: Callable[[int], bool] = _is_alive
     launch: Callable[[list[str], str], Any] = _launch
@@ -207,6 +235,12 @@ class Ops:
     clock: Callable[[], float] = time.monotonic
     now: Callable[[], str] = _now_text
     touch: Callable[[Path], None] = field(default=lambda path: os.utime(path))
+    make_dir: Callable[[Path], None] = _make_dir
+    write_journal: Callable[[Path, bytes], None] = _swap.write_journal
+    remove_journal: Callable[[Path], None] = _swap.remove_journal
+    sync: Callable[[Path], None] = _swap.sync_tree
+    free_bytes: Callable[[Path], int] = _swap.free_bytes
+    probe: Callable[[Path], None] = _swap.probe_writable
 
 
 def _copier(ops: Ops, kind: str) -> Callable[[Path, Path], None]:
@@ -284,14 +318,21 @@ def parse_plan(path: Path | str, data: bytes, *, version: str = __version__, hom
 
 
 class UpdateLog:
-    """準備のフォルダーの update.log に 1 行ずつ書く(時刻・段・名前・誤りの型と文)。書けなくても止めない。"""
+    """準備のフォルダーの update.log に 1 行ずつ書く(時刻・段・名前・誤りの型と文)。書けなくても止めない。
 
-    def __init__(self, path: Path, now: Callable[[], str]) -> None:
+    path が None のときはファイルに書かず、lines にためる(起動のときの戻し。戻したときだけ last-failed.log に書く)。
+    """
+
+    def __init__(self, path: Path | None, now: Callable[[], str]) -> None:
         self.path = path
         self._now = now
+        self.lines: list[str] = []
 
     def __call__(self, stage: str, detail: str = "") -> None:
         line = f"{self._now()}\t{stage}\t{detail}".rstrip("\t") + "\n"
+        self.lines.append(line)
+        if self.path is None:
+            return
         try:
             with open(self.path, "a", encoding="utf-8") as stream:
                 stream.write(line)
@@ -314,16 +355,88 @@ def _retry(ops: Ops, action: Callable[[], None]) -> None:
             ops.sleep(RETRY_PAUSE_SECONDS)
 
 
-# --- 入れ替え ---
+# --- 入れ替え(写し終えてから名前の変更だけで入れ替える。途中経過は swap.json。2026-12-16) ---
+
+CRITICAL_LAST = ("_internal", "driftpilot.exe")  # Windows でこの順に最後に入れ替える(小文字で比べる。古い exe を最後まで残す)
+RECOVER_NONE = "none"  # 途中の記録が無い
+RECOVER_FORWARD = "forward"  # 新しい版の丸ごとにした(か、もうなっていた)
+RECOVER_ROLLED_BACK = "rolled-back"  # 古い版の丸ごとに戻した
+RECOVER_BUSY = "busy"  # 入れ替える側が動いている(触らない)
+RECOVER_STUCK = "stuck"  # 進めることも戻すこともできない(何も消さずに記録を残す)
+_NAME_FORBIDDEN = frozenset('/\\:*?"<>|')
+
+
+class _Stuck(Exception):
+    """項目の形が、進める・戻すの途中のどれとも合わない(進められない・戻せない)。"""
+
+
+def _present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
 
 
 @dataclass
 class _Swap:
-    """入れ替えの記録(元に戻すときに使う)。"""
+    """1 回の入れ替え。記録(swap.json)に書く中身と、場所の計算。
 
-    backup: Path
-    backed_up: list[str] = field(default_factory=list)  # 控えに移した名前
-    placed: list[str] = field(default_factory=list)  # 入れた(入れかけた)名前
+    items は (名前, 古い版にあったか) の並び(入れ替える順)。Mac は .app 1 つ。
+    backups は控えの名前の候補(ふつうは 1 つ。戻せなかった控えの名前を変える間だけ 2 つ)。あるものを使う。
+    """
+
+    kind: str
+    target: Path
+    root: Path
+    from_version: str
+    to_version: str
+    items: list[tuple[str, bool]]
+    backups: list[str]
+    pid: int
+    phase: str = ""
+    written: bool = False
+
+    @property
+    def journal(self) -> Path:
+        return self.root / _swap.SWAP_JOURNAL
+
+    @property
+    def backup(self) -> Path:
+        paths = [_swap.backup_path(self.kind, self.target, self.root, name) for name in self.backups]
+        for path in paths:
+            if _present(path):
+                return path
+        return paths[0]
+
+    @property
+    def incoming(self) -> Path:
+        return _swap.incoming_path(self.kind, self.target, self.root, self.to_version)
+
+    def t(self, name: str) -> Path:
+        return self.target / name if self.kind == INSTALL_WINDOWS_ZIP else self.target
+
+    def b(self, name: str) -> Path:
+        return self.backup / name if self.kind == INSTALL_WINDOWS_ZIP else self.backup
+
+    def i(self, name: str) -> Path:
+        return self.incoming / name if self.kind == INSTALL_WINDOWS_ZIP else self.incoming
+
+    def body(self) -> dict:
+        return {
+            "format": _swap.JOURNAL_FORMAT,
+            "kind": self.kind,
+            "from_version": self.from_version,
+            "to_version": self.to_version,
+            "target": str(self.target),
+            "pid": self.pid,
+            "phase": self.phase,
+            "backups": list(self.backups),
+            "items": [[name, had_old] for name, had_old in self.items],
+        }
+
+
+def _commit_order(names: list[str]) -> list[str]:
+    """Windows の入れ替える順: ほかの名前(名前の順) → _internal → DriftPilot.exe。"""
+    rest = sorted(name for name in names if name.casefold() not in CRITICAL_LAST)
+    last = [name for key in CRITICAL_LAST for name in names if name.casefold() == key]
+    return rest + last
 
 
 def _windows_backup(plan: Plan) -> Path:
@@ -345,103 +458,148 @@ def _launch_cwd(plan: Plan) -> str:
     return str(plan.target.parent if plan.kind == INSTALL_MAC_APP else plan.target)
 
 
-def _swap_windows(plan: Plan, ops: Ops, log: UpdateLog, swap: _Swap) -> None:
-    source_root = plan.staging / NEW_DIR / ZIP_ROOT
-    copy_in = _copier(ops, plan.kind)
-    names = sorted(
-        child.name for child in source_root.iterdir() if child.name.casefold() not in ZIP_FORBIDDEN_TOP
-    )
-    if not names:
-        raise OSError(_T["no_new_content"])
-    if swap.backup.exists():
-        _retry(ops, lambda: ops.remove(swap.backup))  # 前の失敗の残り(元に戻した後なので要らない)
-    swap.backup.mkdir(parents=True)
-    for name in names:
-        current = plan.target / name
-        if current.exists() or current.is_symlink():
-            _retry(ops, lambda: ops.move(current, swap.backup / name))
-            swap.backed_up.append(name)
-            log("backup", name)
-        swap.placed.append(name)
+def _write_phase(sw: _Swap, ops: Ops, phase: str) -> None:
+    """段を変えて記録を書く(一時ファイル → fsync → 置き換え)。"""
+    sw.phase = phase
+    ops.write_journal(sw.journal, _swap.journal_bytes(sw.body()))
+    sw.written = True
 
-        def copy_once(name: str = name) -> None:
-            dest = plan.target / name
+
+def _ensure_dir(ops: Ops, path: Path) -> None:
+    if not path.is_dir():
+        _retry(ops, lambda: ops.make_dir(path))
+
+
+# --- 1 つの項目を進める・戻す(名前の変更だけ。どこで止まっても、もう一度呼べば続きから進む) ---
+
+
+def _forward_item(sw: _Swap, ops: Ops, log: UpdateLog, name: str, had_old: bool) -> None:
+    """新しい物を元の名前に置く(古い物は控えへ)。もう置いてあれば何もしない。"""
+    t, b, i = sw.t(name), sw.b(name), sw.i(name)
+    if _present(t) and not _present(i):
+        return  # 新しい物が置いてある
+    if had_old and _present(t):
+        if _present(b) or not _present(i):
+            raise _Stuck(name)
+        if sw.kind == INSTALL_WINDOWS_ZIP:
+            _ensure_dir(ops, sw.backup)
+        _retry(ops, lambda: ops.move(t, b))
+        log("backup", name)
+        if sw.kind == INSTALL_MAC_APP:
             try:
-                copy_in(source_root / name, dest)
+                ops.touch(b)  # 掃除の 10 分を、控えに移した時から数える
             except OSError:
-                if dest.exists() or dest.is_symlink():
-                    try:
-                        ops.remove(dest)  # 写しかけの物を消してから繰り返す
-                    except OSError:
-                        pass
-                raise
-
-        _retry(ops, copy_once)
-        log("copy", name)
+                pass
+    if _present(t) or not _present(i):
+        raise _Stuck(name)
+    _retry(ops, lambda: ops.move(i, t))
+    log("place", name)
 
 
-def _swap_mac(plan: Plan, ops: Ops, log: UpdateLog, swap: _Swap) -> None:
-    source = plan.staging / NEW_DIR / "DriftPilot.app"
-    copy_in = _copier(ops, plan.kind)
-    if not source.is_dir():
-        raise OSError(_T["no_new_content"])
-    if swap.backup.exists() or swap.backup.is_symlink():
-        _retry(ops, lambda: ops.remove(swap.backup))
-    _retry(ops, lambda: ops.move(plan.target, swap.backup))
-    swap.backed_up.append(plan.target.name)
-    log("backup", plan.target.name)
-    try:
-        ops.touch(swap.backup)  # 掃除の 10 分を、控えに移した時から数える
-    except OSError:
-        pass
-    swap.placed.append(plan.target.name)
-
-    def copy_once() -> None:
-        try:
-            copy_in(source, plan.target)
-        except OSError:
-            if plan.target.exists() or plan.target.is_symlink():
-                try:
-                    ops.remove(plan.target)
-                except OSError:
-                    pass
-            raise
-
-    _retry(ops, copy_once)
-    log("copy", plan.target.name)
+def _backward_item(sw: _Swap, ops: Ops, log: UpdateLog, name: str, had_old: bool) -> None:
+    """古い物を元の名前に戻す(置いた新しい物は置き場へ)。もう戻してあれば何もしない。"""
+    t, b, i = sw.t(name), sw.b(name), sw.i(name)
+    if not had_old:
+        if not _present(t):
+            return  # 新しい版だけにある名前は、無いのが古い形
+        if _present(i):
+            raise _Stuck(name)
+        if sw.kind == INSTALL_WINDOWS_ZIP:
+            _ensure_dir(ops, sw.incoming)
+        _retry(ops, lambda: ops.move(t, i))
+        log("rollback-remove", name)
+        return
+    if _present(t) and not _present(b) and _present(i):
+        return  # 古い物のまま(まだ入れ替えていない)
+    if _present(t):
+        if not _present(b) or _present(i):
+            raise _Stuck(name)  # 控えが無い(戻せない)・3 つともある(形が合わない)
+        if sw.kind == INSTALL_WINDOWS_ZIP:
+            _ensure_dir(ops, sw.incoming)
+        _retry(ops, lambda: ops.move(t, i))
+        log("rollback-remove", name)
+    if not _present(b):
+        raise _Stuck(name)
+    _retry(ops, lambda: ops.move(b, t))
+    log("rollback-restore", name)
 
 
-def _roll_back(plan: Plan, ops: Ops, log: UpdateLog, swap: _Swap) -> bool:
-    """入れた新しい中身を取り除き、控えを元の名前に戻す。全部戻せたら真。"""
+def _forward(sw: _Swap, ops: Ops, log: UpdateLog) -> None:
+    """全部の項目を入れ替える順に進める。1 つでも進められなければ例外(そこで止まる)。"""
+    for name, had_old in sw.items:
+        _forward_item(sw, ops, log, name, had_old)
+
+
+def _backward(sw: _Swap, ops: Ops, log: UpdateLog) -> bool:
+    """全部の項目を逆の順に戻す。戻せない項目があっても、ほかは戻す。全部戻せたら真。"""
     ok = True
-    if plan.kind == INSTALL_WINDOWS_ZIP:
-        pairs = [(plan.target / name, swap.backup / name) for name in swap.backed_up]
-        placed = [plan.target / name for name in swap.placed]
-    else:
-        pairs = [(plan.target, swap.backup)] if swap.backed_up else []
-        placed = [plan.target] if swap.placed else []
-    for path in placed:
-        if path.exists() or path.is_symlink():
-            try:
-                _retry(ops, lambda path=path: ops.remove(path))
-                log("rollback-remove", path.name)
-            except OSError as exc:
-                log.error("rollback-remove", path.name, exc)
-                ok = False
-    for original, saved in pairs:
+    for name, had_old in reversed(sw.items):
         try:
-            _retry(ops, lambda original=original, saved=saved: ops.move(saved, original))
-            log("rollback-restore", original.name)
-        except OSError as exc:
-            log.error("rollback-restore", original.name, exc)
+            _backward_item(sw, ops, log, name, had_old)
+        except (OSError, _Stuck) as exc:
+            log.error("rollback-restore", name, exc)
             ok = False
-    if plan.kind == INSTALL_WINDOWS_ZIP and ok:
+    return ok
+
+
+def _discard_incoming(sw: _Swap, ops: Ops, log: UpdateLog) -> bool:
+    """入れる前の置き場を消す(新しい版の写しだけが入っている)。消せたら(無ければ)真。"""
+    incoming = sw.incoming
+    if not _present(incoming):
+        return True
+    try:
+        _retry(ops, lambda: ops.remove(incoming))
+    except OSError as exc:
+        log.error("incoming-removed", incoming.name, exc)
+        return False
+    log("incoming-removed", incoming.name)
+    return True
+
+
+def _forget(sw: _Swap, ops: Ops, log: UpdateLog) -> bool:
+    """記録を消す(入れ替えの途中ではなくなった)。消せたら真。消せなくても止めない(次の起動の戻し・掃除がもう一度見る)。"""
+    try:
+        ops.remove_journal(sw.journal)
+    except OSError as exc:
+        log.error("journal-removed", sw.journal.name, exc)
+        return False
+    return True
+
+
+def _finish_rollback(sw: _Swap, ops: Ops, log: UpdateLog) -> None:
+    """全部戻した後(元の版の丸ごと): 先に記録を消し、それから置き場と(空になった)控えを消す。
+
+    記録を先に消すのは、置き場を消した後に止まると、記録から「戻し終えた」か「新しい物の控えが無い」かを見分けられないため。
+    記録を消した後に止まって残った置き場・控えは、記録の無い残りとして掃除と次の更新の始めが消す。
+    """
+    if not _forget(sw, ops, log):
+        return
+    _discard_incoming(sw, ops, log)
+    backup = sw.backup
+    if sw.kind == INSTALL_WINDOWS_ZIP and backup.is_dir() and not backup.is_symlink():
         try:
-            swap.backup.rmdir()
+            if not any(backup.iterdir()):
+                _retry(ops, lambda: ops.remove(backup))
         except OSError:
             pass
-    if not ok:
-        _keep_backup(plan, ops, log, swap)
+
+
+def _roll_back(plan: Plan, ops: Ops, log: UpdateLog, sw: _Swap) -> bool:
+    """元の版の丸ごとに戻す。全部戻せたら真(置き場と記録も消す)。戻せなければ控えを backup-keep-… の名前で残す。"""
+    if sw.phase == _swap.PHASE_COPYING:
+        # 写している途中(元の版にはまだ触っていない)。記録と置き場を消すだけ
+        if _forget(sw, ops, log):
+            _discard_incoming(sw, ops, log)
+        return True
+    try:
+        _write_phase(sw, ops, _swap.PHASE_ROLLING_BACK)
+    except OSError as exc:
+        log.error("journal", _swap.PHASE_ROLLING_BACK, exc)  # 書けなくても戻す
+    ok = _backward(sw, ops, log)
+    if ok:
+        _finish_rollback(sw, ops, log)
+    else:
+        _keep_backup(plan, ops, log, sw)
     return ok
 
 
@@ -453,35 +611,61 @@ def _kept_backup_name(plan: Plan, stamp: str, number: int) -> str:
     return f".DriftPilot-{plan.from_version}-backup-keep-{stamp}{extra}.app"
 
 
-def _keep_backup(plan: Plan, ops: Ops, log: UpdateLog, swap: _Swap) -> None:
+def _keep_backup(plan: Plan, ops: Ops, log: UpdateLog, sw: _Swap) -> None:
     """元に戻す途中で一部を戻せなかったとき、控えの名前を変えて残し、その場所を記録に書く。
 
     名前は Windows が _update\\backup-keep-<古い版>-<日時>、Mac が .DriftPilot-<古い版>-backup-keep-<日時>.app。
-    掃除(cleanup_stale)と次の更新の始め(_swap_windows・_swap_mac)は、この名前を消さない。
+    掃除(cleanup_stale)は、この名前を消さない。swap.json にも新しい名前を書き(名前を変える間は 2 つとも書く)、
+    次の起動・次の更新で、もう一度戻せるようにする。
     """
-    if not (swap.backup.exists() or swap.backup.is_symlink()):
+    backup = sw.backup
+    if not _present(backup):
         return
     stamp = "".join(ch for ch in ops.now()[:19] if ch.isascii() and ch.isdigit()) or "0"
     for number in range(1, 100):
-        kept = swap.backup.with_name(_kept_backup_name(plan, stamp, number))
-        if kept.exists() or kept.is_symlink():
+        kept = backup.with_name(_kept_backup_name(plan, stamp, number))
+        if _present(kept):
             continue
+        sw.backups = [backup.name, kept.name]
         try:
-            _retry(ops, lambda kept=kept: ops.move(swap.backup, kept))
+            _write_phase(sw, ops, sw.phase)
         except OSError as exc:
-            log.error("backup-kept", str(swap.backup), exc)
+            log.error("journal", sw.phase, exc)
+        try:
+            _retry(ops, lambda kept=kept: ops.move(backup, kept))
+        except OSError as exc:
+            log.error("backup-kept", str(backup), exc)
+            sw.backups = [backup.name]
             return
-        swap.backup = kept
+        sw.backups = [kept.name]
+        try:
+            _write_phase(sw, ops, sw.phase)
+        except OSError as exc:
+            log.error("journal", sw.phase, exc)
         log("backup-kept", str(kept))
         return
 
 
-def _remove_backup(ops: Ops, log: UpdateLog, swap: _Swap) -> None:
+def _remove_backup(ops: Ops, log: UpdateLog, sw: _Swap) -> None:
+    backup = sw.backup
     try:
-        ops.remove(swap.backup)
-        log("backup-removed", swap.backup.name)
+        ops.remove(backup)
+        log("backup-removed", backup.name)
     except OSError as exc:
-        log.error("backup-removed", swap.backup.name, exc)  # 次の起動の掃除で消える
+        log.error("backup-removed", backup.name, exc)  # 次の起動の掃除で消える(記録は done)
+
+
+def _finish(sw: _Swap, ops: Ops, log: UpdateLog) -> None:
+    """新しい版が起動できた後: 記録を done にし、置き場・控え・記録を消す。どれかが消せなくても止めない(掃除が消す)。"""
+    try:
+        _write_phase(sw, ops, _swap.PHASE_DONE)
+    except OSError as exc:
+        log.error("journal", _swap.PHASE_DONE, exc)
+    if not _discard_incoming(sw, ops, log):
+        return
+    _remove_backup(ops, log, sw)
+    if not _present(sw.backup):
+        _forget(sw, ops, log)
 
 
 def _copy_log(plan: Plan, home: Path | None) -> Path:
@@ -518,10 +702,10 @@ def _relaunch_old(plan: Plan, ops: Ops, log: UpdateLog, home: Path | None) -> in
     return EXIT_FAILED
 
 
-def _fail(plan: Plan, ops: Ops, log: UpdateLog, swap: _Swap | None, home: Path | None) -> int:
+def _fail(plan: Plan, ops: Ops, log: UpdateLog, sw: _Swap | None, home: Path | None) -> int:
     """元に戻し、記録を写して、元の版を --update-failed <last-failed.log> で起動する。"""
-    if swap is not None:
-        _roll_back(plan, ops, log, swap)
+    if sw is not None and sw.written:
+        _roll_back(plan, ops, log, sw)
     log("failed")
     return _relaunch_old(plan, ops, log, home)
 
@@ -536,16 +720,105 @@ def _wait(ops: Ops, seconds: float, done: Callable[[], bool]) -> bool:
         ops.sleep(POLL_SECONDS)
 
 
-def _verify_placed(plan: Plan, entries: list[list]) -> None:
-    """入れた後の中身を一覧にし、準備で覚えた一覧と同じか照らす(写す途中に準備のフォルダーを書き換えられても気づく)。
+def _new_swap(plan: Plan, ops: Ops, home: Path | None) -> _Swap:
+    """これからの入れ替え(項目と、古い版にあったか)。前の残り(記録の無い控えと置き場)は消す。元の版には触らない。"""
+    source = staged_root(plan.kind, plan.staging)
+    if plan.kind == INSTALL_WINDOWS_ZIP:
+        names = [child.name for child in source.iterdir() if child.name.casefold() not in ZIP_FORBIDDEN_TOP]
+        if not names:
+            raise OSError(_T["no_new_content"])
+        items = [(name, _present(plan.target / name)) for name in _commit_order(names)]
+        backup = _windows_backup(plan)
+    else:
+        if not source.is_dir():
+            raise OSError(_T["no_new_content"])
+        items = [(plan.target.name, _present(plan.target))]
+        backup = _mac_backup(plan)
+    sw = _Swap(
+        plan.kind,
+        plan.target,
+        staging_root(plan.kind, plan.target, home),
+        plan.from_version,
+        plan.to_version,
+        items,
+        [backup.name],
+        os.getpid(),
+    )
+    for leftover in (sw.incoming, backup):
+        if _present(leftover):
+            _retry(ops, lambda leftover=leftover: ops.remove(leftover))  # 前の失敗の残り(記録が無いので要らない)
+    return sw
 
-    Windows は入れ替えた場所のすぐ下の、新しい版にある名前だけ(settings・_update・利用者の物は見ない)。Mac は .app を丸ごと。
+
+def _new_size(plan: Plan, entries: list[list] | None) -> int:
+    if entries is not None:
+        return sum(int(entry[3]) for entry in entries if len(entry) > 3 and entry[1] == "f")
+    return _swap.tree_size(staged_root(plan.kind, plan.staging))
+
+
+def _preflight(plan: Plan, ops: Ops, entries: list[list] | None, home: Path | None) -> str | None:
+    """始める前の確かめ。書けない・空きが足りないときは理由の名前(記録に書くだけ)、よければ None。
+
+    書けるかは、名前を変える場所(Windows は入れ替える場所と _update、Mac は .app の親)に試しのファイルを作って見る。
+    空きは、新しい中身の大きさ + SPACE_MARGIN_BYTES。空きを調べられないときは止めない(写す途中で足りなくなっても、元の版には
+    まだ触っていないので、置き場を消して終わる)。
+    """
+    places = [plan.target, staging_root(plan.kind, plan.target, home)] if plan.kind == INSTALL_WINDOWS_ZIP else [plan.target.parent]
+    for place in places:
+        try:
+            ops.probe(place)
+        except OSError:
+            return "not-writable"
+    try:
+        free = ops.free_bytes(places[0])
+        need = _new_size(plan, entries) + _swap.SPACE_MARGIN_BYTES
+    except OSError:
+        return None
+    if free < need:
+        return "no-space"
+    return None
+
+
+def _copy_one(ops: Ops, copy_in: Callable[[Path, Path], None], source: Path, dest: Path) -> None:
+    def once() -> None:
+        try:
+            copy_in(source, dest)
+        except OSError:
+            if _present(dest):
+                try:
+                    ops.remove(dest)  # 写しかけの物を消してから繰り返す
+                except OSError:
+                    pass
+            raise
+
+    _retry(ops, once)
+
+
+def _copy_incoming(plan: Plan, ops: Ops, log: UpdateLog, sw: _Swap) -> None:
+    """新しい中身を入れる前の置き場に全部写し、ディスクに書き出す(元の版には触らない)。"""
+    source = staged_root(plan.kind, plan.staging)
+    copy_in = _copier(ops, plan.kind)
+    if plan.kind == INSTALL_WINDOWS_ZIP:
+        _retry(ops, lambda: ops.make_dir(sw.incoming))
+        for name, _had_old in sw.items:
+            _copy_one(ops, copy_in, source / name, sw.incoming / name)
+            log("copy", name)
+    else:
+        _copy_one(ops, copy_in, source, sw.incoming)
+        log("copy", plan.target.name)
+    ops.sync(sw.incoming)
+
+
+def _verify_incoming(plan: Plan, sw: _Swap, entries: list[list]) -> None:
+    """置き場の中身を一覧にし、準備で覚えた一覧(無ければ準備のフォルダーの今の一覧)と同じか照らす。
+
+    Windows は新しい版にある名前だけ、Mac は .app を丸ごと。写す途中に準備のフォルダーを書き換えられても、写し損ねても気づく。
     """
     if plan.kind == INSTALL_WINDOWS_ZIP:
         tops = sorted({str(entry[0]).split("/", 1)[0] for entry in entries})
-        actual = manifest_entries(plan.target, names=tops)
+        actual = manifest_entries(sw.incoming, names=tops)
     else:
-        actual = manifest_entries(plan.target)
+        actual = manifest_entries(sw.incoming)
     compare_manifest(entries, actual)
 
 
@@ -579,7 +852,7 @@ def main(
     """入れ替える側の入口。0 は入れ替えた、1 は入れ替えられなかった(元に戻した)、2 は plan.json が合わず何もしなかった。
 
     manifest_sha256(--manifest-sha256)があれば、manifest.json・plan.json をその指紋で確かめ(合わなければ 2)、
-    入れ替える直前に新しい中身を、写した後に入れた中身を、一覧と照らす。違えば入れ替えず(写した後なら元に戻し)、
+    入れ替える直前に準備のフォルダーの新しい中身を、置き場に写した後にその中身を、一覧と照らす。違えば入れ替えず、
     元の版を --update-failed で起動し直す(bugfix 2026-12-09)。
     """
     try:
@@ -613,47 +886,298 @@ def main(
             log("manifest-mismatch", exc.first)  # 入れ替えていない(古い中身のまま)
             return _relaunch_old(plan, ops, log, home)
         log("manifest-ok")
-    backup = _windows_backup(plan) if plan.kind == INSTALL_WINDOWS_ZIP else _mac_backup(plan)
-    swap = _Swap(backup)
     try:
-        if plan.kind == INSTALL_WINDOWS_ZIP:
-            _swap_windows(plan, ops, log, swap)
-        else:
-            _swap_mac(plan, ops, log, swap)
-        if entries is not None:
-            try:
-                _verify_placed(plan, entries)
-            except ManifestMismatch as exc:
-                log("placed-mismatch", exc.first)
-                raise
-            log("placed-ok")
+        previous = recover(kind=plan.kind, target=plan.target, home=home, ops=ops, log=log)
+    except Exception as exc:  # noqa: BLE001 - 前の途中が片づかなければ入れ替えない
+        log.error("previous-swap", "", exc)
+        previous = RECOVER_STUCK
+    if previous in (RECOVER_STUCK, RECOVER_BUSY):
+        log("previous-swap-unresolved", previous)  # 入れ替えていない
+        return _relaunch_old(plan, ops, log, home)
+    if previous != RECOVER_NONE:
+        log("previous-swap", previous)
+    reason = _preflight(plan, ops, entries, home)
+    if reason is not None:
+        log("preflight", reason)  # 入れ替えていない(古い中身のまま)
+        return _relaunch_old(plan, ops, log, home)
+    sw: _Swap | None = None
+    try:
+        if entries is None:
+            entries = manifest_entries(staged_root(plan.kind, plan.staging))  # 置き場に写し終えたかを照らすため
+        sw = _new_swap(plan, ops, home)
+        _write_phase(sw, ops, _swap.PHASE_COPYING)
+        _copy_incoming(plan, ops, log, sw)
+        try:
+            _verify_incoming(plan, sw, entries)
+        except ManifestMismatch as exc:
+            log("placed-mismatch", exc.first)
+            raise
+        log("placed-ok")
+        _write_phase(sw, ops, _swap.PHASE_COMMITTING)
+        _forward(sw, ops, log)
+        _write_phase(sw, ops, _swap.PHASE_COMMITTED)
     except Exception as exc:  # noqa: BLE001 - どの誤りでも元に戻す
-        log.error("swap", swap.placed[-1] if swap.placed else "", exc)
-        return _fail(plan, ops, log, swap, home)
+        log.error("swap", "", exc)
+        return _fail(plan, ops, log, sw, home)
     started_ok = plan.staging / STARTED_OK
     launch_path = _launch_path(plan)
     try:
         process = ops.launch([str(launch_path), FLAG_STARTED, str(started_ok)], _launch_cwd(plan))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         log.error("launch-new", launch_path.name, exc)
-        return _fail(plan, ops, log, swap, home)
+        return _fail(plan, ops, log, sw, home)
     log("launched", launch_path.name)
     deadline = ops.clock() + NEW_START_WAIT_SECONDS
     while True:
         if started_ok.exists():
             log("started-ok")
-            _remove_backup(ops, log, swap)
+            _finish(sw, ops, log)
             log("done")
             return EXIT_APPLIED
         if process.poll() is not None:
             if started_ok.exists():
                 continue
             log("new-exited", str(process.poll()))
-            return _fail(plan, ops, log, swap, home)
+            return _fail(plan, ops, log, sw, home)
         if ops.clock() >= deadline:
-            log("timeout-keep-backup")  # 控えは次の起動の掃除で消える
+            log("timeout-keep-backup")  # 控えと記録(committed)は次の起動の掃除で消える
             return EXIT_APPLIED
         ops.sleep(POLL_SECONDS)
+
+
+# --- 途中で止まった入れ替えを、次の起動か次の更新の始めに片づける ---
+
+
+def _valid_top_name(name: Any) -> bool:
+    if not isinstance(name, str) or not 0 < len(name) <= 255 or name in (".", ".."):
+        return False
+    if any(ch in _NAME_FORBIDDEN or ord(ch) < 0x20 for ch in name):
+        return False
+    return name.casefold() not in ZIP_FORBIDDEN_TOP
+
+
+def _swap_from_journal(raw: dict, kind: str, target: Path, root: Path) -> _Swap | None:
+    """読めた記録を確かめて _Swap にする。形・版・場所・名前が合わなければ None(読めない記録と同じ扱い)。"""
+    try:
+        from_version, to_version = raw.get("from_version"), raw.get("to_version")
+        pid, backups, items = raw.get("pid"), raw.get("backups"), raw.get("items")
+        if raw.get("kind") != kind or not isinstance(raw.get("target"), str):
+            return None
+        if not all(isinstance(v, str) and VERSION_DIR.fullmatch(v) for v in (from_version, to_version)):
+            return None
+        if not _same(Path(raw["target"]), target):
+            return None
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        if not isinstance(backups, list) or not 1 <= len(backups) <= 2:
+            return None
+        if not all(_swap.backup_name_ok(kind, name, from_version) for name in backups):
+            return None
+        if not isinstance(items, list) or not items:
+            return None
+        parsed: list[tuple[str, bool]] = []
+        for item in items:
+            if not isinstance(item, list) or len(item) != 2 or not isinstance(item[1], bool):
+                return None
+            parsed.append((item[0], item[1]))
+        names = [name for name, _had_old in parsed]
+        if kind == INSTALL_WINDOWS_ZIP:
+            if not all(_valid_top_name(name) for name in names) or len({n.casefold() for n in names}) != len(names):
+                return None
+        elif names != [target.name]:
+            return None
+        return _Swap(kind, target, root, from_version, to_version, parsed, list(backups), pid, raw["phase"], True)
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _only(paths: list[Path]) -> Path | None | bool:
+    """1 つならそれ、無ければ None、2 つ以上なら False(どれか決められない)。"""
+    if len(paths) > 1:
+        return False
+    return paths[0] if paths else None
+
+
+def _swap_from_folders(kind: str, target: Path, root: Path) -> _Swap | None:
+    """記録が読めないとき、置き場と控えの形から、戻すための _Swap を作る(安全な側に倒す)。
+
+    - 控えが無い: 名前の変更はまだ始めていない(控えは committing の後に作る) → 置き場を消すだけ(段は copying)
+    - 控えと置き場がある(Mac は .app が無いときも): 入れ替えの途中 → 戻す(段は rolling-back)。項目は控え・置き場・
+      準備のフォルダーの新しい中身の名前を合わせたもの
+    - 控えだけがある: 入れ替えは済んでいる(掃除が控えを消す) → 記録だけ消す(段は done)
+    置き場・控えが 2 つ以上あって決められないときは None(何もしない)。
+    """
+    if kind == INSTALL_WINDOWS_ZIP:
+        children = [c for c in root.iterdir() if c.is_dir() and not c.is_symlink()] if root.is_dir() else []
+        incoming = _only([c for c in children if _swap.WINDOWS_INCOMING_DIR.fullmatch(c.name)])
+        backup = _only([c for c in children if WINDOWS_BACKUP_DIR.fullmatch(c.name)])
+    else:
+        parent = target.parent
+        children = [c for c in parent.iterdir() if c.is_dir() and not c.is_symlink()] if parent.is_dir() else []
+        incoming = _only([c for c in children if _swap.MAC_INCOMING_APP.fullmatch(c.name)])
+        backup = _only([c for c in children if MAC_BACKUP_APP.fullmatch(c.name)])
+    if incoming is False or backup is False:
+        return None
+    to_version = _version_in(incoming.name) if incoming else None
+    from_version = _version_in(backup.name) if backup else None
+    to_version = to_version or from_version or "0.0.0"
+    from_version = from_version or to_version
+    backups = [backup.name] if backup else [
+        f"backup-{from_version}" if kind == INSTALL_WINDOWS_ZIP else f".DriftPilot-{from_version}-backup.app"
+    ]
+    sw = _Swap(kind, target, root, from_version, to_version, [], backups, 1, _swap.PHASE_COPYING, True)
+    if backup is None:
+        return sw
+    if kind == INSTALL_MAC_APP:
+        if incoming is None and _present(target):
+            sw.phase = _swap.PHASE_DONE
+            return sw
+        sw.items = [(target.name, True)]
+        sw.phase = _swap.PHASE_ROLLING_BACK
+        return sw
+    if incoming is None:
+        sw.phase = _swap.PHASE_DONE
+        return sw
+    names: set[str] = set()
+    for folder in (backup, incoming, staged_root(kind, root / to_version)):
+        try:
+            names.update(child.name for child in folder.iterdir())
+        except OSError:
+            continue
+    names = {name for name in names if _valid_top_name(name)}
+    sw.items = [
+        (name, _present(backup / name) or (_present(target / name) and _present(incoming / name)))
+        for name in _commit_order(sorted(names))
+    ]
+    sw.phase = _swap.PHASE_ROLLING_BACK
+    return sw
+
+
+def _version_in(name: str) -> str | None:
+    found = re.search(r"\d+\.\d+\.\d+", name)
+    return found.group(0) if found else None
+
+
+def _busy(sw: _Swap, is_alive: Callable[[int], bool], now: float) -> bool:
+    """記録を書いた入れ替える側が動いていて、記録を STALE_SECONDS の中で書いたか(動いている最中は触らない)。"""
+    if sw.pid == os.getpid():
+        return False
+    try:
+        if now - sw.journal.stat().st_mtime > STALE_SECONDS:
+            return False  # pid の使い回しの誤りを避ける
+        return bool(is_alive(sw.pid))
+    except Exception:  # noqa: BLE001 - 確かめられなければ動いていない扱い
+        return False
+
+
+def _try_forward(sw: _Swap, ops: Ops, log: UpdateLog) -> bool:
+    try:
+        _forward(sw, ops, log)
+    except (OSError, _Stuck) as exc:
+        log.error("recover-forward", "", exc)
+        return False
+    if sw.phase not in _swap.FINISHED_PHASES:
+        try:
+            _write_phase(sw, ops, _swap.PHASE_COMMITTED)
+        except OSError as exc:
+            log.error("journal", _swap.PHASE_COMMITTED, exc)
+    return True
+
+
+def _try_backward(sw: _Swap, ops: Ops, log: UpdateLog) -> bool:
+    if sw.phase != _swap.PHASE_ROLLING_BACK:
+        try:
+            _write_phase(sw, ops, _swap.PHASE_ROLLING_BACK)
+        except OSError as exc:
+            log.error("journal", _swap.PHASE_ROLLING_BACK, exc)
+    if not _backward(sw, ops, log):
+        return False
+    _finish_rollback(sw, ops, log)
+    return True
+
+
+def _notify_rollback(kind: str, target: Path, home: Path | None, log: UpdateLog) -> None:
+    """起動のときに戻したことを、失敗の知らせ(last-failed.log と failed-notice)で伝える。書けなくても止めない。"""
+    root = staging_root(kind, target, home)
+    try:
+        (root / LAST_FAILED_LOG).write_text("".join(log.lines), encoding="utf-8")
+        (root / FAILED_NOTICE).write_bytes(b"")
+    except OSError:
+        pass
+
+
+def recover(
+    *,
+    kind: str | None = None,
+    target: Path | None = None,
+    home: Path | None = None,
+    ops: Ops | None = None,
+    log: UpdateLog | None = None,
+    is_alive: Callable[[int], bool] | None = None,
+    now: float | None = None,
+    notify: bool = False,
+) -> str:
+    """入れ替えの途中の記録(swap.json)があれば、古い版か新しい版の丸ごとにする。結果は RECOVER_… の文字。
+
+    - 記録が無い: none(何もしない)
+    - 記録を書いた入れ替える側が動いている: busy(何もしない)
+    - copying: 置き場を消す(元の版には触っていない) → rolled-back
+    - committing・committed・done(新しい側を写し終えて確かめ済み): 進める。進められなければ戻す
+    - rolling-back: 戻す。戻せなければ進める
+    - 記録が読めない・形が違う: 置き場と控えの形から戻す(_swap_from_folders)。決められなければ stuck
+    - どちらもできない: stuck(何も消さずに記録を残す。次の起動・次の更新でもう一度試す)
+    notify が真(起動のとき)で戻したときは、失敗の知らせ(last-failed.log・failed-notice)を書く。
+    """
+    kind = install_kind() if kind is None else kind
+    if kind not in SUPPORTED_KINDS:
+        return RECOVER_NONE
+    target = install_target(kind) if target is None else Path(target)
+    root = staging_root(kind, target, home)
+    raw = _swap.read_journal(root / _swap.SWAP_JOURNAL)
+    if raw is None:
+        return RECOVER_NONE
+    ops = Ops() if ops is None else ops
+    log = UpdateLog(None, ops.now) if log is None else log
+    sw = _swap_from_journal(raw, kind, target, root) if isinstance(raw, dict) else None
+    from_folders = sw is None
+    if sw is None:
+        log("recover", "journal-unreadable")
+        sw = _swap_from_folders(kind, target, root)
+        if sw is None:
+            log("recover", RECOVER_STUCK)
+            return RECOVER_STUCK
+    else:
+        if is_alive is None:
+            is_alive = ops.is_alive
+        if _busy(sw, is_alive, time.time() if now is None else now):
+            return RECOVER_BUSY
+    log("recover", f"{sw.phase} {sw.from_version} -> {sw.to_version}")
+    if sw.phase == _swap.PHASE_COPYING:
+        if not _forget(sw, ops, log):
+            return RECOVER_STUCK
+        _discard_incoming(sw, ops, log)
+        outcome = RECOVER_ROLLED_BACK
+    elif sw.phase == _swap.PHASE_DONE and from_folders:
+        _forget(sw, ops, log)  # 入れ替えは済んでいる。控えは掃除が消す
+        outcome = RECOVER_FORWARD
+    elif sw.phase in _swap.FORWARD_PHASES and not from_folders:
+        if _try_forward(sw, ops, log):
+            outcome = RECOVER_FORWARD
+        elif _try_backward(sw, ops, log):
+            outcome = RECOVER_ROLLED_BACK
+        else:
+            outcome = RECOVER_STUCK
+    else:
+        if _try_backward(sw, ops, log):
+            outcome = RECOVER_ROLLED_BACK
+        elif not from_folders and _try_forward(sw, ops, log):
+            outcome = RECOVER_FORWARD
+        else:
+            outcome = RECOVER_STUCK
+    log("recover", outcome)
+    if notify and outcome == RECOVER_ROLLED_BACK:
+        _notify_rollback(kind, target, home, log)
+    return outcome
 
 
 # --- 起動したときの印(gui_web から呼ぶ) ---

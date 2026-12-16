@@ -8,9 +8,8 @@ fortinet のときだけ、専用に読めた割合(text は参考値の次の1�
 import json
 from typing import Any
 
+from driftpilot.compare_parts import config_parser_first
 from driftpilot import i18n
-from driftpilot.config_parser.fortinet_tree import PLATFORM as FORTINET
-from driftpilot.config_parser.platforms import config_patterns
 from driftpilot.coverage_report.measure import (
     OUT_OF_SCOPE_RATIO,
     CoverageReport,
@@ -114,6 +113,10 @@ def _file_record(f: FileResult, platform: str | None) -> dict[str, Any]:
 
 
 def to_json(report: CoverageReport, top: int = DEFAULT_TOP) -> str:
+    config_parser_first()
+    from driftpilot.config_parser.platforms import config_patterns
+    config_parser_first()
+    from driftpilot.config_parser.fortinet_tree import PLATFORM as FORTINET
     groups: dict[str, Any] = {}
     patterns = config_patterns(report.platform)
     for exposure, group in report.groups.items():
@@ -150,6 +153,10 @@ def to_json(report: CoverageReport, top: int = DEFAULT_TOP) -> str:
 
 
 def to_text(report: CoverageReport, top: int = DEFAULT_TOP, files: int = DEFAULT_FILES) -> str:
+    config_parser_first()
+    from driftpilot.config_parser.platforms import config_patterns
+    config_parser_first()
+    from driftpilot.config_parser.fortinet_tree import PLATFORM as FORTINET
     out = [_T["title"].format(fold_version=report.fold_version)]
     if report.platform is not None:
         kind = "FortiGate" if report.platform == FORTINET else _T["kind_flat"]

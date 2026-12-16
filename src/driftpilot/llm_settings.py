@@ -72,7 +72,6 @@ from typing import Any
 
 # 保存・削除などは設定画面がここから呼ぶ(gui が読むのは llm_settings まで。gui の層の境界)
 from driftpilot import i18n
-from driftpilot.core.batch_llm import DEFAULT_MAX_TOTAL_DIFFS
 from driftpilot.key_store import (  # noqa: F401
     DEFAULT_PROFILE_ID,
     SERVICE as KEY_STORE_SERVICE,
@@ -109,6 +108,7 @@ from driftpilot.llm_analyzer.openai_client import DEFAULT_BASE_URL  # noqa: F401
 from driftpilot.llm_analyzer.wire import AUTH_API_KEY, AUTH_BEARER, DEFAULT_WIRE, WireOptions
 from driftpilot.llm_constants import (
     DEFAULT_MAX_PROMPT_CHARS,
+    DEFAULT_MAX_TOTAL_DIFFS,
     FULL_TEXT_MARGIN_CHARS,
     MAX_MAX_PROMPT_CHARS,
     MIN_MAX_PROMPT_CHARS,
@@ -190,7 +190,7 @@ CONFIG_TEMPLATE = f"""\
 # このファイルに書くこともできますが、ファイルの権限に注意してください。
 # api_key = "sk-..."
 
-# 伏せる語を足す（この語を含む行は AI に送る前に伏せます）
+# 秘密語を足す（この語を含む行は AI に送る前にマスキングします）
 # extra_secret_words = ["site-token", "ap-psk"]
 
 # AI に送る差分の件数の上限（1組あたり・全体。1 以上の整数。書かなければ既定の値を使います）
@@ -307,7 +307,7 @@ class LlmSettings:
     prompt_name_shadowed: bool = False
     # 利用者ごとの設定ファイルに [llm].prompt_template が書いてあった(読んでいない。ADR-0079 決定5)
     ignored_user_prompt_template: bool = False
-    # 作業フォルダの設定ファイルの伏せる語(extra_secret_words には足し合わせ済み。設定画面で別に見せる)
+    # 作業フォルダの設定ファイルの秘密語(extra_secret_words には足し合わせ済み。設定画面で別に見せる)
     workdir_secret_words: tuple[str, ...] = ()
     # AI に毎回付ける前提の文(llm-premise.txt。ADR-0172)。無い・read_prompt=False で読んだときは None。repr には出さない
     premise: str | None = field(default=None, repr=False)
@@ -458,7 +458,7 @@ def load_model_and_base_url(
 
 
 def is_secret_word(word: object) -> bool:
-    """伏せる語にできるか(空でなく、空白を含まない)。読み込みと設定画面の保存で同じ決まりを使う。"""
+    """秘密語にできるか(空でなく、空白を含まない)。読み込みと設定画面の保存で同じ決まりを使う。"""
     return isinstance(word, str) and bool(word) and len(word.split()) == 1 and word == word.strip()
 
 
@@ -1120,7 +1120,7 @@ def build_request(
 def premise_problem(settings: LlmSettings) -> str | None:
     """前提の文が送れないときの理由の種類(follow_up.REFUSE_*)。前提が無い・送れるときは None(ADR-0172 決定4)。
 
-    確かめは追加の質問と同じ check_question で、語は送るときと同じ normalize_words(利用者の語)。
+    確かめは空と長さの上限だけ(check_typed_text。ADR-0287 決定1b)。
     入口(CLI・一括比較の窓)が送る前に止めるのに使う。core(analyze)も同じ確かめをする(入口を通らない呼び方の守り)。
     """
     if settings.premise is None:
@@ -1141,15 +1141,14 @@ def current_premise(
 
 
 def premise_text_problem(text: str, extra_secret_words: Sequence[str]) -> str | None:
-    """前提の文を、追加の質問と同じ check_question で確かめる(語は normalize_words(extra_secret_words))。
+    """前提の文を確かめる。空と長さの上限だけを見る(ADR-0287 決定1b。利用者が書いた文は秘密語で止めない)。
 
-    送れるなら None、断るなら理由の種類(follow_up.REFUSE_*。中身は返さない)。入口の premise_problem と、
-    設定の窓の「前提を保存」(settings_model.save_premise)が使う。
+    送れるなら None、断るなら理由の種類(follow_up.REFUSE_BLANK・REFUSE_TOO_LONG。中身は返さない)。入口の premise_problem と、
+    設定の窓の「前提を保存」(settings_model.save_premise)が使う。extra_secret_words は呼び出し側との互換のために残し、使わない。
     """
-    from driftpilot.llm_analyzer.follow_up import check_question
-    from driftpilot.llm_analyzer.masking import normalize_words
+    from driftpilot.llm_analyzer.follow_up import check_typed_text
 
-    return check_question(text, normalize_words(extra_secret_words))
+    return check_typed_text(text)
 
 
 # 接続テスト(REQ-35)。build_request の「使えない理由」から、送らなかった分類への写し
@@ -1180,6 +1179,7 @@ class ConnectionCheckPlan:
     default_base_url: str = DEFAULT_BASE_URL
     cli: bool = False
     key_env_name: str | None = None
+    api_format: str = CHAT_COMPLETIONS  # 転送(3xx)の文に例の接続先を添えるため(REQ-433)
 
 
 def prepare_connection_check(
@@ -1218,6 +1218,7 @@ def prepare_connection_check(
         default_base_url=default_base_url(settings.api_format),
         cli=cli,
         key_env_name=settings.env_key_name if key_source == "env" else None,
+        api_format=settings.api_format,
     )
 
 

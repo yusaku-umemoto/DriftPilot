@@ -27,7 +27,7 @@ echo "== 1/6 ビルド用の環境（$VENV）"
 rm -rf "$VENV" build/pyinstaller dist/DriftPilot dist/DriftPilot.app build/lib build/bdist.*  # 古い build/lib から、消したファイルが wheel に入るのを防ぐ（B34）
 "$PYTHON" -m venv "$VENV"
 "$VENV/bin/python" -m pip install -q "pip==26.3" "setuptools==84.2.1"
-"$VENV/bin/python" -m pip install -q -c packaging/constraints.txt ".[gui,llm]" -r packaging/requirements-build.txt pip-licenses
+"$VENV/bin/python" -m pip install -q -c packaging/constraints.txt ".[gui,llm]" -r packaging/requirements-build.txt
 
 echo "== 2/6 PyInstaller"
 "$VENV/bin/pyinstaller" --noconfirm --log-level WARN --distpath dist --workpath build/pyinstaller packaging/DriftPilot.spec
@@ -44,9 +44,9 @@ echo "== 4/6 ライセンスの文"
 STAGE=build/dmg
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 # .app の中には入れない（作った後に .app を書き換えると、PyInstaller が付けた署名が崩れて起動しなくなる）
-"$VENV/bin/pip-licenses" --from=mixed --with-license-file --no-license-path --format=plain-vertical \
-  --packages $("$VENV/bin/python" packaging/runtime_packages.py) > "$STAGE/THIRD_PARTY_LICENSES.txt"
+"$VENV/bin/python" packaging/third_party_licenses.py --output "$STAGE/THIRD_PARTY_LICENSES.txt"
 { echo; echo "Python $("$VENV/bin/python" -c 'import platform; print(platform.python_version())')"; echo "PSF License"; cat "$("$VENV/bin/python" -c 'import sys; print(sys.base_prefix)')/lib/python3.14/LICENSE.txt"; } >> "$STAGE/THIRD_PARTY_LICENSES.txt"
+"$VENV/bin/python" packaging/third_party_licenses.py --verify "$STAGE/THIRD_PARTY_LICENSES.txt"  # UNKNOWN が無い・部品の数が合う
 
 echo "== 5/6 dmg"
 cp -R "$APP" "$STAGE/"

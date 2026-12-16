@@ -107,7 +107,14 @@ def check_empty_categories(tree: HConfig, ir: IR, side: Side) -> list[SafetyWarn
     return warnings
 
 
-def check_tree_mismatch(before_tree: HConfig, after_tree: HConfig, diffs: list[Diff]) -> list[SafetyWarning]:
+def check_tree_mismatch(
+    before_tree: HConfig,
+    after_tree: HConfig,
+    diffs: list[Diff],
+    *,
+    tree_diff: list[str] | None = None,
+    changed: list[tuple[str, str, tuple[str, ...], tuple[str, ...], str]] | None = None,
+) -> list[SafetyWarning]:
     """ツリー差分と structured 差分の食い違いを1件返す。
 
     unified_diff は変更前から変更後への向きで呼び、行数だけを detail に入れる(本文・値は入れない)。
@@ -115,15 +122,19 @@ def check_tree_mismatch(before_tree: HConfig, after_tree: HConfig, diffs: list[D
     structured 差分の値・項目名で説明できない行があれば、その行数(unexplained_lines)を足して1件返す
     (IR に入らない行の変更が、ほかの差分に紛れて消えないように)。突き合わせは語の一致で行う粗い形で、
     説明できるかに迷う行は説明できる側に倒す(偽の警告を増やさない)。
+
+    tree_diff(同じ2本の木の unified_diff の一覧)と changed(その変わった行。changed_tree_lines の結果)は、
+    同じ比較の中で作ったものを渡すと作り直さない(compare_configs が使う)。省けばここで作る。
     """
-    tree_diff = list(before_tree.unified_diff(after_tree))
+    if tree_diff is None:
+        tree_diff = tree_unified_diff(before_tree, after_tree)
     tree_lines = len(tree_diff)
     if tree_lines == 0:
         return []
     if not diffs:
         detail: dict[str, int] = {"tree_diff_lines": tree_lines}
     else:
-        unexplained = _unexplained_lines(tree_diff, diffs, isinstance(before_tree, HConfig))
+        unexplained = _unexplained_lines(tree_diff, diffs, isinstance(before_tree, HConfig), changed)
         if unexplained == 0:
             return []
         detail = {"tree_diff_lines": tree_lines, "unexplained_lines": unexplained}
@@ -165,6 +176,10 @@ class _DiffWords:
             else:
                 self.block = True
         self.long = [word for word in self.single if len(word) >= _MIN_SUBSTRING]
+        # 長い値の集合と、長さの種類(昇順)。行の語の部分文字列のうち、この長さのものだけを集合で引く
+        # (long は並びのまま残す。1つずつ探すときは、集合より並びをたどるほうが速い)
+        self.long_set = frozenset(self.long)
+        self.long_lengths = tuple(sorted({len(word) for word in self.long}))
         self.numbers = {int(word) for word in self.single if word.isdigit() and len(word) <= 9}
 
     def _in_range(self, word: str) -> bool:
@@ -174,6 +189,25 @@ class _DiffWords:
             return False
         low, high = int(found.group(1)), int(found.group(2))
         return any(low <= number <= high for number in self.numbers)
+
+    def _contains_long(self, word: str) -> bool:
+        """長い値のどれかが word の中に含まれるか(`any(long in word for long in self.long)` と同じ真偽)。
+
+        長い値を1つずつ word の中で探すと、変わった行 × 長い値の数になる。代わりに word の部分文字列のうち、
+        長い値にある長さのものだけを集合で引く(手間は word の長さ × 長さの種類で、差分の数によらない)。
+        引く部分文字列の数(多くて word の長さ × 長さの種類)が長い値の数より少なくならない長い語(鍵の文字列など)は、
+        今までどおり長い値を1つずつ探す(そのほうが速い)。どちらで調べても真偽は同じ。
+        """
+        size = len(word)
+        if size * len(self.long_lengths) >= len(self.long):
+            return any(long in word for long in self.long)
+        for length in self.long_lengths:
+            if length > size:
+                break
+            for start in range(size - length + 1):
+                if word[start : start + length] in self.long_set:
+                    return True
+        return False
 
     def _add(self, value: object) -> None:
         if value is None or isinstance(value, bool):
@@ -200,7 +234,7 @@ class _DiffWords:
         words = _tokens(text)
         if not words or any(word in self.single for word in words):
             return True
-        if any(long in word for word in words for long in self.long):
+        if self.long and any(self._contains_long(word) for word in words):
             return True
         if self.numbers and any(self._in_range(word) for word in words):
             return True
@@ -240,18 +274,37 @@ def _parse_tree_diff(tree_diff: list[str], indented: bool) -> list[tuple[str, st
     return changed
 
 
-def changed_tree_lines(before_tree: HConfig, after_tree: HConfig) -> list[tuple[str, str, tuple[str, ...], tuple[str, ...], str]]:
-    """木の差分の変わった行(_parse_tree_diff の形)。伏せる値だけが変わった行を探すのに使う(ADR-0269)。"""
-    return _parse_tree_diff(list(before_tree.unified_diff(after_tree)), isinstance(before_tree, HConfig))
+def tree_unified_diff(before_tree: HConfig, after_tree: HConfig) -> list[str]:
+    """変更前から変更後への木の差分(unified_diff)の一覧。安全網3と changed_tree_lines が使う。"""
+    return list(before_tree.unified_diff(after_tree))
 
 
-def _unexplained_lines(tree_diff: list[str], diffs: list[Diff], indented: bool) -> int:
+def changed_tree_lines(
+    before_tree: HConfig, after_tree: HConfig, *, tree_diff: list[str] | None = None
+) -> list[tuple[str, str, tuple[str, ...], tuple[str, ...], str]]:
+    """木の差分の変わった行(_parse_tree_diff の形)。伏せる値だけが変わった行を探すのに使う(ADR-0269)。
+
+    tree_diff は同じ2本の木の tree_unified_diff の結果。渡すと作り直さない。省けばここで作る。
+    """
+    if tree_diff is None:
+        tree_diff = tree_unified_diff(before_tree, after_tree)
+    return _parse_tree_diff(tree_diff, isinstance(before_tree, HConfig))
+
+
+def _unexplained_lines(
+    tree_diff: list[str],
+    diffs: list[Diff],
+    indented: bool,
+    changed: list[tuple[str, str, tuple[str, ...], tuple[str, ...], str]] | None = None,
+) -> int:
     """ツリー差分の変わった行のうち、structured 差分の値・項目名・対象の名前のどれとも語が合わない行の数。
 
     丸ごと足した・消したブロック(見出しと中の行)は、structured 差分にブロックごとの追加・削除があれば説明できるとみなす。
+    changed は tree_diff の変わった行(_parse_tree_diff の結果)。渡すと作り直さない。
     """
     words = _DiffWords(diffs)
-    changed = _parse_tree_diff(tree_diff, indented)
+    if changed is None:
+        changed = _parse_tree_diff(tree_diff, indented)
     keys = {key for _, key, _, _, _ in changed}
     parents = {ancestor for _, _, ancestors, _, _ in changed for ancestor in ancestors}
     explained = []

@@ -542,6 +542,12 @@
             <button type="button" class="pilot-button pilot-button--secondary" id="prev-diff" data-text="compare.button.prev"></button>
             <button type="button" class="pilot-button pilot-button--secondary" id="next-diff" data-text="compare.button.next"></button>
           </div>
+          <!-- 単純比較で同じ変更を隠している（か、だけ表示をしている）ときの 1 行と「戻す」（REQ-443 / ADR-0292 決定3）。構造化比較の #structured-same と同じ形。
+               隠していないときは出さない。文は Python が作り、textContent だけで入れる。「戻す」は単純比較の隠し方だけを全部戻す -->
+          <div class="pilot-row pilot-same-row" id="raw-same" hidden>
+            <p class="pilot-note" id="raw-same-text" role="status"></p>
+            <button type="button" class="pilot-button pilot-button--secondary" id="raw-same-reset" data-text="compare.structured.same.reset"></button>
+          </div>
           <!-- 印の列の絞り込みの 1 行と「すべて解除」（REQ-391 §5）。絞っているときだけ出す。文は Python が作り、textContent だけで入れる -->
           <div class="pilot-row pilot-same-row" id="raw-filter" hidden>
             <p class="pilot-note" id="raw-filter-text" role="status"></p>
@@ -640,6 +646,7 @@
            title と aria-label は data-label の文 -->
       <div class="pilot-ai-head">
         <h2 class="pilot-group-title" id="ai-title" data-text="compare.llm"></h2>
+        <select id="ai-profile" class="pilot-input pilot-ai-profile" data-label="compare.ai.profile"></select>
         <button type="button" class="pilot-icon-button" id="ai-hide" data-text="compare.ai.hide_icon" data-label="compare.ai.hide"></button>
         <button type="button" class="pilot-icon-button" id="ai-detach" data-text="compare.ai.detach_icon" data-label="compare.ai.detach"></button>
       </div>
@@ -652,6 +659,8 @@
       <div class="pilot-chat" id="ai-chat" tabindex="0">
         <!-- 答えが無いときの短い案内 -->
         <p class="pilot-note" id="ai-empty" data-text="compare.ai.empty"></p>
+        <!-- 前のやり取りのたたみ（REQ-434 §5。見せ方だけ）。会話が 3 往復を超えたとき、古い分を「▶ 前のやり取り N 件 · 〈最初の質問の頭〉」にたたむ。文は Python が渡す -->
+        <button type="button" class="pilot-ai-fold" id="follow-up-fold" aria-expanded="false" hidden></button>
         <!-- 最初の依頼（右の吹き出し。ADR-0179 決定1）。追加の質問の吹き出しと同じ形。文は Python が view の follow_up.first_request で渡し、
              js/ai_view.js が textContent だけで入れる（無ければ hidden） -->
         <div class="pilot-bubble pilot-bubble--me" id="first-request" data-label="compare.ai.first_request" hidden>
@@ -687,24 +696,35 @@
         <div class="pilot-ai-busy" id="ai-busy" aria-hidden="true" hidden><span class="pilot-spinner pilot-spinner--small" id="ai-busy-spinner"></span><img src="character/ai-thinking.png" alt="" aria-hidden="true" class="pilot-character pilot-character--motion" id="character-ai-thinking" hidden><img src="character/ai-thinking-still.png" alt="" aria-hidden="true" class="pilot-character pilot-character--still" id="character-ai-thinking-still" hidden><span class="pilot-lines" id="ai-busy-text"></span></div>
       </div>
       <div class="pilot-ai-controls">
-        <!-- 入力欄の横のマイクのボタン（ADR-0233 / REQ-341）。音声入力が使えないときは出さない（hidden）。状態・押せるか・文は Python が決める。
-             録音中は音量の棒と経過の秒を出す。文字は入力欄のカーソルの位置に入れるだけで、送らない -->
-        <!-- 入力欄の枠（REQ-364）。右下にマイクのボタンと送信のボタン（#follow-up-send）を並べる。送信のボタンは Shift+Enter と同じ送り方を呼ぶだけ -->
+        <!-- 質問の対象（REQ-434 / ADR-0285 決定1）。「質問の対象」と太字の名前。右に、いつもと違う送り方のときだけ印（全文も送る・マスキングなし）。
+             右クリックで選んだ行があるときは、名前の代わりに印（題と「×」）を出し、その下に − と + の行を出す。文は Python が渡す（textContent だけで描く） -->
+        <div class="pilot-ai-target-row">
+          <span class="pilot-ai-target-label" data-text="compare.ai.target_label"></span>
+          <strong class="pilot-ai-target-name pilot-lines" id="ai-target" hidden></strong>
+          <span class="pilot-ai-target-chip" id="ai-target-chip" hidden>
+            <span class="pilot-lines" id="ai-target-chip-text"></span>
+            <button type="button" class="pilot-icon-button pilot-ai-target-clear" id="ai-target-clear">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M6.4 5 12 10.6 17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4z"/></svg>
+            </button>
+          </span>
+          <span class="pilot-ai-mark" id="ai-mark-full" data-text="compare.ai.mark.full" hidden></span>
+          <span class="pilot-ai-mark pilot-ai-mark--warning" id="ai-mark-unmasked" data-text="compare.ai.mark.unmasked" hidden></span>
+        </div>
+        <ul class="pilot-ai-target-lines pilot-mono" id="ai-target-lines" hidden></ul>
+        <!-- 入力欄の枠（REQ-364・REQ-434）。入力欄は文に合わせて広がる（js/ai_compose.js）。右下に「＋」（添付と定型の質問のメニュー。決定9）と
+             マイクのボタン。マイクのボタンは音声入力が使えないときは出さない（hidden。ADR-0233 / REQ-341）。送るボタンは下の送る行に 1 つだけ置く -->
         <div class="pilot-chat-input">
-          <textarea id="follow-up-question" class="pilot-input pilot-wide" rows="2" spellcheck="false" data-label="compare.ai.input" data-placeholder="compare.ai.input.hint"></textarea>
+          <textarea id="follow-up-question" class="pilot-input pilot-wide" rows="2" spellcheck="false" data-label="compare.ai.input"></textarea>
           <div class="pilot-chat-input-buttons">
+            <button type="button" class="pilot-icon-button pilot-plus-button" id="ai-plus" data-label="compare.ai.plus" aria-haspopup="menu" aria-expanded="false" aria-controls="ai-plus-menu">
+              <svg class="pilot-plus-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg>
+            </button>
             <button type="button" class="pilot-icon-button pilot-voice-button" id="voice-button" data-label="voice.button" aria-pressed="false" hidden disabled>
               <svg class="pilot-voice-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
             </button>
-            <button type="button" class="pilot-icon-button pilot-chat-send" id="follow-up-send" data-label="compare.ai.send" disabled>
-              <svg class="pilot-chat-send-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 4l7 8h-4.5v8h-5v-8H5z"/></svg>
-            </button>
           </div>
-        </div>
-        <!-- 添付の一覧と「添付…」（REQ-412 / ADR-0276）。一覧の 1 件は名前・大きさ・種類・状態・外すボタン。文は Python が渡す（textContent だけで描く） -->
-        <div class="pilot-attach">
-          <button type="button" class="pilot-button pilot-button--secondary" id="ai-attach" data-text="compare.ai.attach"></button>
-          <ul class="pilot-attach-list" id="ai-attachments" data-label="compare.ai.attachments" hidden></ul>
+          <!-- 「＋」のメニュー。項目は js/ai_compose.js が作る（ファイルを添付…・区切り・「定型の質問」の見出し・プロンプトの名前）。Esc・外を押すと閉じる -->
+          <div class="pilot-plus-menu" id="ai-plus-menu" role="menu" hidden></div>
         </div>
         <div class="pilot-voice-status" id="voice-status" hidden>
           <span class="pilot-voice-level" aria-hidden="true"><span class="pilot-voice-level-bar" id="voice-level-bar"></span></span>
@@ -718,35 +738,42 @@
           <button type="button" class="pilot-button pilot-button--secondary" id="voice-revert" data-text="voice.revert" hidden></button>
           <button type="button" class="pilot-button pilot-button--secondary" id="voice-use-correction" data-text="voice.use_correction" hidden></button>
         </div>
-        <!-- 「差分＋全文を送る」（ADR-0158 決定1・9・10）。既定はオフ。押せるか・オンの間の案内は Python が決める -->
-        <!-- 押せない理由・全文を付ける組（ADR-0175 決定1・2）はすぐ下の注記と title に出す。文は Python が決める -->
-        <span class="pilot-radio">
-          <input id="send-full-text" class="pilot-check" type="checkbox">
-          <label for="send-full-text" data-text="compare.llm.full_text"></label>
-        </span>
-        <p class="pilot-note pilot-lines" id="send-full-text-reason" hidden></p>
-        <p class="pilot-note pilot-lines" id="send-full-text-note" hidden></p>
-        <!-- 「秘密語を伏せて送る」（ADR-0270 決定2）。既定はオン。外している間の注意の文は Python が決める -->
-        <span class="pilot-radio">
-          <input id="send-masked" class="pilot-check" type="checkbox" checked>
-          <label for="send-masked" data-text="compare.llm.send_masked"></label>
-        </span>
-        <p class="pilot-band pilot-band--warning" id="send-masked-note" hidden></p>
-        <div class="pilot-row pilot-ai-row">
-          <label for="ai-profile" data-text="compare.ai.profile"></label>
-          <select id="ai-profile" class="pilot-input"></select>
-          <label for="prompt-profile" data-text="compare.ai.prompt"></label>
-          <select id="prompt-profile" class="pilot-input"></select>
-          <!-- 1つのボタン（ADR-0148 決定5）。名前と押せるかは Python が渡す材料で決まる -->
-          <button type="button" class="pilot-button pilot-button--secondary pilot-ai-ask" id="ai-ask"></button>
+        <!-- 添付の一覧（REQ-412 / ADR-0276）。一覧の 1 件は名前・大きさ・種類・状態・外すボタン。文は Python が渡す（textContent だけで描く）。
+             添付は「＋」のメニューから入れる -->
+        <ul class="pilot-attach-list" id="ai-attachments" data-label="compare.ai.attachments" hidden></ul>
+        <!-- 帯 1 本（REQ-434 / ADR-0285 決定4）。マスキングなし・添付がそのまま届くときだけ。送信設定を閉じていても出す。文は Python が決める -->
+        <p class="pilot-band pilot-band--warning pilot-lines" id="ai-band" hidden></p>
+        <!-- 送る行: 左に「送信設定 ▾」（初めは閉じる。開いた・閉じたは覚えない）、右に送るボタン 1 つ（文字は Python が決める。決定2・3）。
+             狭いときはボタンのまとまりを次の行へ送る -->
+        <div class="pilot-ai-send-row">
+          <details class="pilot-ai-send-settings" id="ai-send-settings">
+            <summary data-text="compare.ai.send_settings"></summary>
+            <!-- 「差分＋全文を送る」（ADR-0158）。押せるか・押せない理由・全文を付ける組（ADR-0175 決定1・2）は Python が決める -->
+            <span class="pilot-radio">
+              <input id="send-full-text" class="pilot-check" type="checkbox">
+              <label for="send-full-text" data-text="compare.llm.full_text"></label>
+            </span>
+            <p class="pilot-note pilot-lines" id="send-full-text-reason" hidden></p>
+            <!-- 「秘密語をマスキングして送る」（ADR-0270 決定2）。既定はオン -->
+            <span class="pilot-radio">
+              <input id="send-masked" class="pilot-check" type="checkbox" checked>
+              <label for="send-masked" data-text="compare.llm.send_masked"></label>
+            </span>
+          </details>
+          <button type="button" class="pilot-button pilot-button--primary pilot-ai-ask" id="ai-ask"></button>
         </div>
+        <p class="pilot-note" id="ai-key-hint"></p>
         <!-- まとめて比べたとき、AI に送る組の数と、1 つもチェックしていないときの押せない理由（REQ-265）。Python が渡す文を出すだけ -->
         <p class="pilot-note pilot-lines" id="ai-send-pairs" hidden></p>
         <p class="pilot-note pilot-lines" id="ai-send-reason" hidden></p>
-        <!-- 今の質問の対象と、表示が前の答えと違うときの注意（REQ-312）。Python が渡す文を textContent で出すだけ -->
-        <p class="pilot-note pilot-lines" id="ai-target" hidden></p>
-        <p class="pilot-note pilot-lines" id="ai-target-note" hidden></p>
         <p class="pilot-note pilot-lines" id="ai-note" hidden></p>
+        <!-- 「＋」で定型の質問を選んだとき、欄に文があれば置き換えてよいかを尋ねる文。js/ai_view.js が読む -->
+        <span id="ai-replace-title" data-text="compare.ai.replace.title" hidden></span>
+        <span id="ai-replace-body" data-text="compare.ai.replace.body" hidden></span>
+        <span id="ai-replace-yes" data-text="compare.ai.replace.yes" hidden></span>
+        <span id="ai-replace-no" data-text="compare.ai.replace.no" hidden></span>
+        <span id="ai-plus-attach-text" data-text="compare.ai.plus.attach" hidden></span>
+        <span id="ai-plus-prompts-text" data-text="compare.ai.plus.prompts" hidden></span>
       </div>
     </section>
     </div>
@@ -778,7 +805,7 @@
     <span class="pilot-status-side" id="status-side"></span>
   </div>
   <!-- 単純比較のタブの右クリックしたときの、窓の中の小さなメニュー（REQ-360 / ADR-0240 決定 3、REQ-366 / ADR-0244 決定 1・2）。
-       項目は 6 つ。どれも最初は隠し、右クリックした場所（選んだ文字・行）で出すものだけ見せる。動きは js/compare.js。
+       項目は 8 つ（REQ-443 で同じ変更の 2 つを足した）。どれも最初は隠し、右クリックした場所（選んだ文字・行）で出すものだけ見せる。動きは js/compare.js。
        説明の決まった文は隠した要素に持つ（HTML に文は書かない。文は data-text） -->
   <div class="pilot-menu" id="raw-menu" role="menu" data-label="compare.raw.menu.ai" hidden>
     <button type="button" class="pilot-menu-item" role="menuitem" id="raw-menu-ai" data-text="compare.raw.menu.ai" hidden></button>
@@ -787,6 +814,9 @@
     <button type="button" class="pilot-menu-item" role="menuitem" id="raw-menu-ignore" data-text="compare.raw.menu.ignore" hidden></button>
     <button type="button" class="pilot-menu-item" role="menuitem" id="raw-menu-rules" data-text="compare.raw.menu.rules" hidden></button>
     <button type="button" class="pilot-menu-item" role="menuitem" id="raw-menu-ask" data-text="compare.raw.menu.ask" hidden></button>
+    <!-- 同じ変更を隠す・だけ表示（REQ-443 / ADR-0292 決定2）。文は js/compare.js が構造化比較のひな形（#structured-menu-*-same-template）の {count} を N にして入れる -->
+    <button type="button" class="pilot-menu-item" role="menuitem" id="raw-menu-hide-same" hidden></button>
+    <button type="button" class="pilot-menu-item" role="menuitem" id="raw-menu-only-same" hidden></button>
   </div>
   <span id="raw-menu-description" data-text="compare.raw.menu.description" hidden></span>
   <!-- 列の絞り込みの値の一覧の小さな窓（REQ-391 §3 / ADR-0256 決定2）。1 つを 2 つの表の見出しのボタンで使い回す。

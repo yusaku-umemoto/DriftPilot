@@ -26,11 +26,13 @@ import { nextSortDirection, sortOrder } from "./table_sort.js"; // 構造化比�
 import { createColumnFilter, opensFilter } from "./column_filter.js"; // 見出しの列の絞り込みの値の一覧の窓（REQ-391）
 import { createRawView, buildItems, keepMask, stepPos, foldOf, PROMPT } from "./raw_view.js"; // 単純比較の表は見えている行だけ作る（ADR-0272）
 import { createListSplit, createStructuredList } from "./structured_list.js"; // 構造化比較のタブの一覧と詳細（REQ-409 / ADR-0274）
+import { createRawSame, sameMenuCount } from "./raw_same.js"; // 単純比較の表で同じ変更を隠す（REQ-443 / ADR-0292）
 import { createFindBar, isMacPlatform } from "./find_bar.js"; // Ctrl+F（Mac は ⌘F）で出す「探す」の行（REQ-396 / ADR-0260 決定2）
 import { createStatusLine, createStatusProgress, PROGRESS_TEXT_KEYS } from "./status_progress.js"; // 状態の行の進み具合の棒と、1 秒ごとの経過の描き直し（REQ-398 / ADR-0262）
 import { fillRawOptions, readRawOptions } from "./raw_options.js"; // 単純比較の設定の欄（REQ-227 / ADR-0166。設定の窓と同じ部品）
 import { openRuleAiWith } from "./raw_options.js"; // 右クリックから「AI に式を頼む…」の小さな窓を値を入れて開く（REQ-360）
 import { digitRule, escapeRegex, ignoreLineRule, ruleFits } from "./raw_rule_text.js"; // 右クリックから足すルールの式（REQ-366 §2〜§4）
+import { createResultLoader } from "./result_load.js"; // 結果の受け取り方（表が変わっていなければ AI の答えだけ。REQ-439 / ADR-0289）
 import "./drop.js"; // ファイルのドロップを印の要素へ送る（REQ-205 / ADR-0147）
 import { playSplash, replayOnce, revealCharacters } from "./character.js"; // キャラクターの絵（ADR-0174 / REQ-236）
 
@@ -150,7 +152,14 @@ const RAW_MENU_ITEMS = [
   "raw-menu-ignore",
   "raw-menu-rules",
   "raw-menu-ask",
+  "raw-menu-hide-same",
+  "raw-menu-only-same",
 ];
+// 単純比較の表で隠している「同じ変更」（REQ-443）。鍵・隠す行・表の上の文は Python が決める。窓は Python が返した値だけを使う:
+// rawSameCounts は行ごとの同じ変更の行の数 N（result.raw_same_counts。鍵の無い行は 0）、表の上の 1 行は view.raw_same_changes。
+// 隠す行の番号は view.column_filters.raw.hidden（印の列・文字と同じ道。rawFilterHidden）
+let rawSameCounts = [];
+const rawSame = createRawSame({ box: document.getElementById("raw-same"), label: document.getElementById("raw-same-text") });
 // 構造化比較のタブ・コマンドの組の一覧の右クリックのメニュー（REQ-367）が開いている間だけ持つ値。開いているメニューの要素・
 // 開く前のフォーカス・右クリックした行の番号（構造化比較は行の番号、組の一覧は一覧の行の番号）。閉じたら null
 const rightMenu = { menu: null, back: null, index: -1 };
@@ -520,6 +529,7 @@ function renderRawOptions(next) {
   renderRawRules(raw.rules || [], raw.rules_title);
   renderSkipColumns(next.skip_columns || []);
   renderSame(next.same_changes || null);
+  rawSame.render(next.raw_same_changes || null, shown.rows);
 }
 
 // 隠している「同じ変更」（REQ-389 / ADR-0255）。表の上の 1 行（文は Python が作る。textContent だけで入れる）と、隠す行の切り替え。
@@ -1049,12 +1059,15 @@ function renderFilters(filters) {
   const raw = filters === null ? null : filters.raw;
   $("structured-filter").hidden = structured === null;
   text($("structured-filter-text"), structured === null ? "" : structured.text);
-  $("raw-filter").hidden = raw === null;
+  // 印の列・文字で絞っているときだけ、絞り込みの 1 行（すべて解除）を出す。同じ変更だけで隠しているとき（raw.text が null）は、
+  // 表の上の「戻す」の 1 行（#raw-same。view.raw_same_changes）が受け持つ（REQ-443）
+  const rawFiltering = raw !== null && raw.text !== null;
+  $("raw-filter").hidden = raw === null || raw.text === null;
   text($("raw-filter-text"), raw === null ? "" : raw.text);
   for (const button of filterButtons()) {
     const on =
       button.dataset.filterTable === "raw"
-        ? raw !== null
+        ? rawFiltering
         : structured !== null && structured.active.includes(button.dataset.filterColumn);
     button.setAttribute("aria-pressed", String(on));
   }
@@ -1668,7 +1681,8 @@ function drawResult(result) {
     resetStructuredSort();
   }
   // 表の中身の番号（rows_revision）が前に描いたものと同じなら、AI の答えだけが変わった（「AI で解析」の確認・答え。REQ-264 §2）。
-  // 表・絞り込み・選んでいる行・スクロールには触らず、AI の答えとキャラクターの場面だけを描き直す
+  // 表・絞り込み・選んでいる行・スクロールには触らず、AI の答えとキャラクターの場面だけを描き直す。
+  // この場合の result は ai_result() の返事でもよい（行は読まない。ADR-0289）
   if (result.rows_revision === shown.rows) {
     if (sortReset) {
       applyStructuredSort(); // 表は同じだが、並べ替えは元の順へ戻す
@@ -1728,6 +1742,7 @@ function drawResult(result) {
   // 行を作り直したら、同じカテゴリがあれば同じ絞り込みをかける（無ければ「すべて」に戻す。ADR-0155 決定1）
   structuredRows = result.structured_rows;
   structuredSameCounts = result.structured_same_counts || [];
+  rawSameCounts = result.raw_same_counts || []; // 単純比較の行ごとの同じ変更の行の数 N（REQ-443）
   // 新しい表では隠していた同じ変更は戻っている（Python が消す）。いったん戻してから、今の view の値があれば隠し直す（REQ-389）
   sameKey = "";
   sameHidden = new Set();
@@ -1769,6 +1784,7 @@ function drawResult(result) {
   fillRaw(rawRows, result.raw_folds);
   applySetAside(false);
   renderFilters(view === null ? null : view.column_filters || null); // 列の絞り込みを新しい表にかけ直す（REQ-391）
+  rawSame.render(view === null ? null : view.raw_same_changes || null, shown.rows); // 単純比較の同じ変更の 1 行（REQ-443）
   // 一覧と詳細: 新しい件・組・チップを入れ（最初の件を選ぶ）、今の絞り込みと隠す件をかけ直す（REQ-409）
   structuredList.setResult(result.structured_list);
   renderStructuredList(view === null ? null : view.structured_list || null);
@@ -1797,33 +1813,19 @@ function drawResult(result) {
   }
 }
 
-// 結果の番号が変わったら result() を呼ぶ。呼んでいる途中なら、終わってからもう1回。
-let resultLoading = false;
-let resultAgain = false;
+// 結果の番号が変わったら受け取る。呼んでいる途中なら、終わってからもう1回。
+// 表が変わっていなければ ai_result()（AI の答えの部分だけ）、それ以外は result()（ADR-0289。分け方は result_load.js）
+const resultLoader = createResultLoader({
+  call,
+  shown,
+  getView: () => view,
+  draw: drawResult,
+  render,
+  fail: (message) => text(statusMain, message),
+});
 
-async function loadResult() {
-  if (resultLoading) {
-    resultAgain = true;
-    return;
-  }
-  resultLoading = true;
-  try {
-    do {
-      resultAgain = false;
-      const answer = await call("result");
-      if (!answer.ok) {
-        text(statusMain, answer.message);
-        break;
-      }
-      if (answer.result.revision !== shown.result) {
-        shown.result = answer.result.revision;
-        drawResult(answer.result);
-      }
-      render(answer.view);
-    } while (resultAgain);
-  } finally {
-    resultLoading = false;
-  }
+function loadResult() {
+  return resultLoader.load();
 }
 
 // 単純比較の行を選ぶ。下の2つの欄に、その行の変更前と変更後の全文を出す。index は raw_rows の番号で、行の要素は描いていれば rawView から引く（ADR-0272）
@@ -2076,7 +2078,24 @@ function rawMenuAvailable(pick, row) {
   if (row !== null && rawRows[row.index].is_diff && view !== null && view.ai.can_ask_shown) {
     ids.add("raw-menu-ask");
   }
+  if (rawSameMenuCount(pick, row) > 0) {
+    ids.add("raw-menu-hide-same");
+    ids.add("raw-menu-only-same");
+  }
   return ids;
+}
+
+// 右クリックしたメニューの行の番号（右クリックした行。無ければ選んだ文字の行）。どちらも無ければ -1
+function rawMenuRowIndex(pick, row) {
+  if (row !== null) {
+    return row.index;
+  }
+  return pick !== null ? pick.index : -1;
+}
+
+// 「同じ変更を隠す（N 件）」「同じ変更だけ表示（N 件）」に出す N（REQ-443）。出さない場面は 0。N は Python が数えた値（result.raw_same_counts）
+function rawSameMenuCount(pick, row) {
+  return sameMenuCount(rawSameCounts, rawMenuRowIndex(pick, row), rawSame.only());
 }
 
 // 出している項目のボタン（上から順）
@@ -2100,6 +2119,11 @@ function openRawMenu(pick, row, ids, x, y) {
   const menu = $("raw-menu");
   for (const id of RAW_MENU_ITEMS) {
     $(id).hidden = !ids.has(id);
+  }
+  // 同じ変更の 2 つの項目の文は、構造化比較のひな形の {count} を N にして入れる（REQ-443）
+  const sameCount = rawSameMenuCount(pick, row);
+  for (const name of ["hide", "only"]) {
+    text($(`raw-menu-${name}-same`), $(`structured-menu-${name}-same-template`).textContent.replace("{count}", String(sameCount)));
   }
   menu.hidden = false;
   const box = menu.getBoundingClientRect();
@@ -2332,6 +2356,10 @@ async function openRawRow(row) {
   if (rawFilterHidden.has(row)) {
     // 印の列の絞り込みで隠れている行は、絞り込みを外して見えるようにする（REQ-391）
     await act("clear_column_filters", "raw");
+    if (rawFilterHidden.has(row)) {
+      // まだ隠れていれば、同じ変更で隠している（REQ-443）。単純比較の隠し方を戻す
+      await act("show_all_same_raw");
+    }
   }
   if ($("raw-diff-only").checked && !rawKeep[row]) {
     $("raw-diff-only").checked = false;
@@ -2343,6 +2371,20 @@ async function openRawRow(row) {
   }
   selectRaw(row, "center");
   $("raw-wrap").focus();
+}
+
+// 単純比較の「同じ変更を隠す（N 件）」「同じ変更だけ表示（N 件）」（REQ-443）。右クリックした行の番号で hide_same_raw・only_same_raw を呼ぶ
+// （鍵・隠す行は Python が決める）。選んだ文字があっても、右クリックした行（無ければ選んだ文字の行）の同じ変更
+async function chooseRawSame(operation) {
+  const pick = takeRawMenuPick();
+  if (pick === null) {
+    return;
+  }
+  const index = pick.row !== null ? pick.row.index : pick.index;
+  if (view === null || rawRows[index] === undefined) {
+    return;
+  }
+  await act(operation, index);
 }
 
 // 「同じ変更を隠す（N 件）」「同じ変更だけ表示（N 件）」。右クリックした行の番号で hide_same・only_same を呼ぶ（鍵・隠す行は Python が決める。REQ-389）
@@ -3097,6 +3139,9 @@ $("raw-menu-digits").addEventListener("click", chooseRawDigits);
 $("raw-menu-ignore").addEventListener("click", chooseRawIgnore);
 $("raw-menu-rules").addEventListener("click", chooseRawRules);
 $("raw-menu-ask").addEventListener("click", chooseRawAsk);
+$("raw-menu-hide-same").addEventListener("click", () => chooseRawSame("hide_same_raw"));
+$("raw-menu-only-same").addEventListener("click", () => chooseRawSame("only_same_raw"));
+$("raw-same-reset").addEventListener("click", () => act("show_all_same_raw"));
 // 「この行に効いているルールを見る」の小さな窓。Esc（dialog の既定）か「閉じる」で閉じ、閉じたらフォーカスを表に戻す
 $("raw-line-rules-close").addEventListener("click", closeLineRules);
 $("raw-line-rules").addEventListener("close", () => $("raw-wrap").focus());

@@ -31,13 +31,14 @@ LLM 解析(REQ-122 §4・§5 / ADR-0084 決定6)は、CLI の --all-segments --l
 import dataclasses
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from driftpilot.compare_parts import config_parser_first
 from driftpilot import i18n
-from driftpilot.config_parser.family_hint import AUTO_PLATFORM
-from driftpilot.config_parser.platforms import CONFIG_PLATFORM_NAMES
+from driftpilot.platform_names import AUTO_PLATFORM
+if TYPE_CHECKING:
+    from driftpilot.core.compare import PreparedSide
 from driftpilot.core.batch import _LlmPerJob
-from driftpilot.core.compare import PreparedSide, llm_inputs, looks_not_sir, prepare_sides, run_compare
 from driftpilot.core.types import (
     SIDES,
     CompareCancelled,
@@ -48,7 +49,6 @@ from driftpilot.core.types import (
     SideSelection,
 )
 from driftpilot.llm_analyzer import LlmAnalysis, LlmRequest, WholeSection
-from driftpilot.llm_analyzer.analyze import analyze_whole_sent
 from driftpilot.llm_analyzer.follow_up import same_sent_whole_body
 from driftpilot.llm_analyzer.payload import LlmInputs
 from driftpilot.segmentation import (
@@ -66,6 +66,13 @@ from driftpilot.segmentation import (
 _TEXTS_JA = {"unexpected": "予期しないエラーで比較できませんでした: {error_type}: {error}"}
 _TEXTS_EN = {"unexpected": "The comparison failed with an unexpected error: {error_type}: {error}"}
 _T = i18n.choose(_TEXTS_JA, _TEXTS_EN)
+
+
+def run_compare(*args: Any, **kwargs: Any) -> CompareOutcome:
+    """core.compare.run_compare を呼ぶだけの関数(ADR-0290 決定1。core/batch.py の run_compare と同じ理由)。テストが差し替えられる。"""
+    from driftpilot.core.compare import run_compare as real
+
+    return real(*args, **kwargs)
 
 # この語をコマンドの名前に含む組は config として比べる(REQ-121 §3)
 CONFIG_WORDS = ("running-config", "startup-config", "current-configuration", "full-configuration")
@@ -146,6 +153,8 @@ def is_config_command(key: str) -> bool:
 
 def pair_request(request: CompareRequest, pair: SegmentPair) -> CompareRequest:
     """組1つの要求。区間の番号を両側に指定し、種類と機種をコマンドから決める。"""
+    config_parser_first()
+    from driftpilot.config_parser.platforms import CONFIG_PLATFORM_NAMES
     assert pair.before is not None and pair.after is not None
     numbered = dataclasses.replace(
         request,
@@ -195,6 +204,7 @@ def compare_all(
     on_pair(何組目か, 比べる組の数, コマンドの文)は各組を比べる前に1回呼ぶ(REQ-264 §3。数は両側がそろった組。
     コマンド不明は None)。どれも省けば今と同じ動き。
     """
+    from driftpilot.core.compare import prepare_sides
     # 両側の切り分けと入力の案内は 1 回だけ作り、組ごとの run_compare に渡す(ADR-0258。この呼び出しの中の変数にだけ持つ)
     splits = _splits(request)
     prepared = prepare_sides(request, splits)
@@ -337,6 +347,7 @@ def pair_by_hand(
     組の名前は変更前の区間のコマンド。種類と機種を決めるコマンドの名前は変更前の区間のコマンドから作る(コマンド不明は None)。
     中止の印は比べる前に見て、真なら CompareCancelled("pair") を送出する。
     """
+    from driftpilot.core.compare import prepare_sides
     if outcome.single_log:
         raise ValueError("single_log")
     splits = _splits(request)
@@ -471,6 +482,7 @@ def restore_excluded(
     (pair_request)でその1組だけを比べ直し、変更前の区間の番号の位置に入れる(手で組にした印は残す)。ほかの組は比べ直さない。
     request は outcome を作ったときの要求。k が範囲外のときは ValueError。中止の印は比べる前に見る。
     """
+    from driftpilot.core.compare import prepare_sides
     if not 0 <= k < len(outcome.excluded):
         raise ValueError("no such excluded")
     target = outcome.excluded[k]
@@ -509,6 +521,7 @@ def sendable_pair(pair: PairResult) -> bool:
 
 def sendable_outcome(request: CompareRequest, outcome: CompareOutcome) -> bool:
     """sendable_pair の決まりを、組でない 1 件の比較(要求と結果)にも使えるようにしたもの(ADR-0203)。"""
+    from driftpilot.core.compare import looks_not_sir
     if outcome.status in ("error", "needs_selection"):
         return False
     if outcome.auto_platform is not None and outcome.auto_platform.conflict:
@@ -532,6 +545,7 @@ def _selected_texts(outcome: CompareOutcome) -> tuple[str, str] | None:
 
 def _whole_input(pair: PairResult) -> LlmInputs | None:
     """まとめて送れる組なら llm_inputs を、送れなければ None を返す(whole_sections と whole_candidates の共通の判定)。"""
+    from driftpilot.core.compare import llm_inputs
     if not sendable_pair(pair):
         return None
     return llm_inputs(pair.request, pair.outcome)
@@ -597,6 +611,7 @@ def analyze_all(
     chosen は送る組の pairs の位置(REQ-265)。None なら outcome.llm_chosen(送る組を持たせた結果。それも None ならすべて)。
     全体の上限もその組だけで数え、使った組は結果の llm_chosen に入れる。
     """
+    from driftpilot.llm_analyzer.analyze import analyze_whole_sent
     chosen = chosen if chosen is not None else outcome.llm_chosen
     positions, sections, unchanged = whole_sections(outcome, chosen)
     analysis, sent = analyze_whole_sent(llm, sections, max_total_diffs=max_total_diffs, unchanged=unchanged)

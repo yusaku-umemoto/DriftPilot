@@ -10,7 +10,6 @@ DriftPilot の指示文・前提の文は入れない。AI は呼ばない(送�
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from driftpilot.core.compare import llm_inputs
 from driftpilot.core.compare_all import MultiCompareOutcome, sendable_outcome
 from driftpilot.core.types import CompareOutcome, CompareRequest
 from driftpilot.llm_analyzer.payload import MaskedSection, WholeSection, masked_body, source_of
@@ -34,6 +33,7 @@ def diff_count(outcome: CompareOutcome) -> int:
 
 def _section(request: CompareRequest, outcome: CompareOutcome, command: str | None) -> MaskedSection | None:
     """組 1 つを本文の組にする。差分が無く送らない組は None(書かない)。"""
+    from driftpilot.core.compare import llm_inputs
     inputs = llm_inputs(request, outcome) if sendable_outcome(request, outcome) else None
     if inputs is None:
         return MaskedSection(command, None) if diff_count(outcome) else None

@@ -5,14 +5,47 @@
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from driftpilot.diff_engine import CompareResult, NormalizationRule, RawCompareResult, SafetyWarning, ShowCompareResult
-from driftpilot.diff_engine.exposure_check import ExposureNotice, ExposureSide
-from driftpilot.diff_engine.normalization import ExclusionReason
+if TYPE_CHECKING:
+    from driftpilot.diff_engine import (
+        CompareResult,
+        NormalizationRule,
+        RawCompareResult,
+        SafetyWarning,
+        ShowCompareResult,
+    )
+    from driftpilot.diff_engine.exposure_check import ExposureNotice, ExposureSide
+    from driftpilot.diff_engine.normalization import ExclusionReason
 from driftpilot.llm_analyzer.types import LlmAnalysis
 from driftpilot.raw_keys import DEFAULT_RAW_OPTIONS, RawOptions
 from driftpilot.segmentation import InputNote, Segment, SplitResult
+
+_DIFF_TYPE_NAMES = (
+    ("driftpilot.diff_engine", ("CompareResult", "NormalizationRule", "RawCompareResult", "SafetyWarning", "ShowCompareResult")),
+    ("driftpilot.diff_engine.exposure_check", ("ExposureNotice", "ExposureSide")),
+    ("driftpilot.diff_engine.normalization", ("ExclusionReason",)),
+)
+
+
+def bind_diff_types() -> None:
+    """注釈に使う差分の部品の型の名前(上の 8 つ)を、このモジュールの名前として結び付ける(ADR-0290)。
+
+    窓を作るまでに差分の部品(hier_config・pydantic を読む)を読まないよう、注釈のためだけの import は TYPE_CHECKING の下にある。
+    保存した結果を開く処理(storage/record.py の from_record)は typing.get_type_hints でこのモジュールの型の注釈を実行時に
+    読み解くので、読む前にこれを呼ぶ。何回呼んでも同じ結果(すでに結ばれていれば何もしない)。
+    """
+    import importlib
+
+    from driftpilot.compare_parts import diff_engine_first
+
+    diff_engine_first()  # 先読みと同時でも行き詰まらないよう、パッケージから先に読む
+    namespace = globals()
+    for module_name, names in _DIFF_TYPE_NAMES:
+        module = importlib.import_module(module_name)
+        for name in names:
+            namespace[name] = getattr(module, name)
+
 
 # 結果の JSON 契約の版。上げる条件は docs/notes/req-13-core.md。ここ1か所にだけ置く
 SCHEMA_VERSION = "1"
@@ -130,6 +163,9 @@ class Conversation:
     first_request: str | None = None
     profile: str | None = None
     turns: tuple[tuple[str, str], ...] = ()
+    # 会話に足した差分(REQ-434 / ADR-0285 決定8)。(質問の位置, 題, 送った形の節の文)の並び。質問の位置は turns の番号で、その質問の直前に足した。
+    # 足した差分が無い会話は空(保存のバイトは今と同じ)
+    added: tuple[tuple[int, str, str], ...] = ()
 
 
 @dataclass(frozen=True)

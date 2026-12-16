@@ -21,9 +21,15 @@ function open(title, body, buttons, safe, options = {}) {
       dialog.classList.add(options.className); // 大きいダイアログの形を変える印（AI に送る内容の確認の .pilot-dialog--preview）
     }
     const row = make("div", "pilot-dialog-buttons", null);
+    if (options.leading) {
+      // ボタンの行の左の端に置く要素（送る前の確認の「コピー」「元に戻す」。sendPanel）。答えは変えない
+      const lead = make("div", "pilot-dialog-buttons-lead", null);
+      lead.append(...options.leading);
+      row.append(lead);
+    }
     let answer = buttons[safe].value;
-    const elements = buttons.map((button) => {
-      const el = make("button", "pilot-button pilot-button--secondary", button.label);
+    const elements = buttons.map((button, index) => {
+      const el = make("button", index === options.primary ? "pilot-button pilot-button--primary" : "pilot-button pilot-button--secondary", button.label);
       el.type = "button";
       el.addEventListener("click", () => {
         answer = button.value;
@@ -96,6 +102,20 @@ export async function view(title, parts, closeLabel) {
   const body = make("div", "pilot-dialog-body", null);
   body.append(...parts);
   await open(title, body, [{ label: closeLabel, value: true }], 0, { wide: true });
+}
+
+// AI に送る前の確認の窓（REQ-431 / ADR-0284 決定1）。ボタンは左から「送信しない」「送信する」で、主ボタン（青）は「送信する」だけ。
+// 左の端に leading の要素（「送信するプロンプトを全てコピー」「元に戻す」）を置く。開いたときのフォーカスと Esc は「送信しない」。
+// 「送信する」なら true、そうでなければ false で解決する。parts は本文に縦に並べる要素。
+export function sendPanel(title, parts, sendLabel, dontSendLabel, leading, className = null) {
+  const body = make("div", "pilot-dialog-body", null);
+  body.append(...parts);
+  return open(title, body, [{ label: dontSendLabel, value: false }, { label: sendLabel, value: true }], 0, {
+    wide: true,
+    className,
+    leading,
+    primary: 1,
+  });
 }
 
 // 中身を置ける大きいダイアログ（貼り付け・送信前のプレビュー）。parts は本文に縦に並べる要素。

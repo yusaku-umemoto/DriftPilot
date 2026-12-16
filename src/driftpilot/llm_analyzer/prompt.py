@@ -396,7 +396,7 @@ def with_extra_instruction(prompt: str, text: str | None) -> str:
     """指示文の後ろに、見出しの行と利用者の打った文を足した文。text が None なら prompt のまま。
 
     区切りは追加の質問の文(follow_up.build_follow_up)と同じく空行1つ。打った文は確かめた後の文をそのまま入れる
-    (伏せる処理は通さない。入口が check_question で確かめる)。prompt_version は変えない。
+    (伏せる処理は通さない。入口が check_typed_text で確かめる)。prompt_version は変えない。
     """
     if text is None:
         return prompt
@@ -417,7 +417,7 @@ PREMISE_FOOTER = i18n.choose("=== 前提ここまで ===", "=== End of premises 
 def with_premise(prompt: str, text: str | None) -> str:
     """指示文の後ろに、前提の節(見出し・案内・前提の文・終わりの行)を足した文。text が None なら prompt のまま。
 
-    区切りは with_extra_instruction と同じく空行1つ。前提は伏せる処理を通さずにそのまま入れる(core が check_question で
+    区切りは with_extra_instruction と同じく空行1つ。前提は伏せる処理を通さずにそのまま入れる(core が check_typed_text で
     確かめてから呼ぶ)。
     """
     if text is None:
@@ -448,16 +448,27 @@ QUESTION_TARGET_NAMES_EN = {
 QUESTION_TARGET_NAMES = i18n.choose(QUESTION_TARGET_NAMES_JA, QUESTION_TARGET_NAMES_EN)
 
 
+def with_question_span(prompt: str, text: str | None, target_name: str) -> tuple[str, tuple[int, int] | None]:
+    """with_question と同じ文と、その中の質問の文(利用者の質問だけ。見出し・対象の行・終わりの行は含めない)の位置(始まり, 終わり)。
+
+    位置は文を組み立てるときの長さから出す(文の中から印を探さない。質問の文に印と同じ文字があってもずれない。REQ-431 / ADR-0284 決定4)。
+    text が None なら prompt のままで位置は None。
+    """
+    if text is None:
+        return prompt, None
+    separator = "\n" if prompt.endswith("\n") else "\n\n"
+    head = f"{prompt}{separator}" + "\n".join([QUESTION_HEADER, f"{QUESTION_TARGET_LABEL}{target_name}", ""])
+    start = len(head)
+    return head + text + "\n" + QUESTION_FOOTER, (start, start + len(text))
+
+
 def with_question(prompt: str, text: str | None, target_name: str) -> str:
     """送る文の後ろに、質問の節(見出し・対象の行・質問の文・終わりの行)を足した文。text が None なら prompt のまま。
 
-    区切りは with_premise と同じ空行1つ。質問の文は入口が check_question で確かめた後の文をそのまま入れ(伏せる処理は通さない)、
+    区切りは with_premise と同じ空行1つ。質問の文は入口が check_typed_text で確かめた後の文をそのまま入れ(伏せる処理は通さない)、
     target_name は判定を通した後の名前。
     """
-    if text is None:
-        return prompt
-    separator = "\n" if prompt.endswith("\n") else "\n\n"
-    return f"{prompt}{separator}" + "\n".join([QUESTION_HEADER, f"{QUESTION_TARGET_LABEL}{target_name}", text, QUESTION_FOOTER])
+    return with_question_span(prompt, text, target_name)[0]
 
 
 # 変更後の全文の節(ADR-0158 決定4)。指示文(ひな形)の後ろに、空行1つを挟んで足す。ひな形と PROMPT_VERSION は変えない
@@ -529,6 +540,25 @@ _ATTACHMENT_HEADER_OMITTED = i18n.choose(
 )
 
 
+# 選んだページだけの PDF の対応の 1 行(ADR-0288 決定4。REQ-438 §6.1)。文字の添付と同じ「添付: 名前 〜 添付ここまで」の節に入れる。
+# AI が元のページ番号で答えられるようにする。ページ数は 3 桁ごとのカンマ。印刷のページ番号ではなく、元の PDF の番号
+_PDF_PAGES_NOTE = i18n.choose(
+    "{name}は {total} ページのうち、選んだ {count} ページだけを送ります。送った PDF の {pairs}。",
+    "{name}: only the {count} selected pages of {total} are sent. In the PDF sent, {pairs}.",
+)
+_PDF_PAGES_PAIR = i18n.choose("{n} ページ目＝元の {original} ページ", "page {n} = original page {original}")
+_PDF_PAGES_JOIN = i18n.choose("、", ", ")
+
+
+def pdf_pages_note(name: str, original_pages: int, pages: "Sequence[int]") -> str:
+    """選んだページだけの PDF の対応の 1 行。name はそのまま出す名前(見えない文字の名前だけ呼ぶ側が省略の文にする)、pages は元のページ番号の並び。
+
+    例: 「manual.pdf は 1,758 ページのうち、選んだ 2 ページだけを送ります。送った PDF の 1 ページ目＝元の 821 ページ、2 ページ目＝元の 822 ページ。」
+    """
+    pairs = _PDF_PAGES_JOIN.join(_PDF_PAGES_PAIR.format(n=n, original=page) for n, page in enumerate(pages, start=1))
+    return _PDF_PAGES_NOTE.format(name=name, total=f"{original_pages:,}", count=len(pages), pairs=pairs)
+
+
 def text_attachment_section(name: str, text: "AfterText") -> str:
     """文字の添付 1 つの節(見出し・行・終わりの行)。name はそのまま出す名前(見えない文字の名前だけ省略の文)、行は伏せずに送る文。
 
@@ -545,6 +575,20 @@ def text_attachment_section(name: str, text: "AfterText") -> str:
 def text_attachments_section(items: "Sequence[tuple[str, AfterText]]") -> str:
     """文字の添付(名前, 伏せずに送る行)の並びの節。節の間は空行 1 つ。"""
     return "\n\n".join(text_attachment_section(name, text) for name, text in items)
+
+
+def text_attachment_spans(items: "Sequence[tuple[str, AfterText]]", offset: int) -> list[tuple[int, int]]:
+    """文字の添付の節(text_attachments_section)の中の、添付 1 つずつの節の位置(始まり, 終わり)。offset は節の全体の始まりの位置。
+
+    位置は節を組み立てるときの長さから出す(文の中から印を探さない。節の間の空行 1 つは範囲に入れない。REQ-431)。
+    """
+    spans: list[tuple[int, int]] = []
+    position = offset
+    for name, text in items:
+        length = len(text_attachment_section(name, text))
+        spans.append((position, position + length))
+        position += length + len("\n\n")
+    return spans
 
 
 def with_text_attachments(prompt: str, items: "Sequence[tuple[str, AfterText]]") -> str:

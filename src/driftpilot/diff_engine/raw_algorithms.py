@@ -1,7 +1,8 @@
 """単純比較の比べ方(ADR-0166 決定7。REQ-228 §4.2)。標準ライブラリだけを使う(新しい依存は足さない)。
 
-- standard: difflib.SequenceMatcher(autojunk=False)。今までの単純比較と同じ。ただし同じ行が多く 2 乗の時間に
-  なる入力(重さの見積もりが STANDARD_MAX_COST を超える)だけ、目印で区間に分けてから比べる(_heavy_ops)
+- standard: difflib.SequenceMatcher(autojunk=False)。今までの単純比較と同じ。ただし 2 乗以上の時間になる入力
+  (同じ行が多く重さの見積もりが STANDARD_MAX_COST を超える、または変わった行の数の見積もりが STANDARD_BUSY_CHANGES
+  以上)だけ、目印で区間に分けてから比べる(_heavy_ops)
 - minimal: 前と後ろの共通の行を除き、残りに Myers の方法(変更の数がいちばん少ない差分)を当てる。
   変更の数(削除と追加の行数の合計)が MINIMAL_MAX_EDITS を超えたらやめて standard で求め直す(使った比べ方は "standard")
 - patience: 前と後ろの共通の行を除き、両側にちょうど 1 回ずつある行を目印にして、目印の組の最長の増える並びを求める。
@@ -18,8 +19,15 @@ from collections.abc import Hashable, Sequence
 from driftpilot.raw_keys import Algorithm
 
 MINIMAL_MAX_EDITS = 1_000
-# standard で SequenceMatcher をそのまま使う重さの上限(_match_cost。変更が多くても 2 秒ほどの量)。超えたら _heavy_ops で求める
+# standard で SequenceMatcher をそのまま使う重さの上限(_weigh の 1 つ目。変更が多くても 2 秒ほどの量)。超えたら _heavy_ops で求める
 STANDARD_MAX_COST = 4_000_000
+# standard で「変更の多い入力」とみなす、変わった行の数の見積もり(_weigh の 2 つ目)の下限。これ以上なら重さが上限以下でも
+# _heavy_ops で目印の区間に分けてから比べる。SequenceMatcher は同じ行の塊を 1 つ見つけるたびに残りの範囲を探し直すので、
+# 変わった所が多い(特に等間隔に並ぶ)と 2 乗以上の時間になる。50 は決定者が決めた値(2026-12-16)。変わった行が 50 未満の
+# 比較は今までと同じ結果のまま残し、50 以上を区間に分ける。測った CPU 時間(前 → 後): 架空の Si-R 風 30,000 行で 10 行に
+# 1 行を書き換えた組 8.6 秒 → 0.12 秒、FortiGate 6,360 行の 2 台の組 0.83 秒 → 0.01 秒、Junos 3,823 行の 2 台の組
+# 0.98 秒 → 0.17 秒。50 未満で残る最悪は、重さが上限の少し下の 9,000 行ほどで変わった行 48 のとき 2.4 秒ほど
+STANDARD_BUSY_CHANGES = 50
 
 Opcode = tuple[str, int, int, int, int]
 # 行ごとの操作: ("=", i, j)・("-", i, -1)・("+", -1, j)
@@ -31,33 +39,46 @@ def opcodes(a: Sequence[Hashable], b: Sequence[Hashable], algorithm: Algorithm) 
     if algorithm == "minimal":
         ops = _minimal(a, b)
         if ops is None:
-            return _standard(a, b), "standard"
+            # 戻りは今までと同じ結果にする(変わった行の数では分けない。REQ-228 の minimal は変えない)
+            return _standard(a, b, split_busy=False), "standard"
         return _group(ops), "minimal"
     if algorithm == "patience":
         return _group(_patience(a, b)), "patience"
     return _standard(a, b), "standard"
 
 
-def _standard(a: Sequence[Hashable], b: Sequence[Hashable]) -> list[Opcode]:
-    """standard の比べ方。重さの見積もり(_match_cost)が STANDARD_MAX_COST 以下なら今までと同じ SequenceMatcher の結果。
+def _standard(a: Sequence[Hashable], b: Sequence[Hashable], *, split_busy: bool = True) -> list[Opcode]:
+    """standard の比べ方。重さ(_weigh)が STANDARD_MAX_COST 以下で、変わった行の数の見積もりが
+    STANDARD_BUSY_CHANGES 未満なら、今までと同じ SequenceMatcher の結果。
 
-    同じ行が何千回も出る入力では SequenceMatcher が 2 乗の時間になるため、見積もりが上限を超えるときだけ
-    _heavy_ops で求める(前と後ろの共通の行を除き、両側に 1 回ずつある行を目印に区間へ分け、軽い区間は
-    SequenceMatcher、目印の無い重い区間は Myers の方法)。差分を当てると変更後になることは変わらない。
+    同じ行が何千回も出る入力(重さが上限を超える)と、変わった行が多い入力(見積もりが下限以上)では SequenceMatcher が
+    2 乗以上の時間になるため、_heavy_ops で求める(前と後ろの共通の行を除き、両側に 1 回ずつある行を目印に区間へ分け、
+    軽い区間は SequenceMatcher、目印の無い重い区間は Myers の方法)。差分を当てると変更後になることは変わらない。
+    split_busy=False は変わった行の数を見ない(REQ-228 の minimal の戻りと patience の目印の無い区間。今までと同じ結果)。
     """
-    if _match_cost(a, b) <= STANDARD_MAX_COST:
+    cost, changed = _weigh(a, b)
+    busy = split_busy and changed >= STANDARD_BUSY_CHANGES
+    if cost <= STANDARD_MAX_COST and not busy:
         return _difflib_opcodes(a, b)
-    return _group(_heavy_ops(a, b))
+    return _group(_heavy_ops(a, b, split_busy=busy))
 
 
 def _difflib_opcodes(a: Sequence[Hashable], b: Sequence[Hashable]) -> list[Opcode]:
     return list(difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes())
 
 
-def _match_cost(a: Sequence[Hashable], b: Sequence[Hashable]) -> int:
-    """SequenceMatcher の重さの見積もり。a の各行について、同じ行が b に何回あるかの合計。"""
+def _weigh(a: Sequence[Hashable], b: Sequence[Hashable]) -> tuple[int, int]:
+    """(SequenceMatcher の重さの見積もり, 変わった行の数の見積もり)を返す。
+
+    重さは、a の各行について同じ行が b に何回あるかの合計。変わった行の数は、行の多重集合の差(a にだけ多い行の数と
+    b にだけ多い行の数の和)。どの差分でも削除と追加の行の合計はこの数以上になる(Myers の編集の数の下限)。
+    """
+    count_a = Counter(a)
     count_b = Counter(b)
-    return sum(count_b[x] for x in a)
+    cost = sum(n * count_b[x] for x, n in count_a.items())
+    changed = sum(abs(n - count_b[x]) for x, n in count_a.items())
+    changed += sum(n for x, n in count_b.items() if x not in count_a)
+    return cost, changed
 
 
 def _difflib_ops(a: Sequence[Hashable], b: Sequence[Hashable], a0: int, a1: int, b0: int, b1: int) -> list[_LineOp]:
@@ -72,8 +93,12 @@ def _difflib_ops(a: Sequence[Hashable], b: Sequence[Hashable], a0: int, a1: int,
     return ops
 
 
-def _heavy_ops(a: Sequence[Hashable], b: Sequence[Hashable]) -> list[_LineOp]:
-    """重い入力の standard の行ごとの操作。くり返しは手元の積み上げで行う(深い呼び出しにしない)。"""
+def _heavy_ops(a: Sequence[Hashable], b: Sequence[Hashable], *, split_busy: bool) -> list[_LineOp]:
+    """重い入力の standard の行ごとの操作。くり返しは手元の積み上げで行う(深い呼び出しにしない)。
+
+    区間ごとに _standard と同じ判定をする: 重さが上限以下で(split_busy なら)変わった行の数の見積もりも下限未満の区間は
+    SequenceMatcher、そうでなければさらに目印で分ける。
+    """
     ops: list[_LineOp] = []
     stack: list[tuple[str, int, int, int, int]] = [("range", 0, len(a), 0, len(b))]
     while stack:
@@ -86,12 +111,14 @@ def _heavy_ops(a: Sequence[Hashable], b: Sequence[Hashable]) -> list[_LineOp]:
         tasks: list[tuple[str, int, int, int, int]] = [("equal", p + k, r + k, 0, 0) for k in range(head)]
         middle: list[_LineOp] | None = None
         chain: list[tuple[int, int]] = []
-        if a0 == a1 or b0 == b1 or _match_cost(a[a0:a1], b[b0:b1]) <= STANDARD_MAX_COST:
+        cost, changed = (0, 0) if a0 == a1 or b0 == b1 else _weigh(a[a0:a1], b[b0:b1])
+        if cost <= STANDARD_MAX_COST and not (split_busy and changed >= STANDARD_BUSY_CHANGES):
             middle = _difflib_ops(a, b, a0, a1, b0, b1)
         else:
             chain = _anchors(a, b, a0, a1, b0, b1)
             if not chain:
-                found = _myers(a[a0:a1], b[b0:b1], MINIMAL_MAX_EDITS)
+                # 変わった行の数の見積もりが上限を超える区間は、Myers でも必ず上限を超えるので試さない(結果は同じで速い)
+                found = None if changed > MINIMAL_MAX_EDITS else _myers(a[a0:a1], b[b0:b1], MINIMAL_MAX_EDITS)
                 if found is None:
                     # 変更が多く目印も無い区間は、時間がかかっても今までどおり SequenceMatcher で求める
                     middle = _difflib_ops(a, b, a0, a1, b0, b1)
@@ -116,7 +143,7 @@ def _heavy_ops(a: Sequence[Hashable], b: Sequence[Hashable]) -> list[_LineOp]:
 def _standard_ops(a: Sequence[Hashable], b: Sequence[Hashable], a0: int, a1: int, b0: int, b1: int) -> list[_LineOp]:
     """a[a0:a1] と b[b0:b1] を standard で比べ、行ごとの操作(元の番号)にする。"""
     ops: list[_LineOp] = []
-    for tag, i1, i2, j1, j2 in _standard(a[a0:a1], b[b0:b1]):
+    for tag, i1, i2, j1, j2 in _standard(a[a0:a1], b[b0:b1], split_busy=False):
         if tag == "equal":
             ops += [("=", a0 + i1 + k, b0 + j1 + k) for k in range(i2 - i1)]
             continue

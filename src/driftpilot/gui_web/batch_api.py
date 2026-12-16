@@ -62,7 +62,7 @@ JavaScript(static/js/batch.js)は返した JSON を描くことと、操作を�
   送らないのは、同じ側で名前が重なるファイル・秘密語の確かめで断った名前(制御文字を含む)だけ。
   この送信だけ、答えの見え方の決まり(ADR-0150)を足さない(送るのは確認に出した文だけ)。
   確認の間と送っている間は門を持つ(組を直す操作と切り替えは止まる)。送る文は、直さなければ確認に出した文そのもの。
-  画面は指示の欄の文(instruction。REQ-313)だけを渡す(ファイル名の欄は渡さず、直せない)。直した指示は check_question を通し、
+  画面は指示の欄の文(instruction。REQ-313)だけを渡す(ファイル名の欄は渡さず、直せない)。直した指示は check_typed_text(空と長さだけ。ADR-0287)を通し、
   ファイル名の欄とつないだ文の長さを見てから送る(断ったら送らずに門を返す)。
   答えは決まった形のときだけ候補(source が ai。チェックの既定はオフ)に足し、組にするのは「選んだ候補を組にする」だけ。
   hostname の候補と同じ組は AI の行にしない。選んだ候補に同じファイルが 2 回あれば何も組にせず知らせる。
@@ -72,6 +72,7 @@ webview は読まない(窓は WebSession.open_batch が開いて _attach で渡
 """
 
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -81,7 +82,6 @@ from typing import Any
 
 from driftpilot.batch_io import ManifestWriteError, ResultsWriteError, read_hostname, write_new_bytes
 from driftpilot.core import (
-    AUTO_PLATFORM,
     BatchLlmPreview,
     BatchProgress,
     BatchSummary,
@@ -115,8 +115,7 @@ from driftpilot.llm_analyzer import (
     pair_prompt_parts,
     read_pair_answer,
 )
-from driftpilot.llm_analyzer.follow_up import check_question, prompt_too_long
-from driftpilot.llm_analyzer.masking import normalize_words
+from driftpilot.llm_analyzer.follow_up import check_typed_text, prompt_too_long
 from driftpilot.llm_analyzer.payload import source_of
 from driftpilot.llm_settings import (
     WORKDIR_CONFIG,
@@ -401,6 +400,69 @@ def _run_at_once(fn: Callable[..., Any], *args: Any) -> None:
     fn(*args)
 
 
+# 実行中の「変わった」の知らせ(組ごとの進み具合と結果)を送る間隔の下限(秒)。画面は知らせのたびに state() を、結果の番号が
+# 変わっていれば全部の組の表(result())を取り直すので、組が多いと送る文字が組の数の 2 乗で増える。比較の窓の途中の答えの
+# 知らせ(answer_progress.STREAM_PAINT_SECONDS)と同じく間隔でまとめる。時計(_clock)と後で送る口(_send_later)はテストで差し替える
+CHANGED_NOTIFY_SECONDS = 0.25
+_clock = time.monotonic
+
+
+def _send_later(delay: float, send: Callable[[], None]) -> threading.Timer:
+    """delay 秒後に send を別のスレッドで 1 回呼ぶ。返す物の cancel() で取り消せる(呼んだ後の cancel は何もしない)。"""
+    timer = threading.Timer(delay, send)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+class _ChangedPacer:
+    """一括比較の窓の「変わった」の知らせを、実行中は CHANGED_NOTIFY_SECONDS に 1 回までにまとめる。
+
+    - soon(): 実行中の知らせ。前に送ってから間隔が空いていればすぐ送り、空いていなければ、空く時に 1 回だけ送る予定を入れる
+      (予定があれば何もしない。まとめた知らせは必ず後から届くので、画面が古いまま止まらない)
+    - now(): すぐ送る知らせ(段の終わり・中止・エラー・操作の後など。最後の 1 回は必ずこちら)。入れていた予定は取り消す
+    send はロックの外で呼ぶ(窓への知らせ)。この部品のロックは予定と時刻だけを守る(窓の状態のロックとは別。窓のロックの中では呼ばない)。
+    """
+
+    def __init__(self, send: Callable[[], None]) -> None:
+        self._send = send
+        self._lock = threading.Lock()
+        self._sent_at: float | None = None  # 前に送った時刻(_clock)
+        self._ticket: object | None = None  # 入れている予定の印(予定が無ければ None)
+        self._timer: Any = None  # 入れている予定(_send_later の返す物)
+
+    def soon(self) -> None:
+        with self._lock:
+            if self._ticket is not None:
+                return  # 入れている予定の 1 回にまとめる
+            now = _clock()
+            wait = 0.0 if self._sent_at is None else CHANGED_NOTIFY_SECONDS - (now - self._sent_at)
+            if wait > 0:
+                ticket = self._ticket = object()
+                self._timer = _send_later(wait, lambda: self._fire(ticket))
+                return
+            self._sent_at = now
+        self._send()
+
+    def now(self) -> None:
+        with self._lock:
+            timer = self._timer
+            self._ticket = self._timer = None
+            self._sent_at = _clock()
+        if timer is not None:
+            timer.cancel()
+        self._send()
+
+    def _fire(self, ticket: object) -> None:
+        """予定の時刻に呼ばれる。取り消した後・別の予定に替わった後(印が違う)なら何もしない。"""
+        with self._lock:
+            if self._ticket is not ticket:
+                return
+            self._ticket = self._timer = None
+            self._sent_at = _clock()
+        self._send()
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -452,6 +514,8 @@ class BatchApi(Api):
         self._post = post
         self._runner = runner
         self._window: Any = None
+        # 画面への「変わった」の知らせの送り方(実行中の組ごとの知らせだけ間隔でまとめる。_changed_soon)
+        self._pacer = _ChangedPacer(self._send_changed)
         # 状態はここだけに持つ(batch_frame.py の属性と同じ)。js_api の呼び出しとワーカーのコールバックは別々のスレッドで動くので、
         # 触るのはロックの中だけ。ロックの順は、このロック → session.lock だけ(session からこの窓を呼ぶのはロックの外)
         self._lock = threading.RLock()
@@ -782,7 +846,18 @@ class BatchApi(Api):
         self._form = self._checked_form(form)
 
     def _changed(self) -> None:
-        """画面に「状態が変わった」とだけ知らせる(ロックの外で呼ぶ)。窓が閉じた後の失敗は握りつぶす。"""
+        """画面に「状態が変わった」とだけ、すぐ知らせる(ロックの外で呼ぶ)。実行中のまとめた知らせの予定があれば、これに含める。"""
+        self._pacer.now()
+
+    def _changed_soon(self) -> None:
+        """実行中の組ごとの進み具合と結果の知らせ(ロックの外で呼ぶ)。CHANGED_NOTIFY_SECONDS に 1 回までにまとめる。
+
+        段の終わり・中止・エラーは _changed ですぐ送るので、最後の状態は必ず画面に届く。
+        """
+        self._pacer.soon()
+
+    def _send_changed(self) -> None:
+        """知らせを窓へ送る(_ChangedPacer が呼ぶ。ロックの外)。窓が閉じた後の失敗は握りつぶす。"""
         window = self._window
         if window is None:
             return
@@ -1690,8 +1765,7 @@ class BatchApi(Api):
                 kind = check_prompt_template(text)
                 if kind is not None:
                     return self._ok(self._notice(batch_edit_template_invalid(kind), BATCH_EDIT_REFUSED_TITLE))
-                words = normalize_words(self._plan.first.extra_secret_words)
-                refused = check_question(text, words, max_chars=PROMPT_TEMPLATE_MAX_CHARS)
+                refused = check_typed_text(text, max_chars=PROMPT_TEMPLATE_MAX_CHARS)  # 空と長さだけ(ADR-0287)
                 if refused is not None:
                     return self._ok(self._notice(follow_up_refused(refused, PROMPT_TEMPLATE_MAX_CHARS), BATCH_EDIT_REFUSED_TITLE))
             if not self._ai_targets():
@@ -1779,7 +1853,7 @@ class BatchApi(Api):
             if self._is_job(progress.job_id):
                 self._running = progress.job_id
                 self._result_revision += 1
-        self._changed()
+        self._changed_soon()
 
     def _on_result(self, stage: str, result: JobResult) -> None:
         with self._lock:
@@ -1797,7 +1871,7 @@ class BatchApi(Api):
                 if self._running == result.job.id:
                     self._running = None
                 self._result_revision += 1
-        self._changed()
+        self._changed_soon()
 
     def _on_stage_done(self, stage: str, summary: BatchSummary) -> None:
         with self._lock:
@@ -1900,6 +1974,7 @@ class BatchApi(Api):
         「実行」は結果を置き換える。AI の段は対象の組の分だけ入れ(_merged)、件数の文は全部の組の結果から作る。
         「実行」を最後まで流し、実行した組(外した組は渡していない)が全部選択待ちなら知らせる(ADR-0178 決定5)。
         """
+        from driftpilot.core import AUTO_PLATFORM
         was_run = self._ai_action is None
         if self._ai_action is None:
             self._results = {r.job.id: r for r in final}
@@ -2043,6 +2118,7 @@ class BatchApi(Api):
         外したときは答えの送り先の記録も消す。単一比較の窓から返された印は、組の設定で比べ直したので消す。
         窓の下の内訳(全部の結果から数える)と、判定できなかった組などのステータスの文を作り直す。
         """
+        from driftpilot.core import AUTO_PLATFORM
         state = self._recheck
         self._session.release(self)
         self._progress_text = ""
@@ -2167,9 +2243,7 @@ class BatchApi(Api):
         try:
             words = tuple(now.secret_words)
             if self._edited_template is not None:
-                refused = check_question(
-                    self._edited_template, normalize_words(words), max_chars=PROMPT_TEMPLATE_MAX_CHARS
-                )
+                refused = check_typed_text(self._edited_template, max_chars=PROMPT_TEMPLATE_MAX_CHARS)
                 if refused is not None:
                     return None, (follow_up_refused(refused, PROMPT_TEMPLATE_MAX_CHARS), BATCH_EDIT_REFUSED_TITLE)
             probe = replace(self._plan.first, extra_secret_words=words)
@@ -2688,6 +2762,7 @@ class BatchApi(Api):
         見え方の決まり(ADR-0150)は足さない(ADR-0177 決定4)。
         設定は押すたびに読む。自動送信の設定は読まない(オンでも確認を出す。ADR-0159 決定4)。
         """
+        from driftpilot.llm_analyzer.masking import normalize_words
         with self._lock:
             if not self._can_ask_pair_ai():
                 return self._ok()
@@ -2759,10 +2834,11 @@ class BatchApi(Api):
         「送らない」・Esc(yes が偽)と形の違う yes は送らずに門を返す。番号が違う・整数でないときは何もしない。
 
         instruction(REQ-313 / ADR-0218 決定7)は指示の欄の文。None か直す前と同じなら、確認に出した文と 1 字も変わらない文を送る。
-        違えば check_question(送る文全体の上限)を通し、断ったら送らずに門を返して理由の種類だけを知らせる(文の中身は出さない)。
+        違えば check_typed_text(送る文全体の上限。空と長さだけ。ADR-0287)を通し、断ったら送らずに門を返して理由の種類だけを知らせる(文の中身は出さない)。
         通ったら直した指示とファイル名の欄をつないだ文を、長すぎないか見てから 1 回送る(見え方の決まりは足さない。ADR-0177 決定4)。
         文字列でも None でもない instruction は不正な呼び出しとして、送らずに門を返す。
         """
+        from driftpilot.llm_analyzer.masking import normalize_words
         with self._lock:
             pending = self._pair_ai
             if pending is None or self._closing or self._pair_asking is not None:
@@ -2797,7 +2873,7 @@ class BatchApi(Api):
                             refusal = REREAD_NOT_SENT["prompt_chars"]
                         elif edited:
                             limit = now.max_prompt_chars  # 送る直前に読み直した値
-                            kind = check_question(instruction, words, max_chars=limit)
+                            kind = check_typed_text(instruction, max_chars=limit)
                             if kind is not None:
                                 refusal = prompt_refused_text(kind, limit)
                             else:

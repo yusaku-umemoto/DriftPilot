@@ -55,9 +55,16 @@ class AiPaneApi(Api):
         """欄の文に {{diff}} があるときの送信(比較の窓の send_prompt と同じ。確かめと送信前の確認も同じ。REQ-410)。"""
         return self._with_form(self._compare._send_prompt, text)
 
-    def ask_shown(self, question: Any) -> dict[str, Any]:
-        """「表示中の差分に質問」(比較の窓の ask_shown と同じ。今表示している差分は比較の窓の画面が知らせた値を使う。REQ-312)。"""
-        return self._with_form(self._compare._ask_shown, question)
+    def ask_shown(self, question: Any, confirm: Any = None) -> dict[str, Any]:
+        """「表示中の差分に質問」(比較の窓の ask_shown と同じ。今表示している差分は比較の窓の画面が知らせた値を使う。REQ-312)。
+
+        会話があるときは今の会話に差分を足して続ける(REQ-434)。送り先が変わっていれば confirm を返し、「はい」で番号を付けて呼び直す。
+        """
+        return self._with_form(self._compare._ask_shown, question, confirm)
+
+    def clear_shown_row(self) -> dict[str, Any]:
+        """質問の対象の「×」(比較の窓の clear_shown_row と同じ。1 行だけの対象を外す。REQ-434 §6.8)。"""
+        return self._with_form(self._compare._clear_shown_row)
 
     def ask_follow_up(self, question: Any, confirm: Any = None) -> dict[str, Any]:
         """「質問する」(比較の窓の ask_follow_up と同じ)。送り先が変わっていれば confirm を返し、「はい」で番号を付けて呼び直す。"""
@@ -86,6 +93,10 @@ class AiPaneApi(Api):
     def remove_attachment(self, attachment_id: Any) -> dict[str, Any]:
         """添付の一覧の × で 1 件外す(比較の窓の remove_attachment と同じ。どちらの窓で外しても両方から消える。REQ-412)。"""
         return self._with_form(self._compare._remove_attachment, attachment_id)
+
+    def set_attachment_pages(self, attachment_id: Any, text: Any) -> dict[str, Any]:
+        """「送るページ」の欄の値を入れる(比較の窓の set_attachment_pages と同じ。一覧は比較の窓と同じ 1 つ。REQ-438)。"""
+        return self._with_form(self._compare._set_attachment_pages, attachment_id, text)
 
     def cancel(self) -> dict[str, Any]:
         """「中止」(比較の窓と同じ。送った要求は止められないので、届いた答えを捨てる)。"""

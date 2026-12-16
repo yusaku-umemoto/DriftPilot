@@ -65,7 +65,13 @@ def run(args: argparse.Namespace) -> int:
         return EXIT_NOT_SENT
     print(LLM_CHECK_SENDING, file=sys.stderr, flush=True)
     result = send_connection_check(plan.client)
-    print(llm_check_result(result, config_path=settings.user_config, cli=plan.cli))
+    example = None
+    if result.kind == "redirect":
+        # 起動のときには読み込まない(ひな形の表は画面の側の部品にある。REQ-433 §2)
+        from driftpilot.screen_model.settings_model import redirect_example
+
+        example = redirect_example(plan.api_format)
+    print(llm_check_result(result, config_path=settings.user_config, cli=plan.cli, example=example))
     if not result.sent:  # 作った後で部品が無いと分かったとき(送っていない)
         return EXIT_NOT_SENT
     return EXIT_OK if result.ok else EXIT_FAILED

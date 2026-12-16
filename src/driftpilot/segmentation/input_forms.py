@@ -21,6 +21,10 @@ normalize_text は文字コードの後の工程の入口(②〜⑤)。
 - 印の後ろの空白は、本文がある行のうち一番短い数にそろえて外す(REQ-187 の判断の記録 1)。印だけの行は数に入れない。
   これで `1: ` や cat -n(数字の後ろがタブ)でも、本文の頭の空白(Cisco の階層)を取らない
 - 行番号は、空でない行の数字が上から 1 ずつ増えるときだけ外す(判断の記録 2)。表の 10・20・30 の列を消さない
+  さらに、1 から始まらないときは、行番号の道具の形(数字の後ろが `:`・`|`・タブ、または数字の前に右寄せの空白)が
+  1 行以上にあるときだけ外す(_line_numbers_evident。2026-12-16 の見逃しの直し)。頭に空白の無い `2 alpha up` の形の
+  本文の番号の列(2〜5・101〜103 など)を外すと、変更前と変更後で番号が違っても差分が消えるため。
+  cat -n・nl・less -N・エディターの写しの途中から(右寄せか `:`・`|`・タブ)と、awk の NR などの 1 から始まる形は今までどおり外す
 ④ 共通の字下げ(決定5。REQ-187)。③ の後で、空でない行が 3 行以上あり、そのすべての先頭が空白かタブなら、
 先頭の空白・タブの一番少ない数だけ外す。知らせ indent(数は空でない行の数)
 ③・④ は行を \\n だけで分け、外した部分のほかは変えない(行末の \\r も残す)。空の行・空白だけの行は数えない。
@@ -259,7 +263,7 @@ def _strip_prefix(text: str, notes: list[InputNote]) -> str:
         matches = [pattern.match(_split_cr(lines[i])[0]) for i in filled]
         if not all(matches):
             continue
-        if kind == LINE_NUMBER and not _counts_up([int(m.group("num")) for m in matches]):
+        if kind == LINE_NUMBER and not _line_numbers_evident(matches):
             continue
         # 本文がある行の、印の後ろの空白の一番短い数(判断の記録 1)。印だけの行は数えない
         seps = [len(m.group("sep")) for m in matches if m.string[m.end() :].strip(_INDENT_CHARS)]
@@ -276,6 +280,24 @@ def _strip_prefix(text: str, notes: list[InputNote]) -> str:
 def _counts_up(numbers: list[int]) -> bool:
     """上から 1 ずつ増えるか(始まりの数は問わない)。"""
     return all(b == a + 1 for a, b in zip(numbers, numbers[1:]))
+
+
+def _line_numbers_evident(matches: list[re.Match[str]]) -> bool:
+    """③ の行番号を外してよい確かな証拠があるか。上から 1 ずつ増え、1 から始まるか、行番号の道具の形が 1 行以上にあるとき真。
+
+    道具の形: 数字の後ろが `:`・`|`(grep -n・エディター)かタブ(cat -n・nl)、または数字の前に空白(右寄せ。cat -n・less -N・vim)。
+    頭に空白が無く、数字の後ろが空白だけの形(`2 alpha up`)は、1 から始まるときだけ外す(本文の番号の列と見分けが付かないため)。
+    """
+    numbers = [int(m.group("num")) for m in matches]
+    if not _counts_up(numbers):
+        return False
+    return numbers[0] == 1 or any(_tool_shaped(m) for m in matches)
+
+
+def _tool_shaped(m: re.Match[str]) -> bool:
+    """行番号の 1 行が、行番号の道具の形か(数字の前に空白・数字の後ろが `:`・`|`・タブ)。"""
+    line = m.string
+    return m.start("num") > 0 or line[m.end("num") : m.end("num") + 1] in (":", "|") or "\t" in m.group("sep")
 
 
 def _indent_width(line: str) -> int:
