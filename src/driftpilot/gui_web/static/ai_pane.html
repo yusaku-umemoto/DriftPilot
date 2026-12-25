@@ -17,6 +17,8 @@
 -->
 <body class="pilot-window">
   <main class="pilot-body">
+    <!-- 比較の窓のタブが 2 つ以上のとき、どのタブの会話かを上に出す（ADR-0294 決定11 / REQ-447 §5-1）。文は Python が返す -->
+    <p class="pilot-ai-tab-name" id="ai-tab-name" role="status" hidden></p>
     <!-- AI の面（比較の窓の右の面と同じ並び）。上から見出し、答えと質問の吹き出し（スクロールは1本）、質問の欄、切り替えとボタン -->
     <section class="pilot-fill pilot-ai-pane pilot-ai-window" id="ai-pane" aria-labelledby="ai-title">
       <div class="pilot-ai-head">
@@ -38,6 +40,8 @@
         <div class="pilot-bubble pilot-bubble--me" id="first-request" data-label="compare.ai.first_request" hidden>
           <p class="pilot-lines" id="first-request-text"></p>
         </div>
+        <!-- 最初の送信で足したほかのタブの比較の吹き出し（REQ-449）。js/ai_view.js が Python の文を textContent で入れる -->
+        <div class="pilot-chat-turns" id="first-added" hidden></div>
         <!-- 最初の答え（左の吹き出し）。Python が読み取ったブロックを js/answer_view.js が textContent だけで描く。コピーのアイコンは答えがあるときだけ出す -->
         <!-- 答えの吹き出しの上の顔と名前（ADR-0181 決定1）。キャラクターがオンで吹き出しが出ているときだけ js/ai_view.js が hidden を外す -->
         <div class="pilot-avatar-row" id="llm-avatar" hidden>
@@ -81,6 +85,15 @@
           <span class="pilot-ai-mark pilot-ai-mark--warning" id="ai-mark-unmasked" data-text="compare.ai.mark.unmasked" hidden></span>
         </div>
         <ul class="pilot-ai-target-lines pilot-mono" id="ai-target-lines" hidden></ul>
+        <!-- 「ほかのタブも送る ▾」（REQ-449 / ADR-0294 決定4）。ほかに比べ終わったタブがあるときだけ出し、初めは閉じる。
+             閉じていても付けた物の 1 行（summary）は出す。行は js/other_tabs.js が Python の文で作る -->
+        <div class="pilot-ai-others" id="ai-others" hidden>
+          <p class="pilot-note pilot-lines" id="ai-others-summary" hidden></p>
+          <details class="pilot-ai-others-fold" id="ai-others-fold">
+            <summary id="ai-others-button"></summary>
+            <ul class="pilot-ai-others-list" id="ai-others-list"></ul>
+          </details>
+        </div>
         <!-- 入力欄の枠（REQ-364・REQ-434）。入力欄は文に合わせて広がる（js/ai_compose.js）。右下に「＋」（添付と定型の質問のメニュー。決定9）と
              マイクのボタン。マイクのボタンは音声入力が使えないときは出さない（hidden。ADR-0233 / REQ-341）。送るボタンは下の送る行に 1 つだけ置く -->
         <div class="pilot-chat-input">

@@ -20,9 +20,11 @@ if TYPE_CHECKING:
     from driftpilot.diff_engine import CompareResult, RawCompareResult, ShowCompareResult
     from driftpilot.llm_analyzer.masking import Masker
 
+from driftpilot.llm_analyzer.other_compare import OtherBlock, OtherCompares, build_others
 from driftpilot.llm_analyzer.payload import (
     AfterText,
     WHOLE_NAME_OMITTED,
+    DeviceCommand,
     LlmInputs,
     WholeSection,
     build_after_text,
@@ -259,7 +261,7 @@ def same_sent_body(
 def same_sent_whole_body(
     *,
     sections: Sequence[WholeSection],
-    unchanged: Sequence[str | None],
+    unchanged: Sequence[str | DeviceCommand | None],
     first: LlmAnalysis,
 ) -> tuple[int, ...] | None:
     """比較の窓で比べ直したまとめての比較の全体の本文が、一括比較で送った全体の文(first.payload)と同じか(REQ-241 §5)。
@@ -296,7 +298,7 @@ def same_sent_whole_body(
 def rebuild_whole_after_text(
     *,
     sections: Sequence[WholeSection],
-    unchanged: Sequence[str | None],
+    unchanged: Sequence[str | DeviceCommand | None],
     selected: int,
     first: LlmAnalysis,
     extra_words: Sequence[str],
@@ -329,7 +331,7 @@ def rebuild_whole_after_text(
         after_source=section.after_source,
         show_command=(
             section.show_command
-            if section.structured is None and (section.show is None or section.show.method != "structured")
+            if section.show is None or section.show.method != "structured"
             else None
         ),
         masker=masker,
@@ -372,7 +374,7 @@ class AddedInput:
     show: ShowCompareResult | None = dataclasses.field(default=None, repr=False)
     inputs: LlmInputs | None = dataclasses.field(default=None, repr=False)
     sections: Sequence[WholeSection] = dataclasses.field(default=(), repr=False)
-    unchanged: Sequence[str | None] = dataclasses.field(default=(), repr=False)
+    unchanged: Sequence[str | DeviceCommand | None] = dataclasses.field(default=(), repr=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -499,14 +501,15 @@ class WholeFirst:
     """最初の送信が全部の組をまとめた差分だったときの、作り直しの入力。"""
 
     sections: Sequence[WholeSection]
-    unchanged: Sequence[str | None] = ()
+    unchanged: Sequence[str | DeviceCommand | None] = ()
 
 
 @dataclasses.dataclass(frozen=True)
 class Continuation:
-    """最初の送信の後に Masker を続けて使った 1 つ(全文か足した差分)。作った順に並べて持つ。
+    """最初の送信の後に Masker を続けて使った 1 つ(全文・足した差分・別の比較)。作った順に並べて持つ。
 
-    kind は "full"(変更後の全文)か "added"、value は作ったときの値(AfterText か節の文)、make は同じ masker で同じ値を作り直す関数。
+    kind は "full"(変更後の全文)か "added" か "others"(別の比較。REQ-449)、value は作ったときの値(AfterText か節の文)、
+    make は同じ masker で同じ値を作り直す関数。
     """
 
     kind: str
@@ -523,11 +526,13 @@ def replay_masker(
     whole: WholeFirst | None = None,
     first_full_text: bool = False,
     continuations: Sequence[Continuation] = (),
+    first_others: OtherCompares | None = None,
 ) -> Masker | None:
     """最初の送信を同じ入力・同じ順に作り直した Masker の続きで、足したものを全部作り直した後の Masker(ADR-0285 決定7)。
 
     最初の送信の本文が first.payload に無い・送った件数か送らなかった行数が違う・作り直した全文や足した差分が覚えている値と 1 字でも違う
     ときは None(番号がずれるので送らない)。語は最初に送った語と今の設定の語。どの文字もログに出さない。
+    first_others は最初の送信で足した別の比較(REQ-449)。最初の送信と同じ順(自分の差分と全文の後ろ、質問の対象の名前の前)に作り直す。
     """
     from driftpilot.llm_analyzer.masking import make_masker, normalize_words
     if first.max_diffs is None or not isinstance(first.payload, str) or (single is None) == (whole is None):
@@ -560,6 +565,8 @@ def replay_masker(
                 return None
             if payload.sent_diffs != first.sent_diffs or payload.unsent.lines != first_unsent:
                 return None
+            if first_others is not None and build_others(masker, first_others).text not in first.payload:
+                return None
             category = single.shape.category if single.shape is not None else None
             if category is not None:
                 masker.judge(category, ())  # 最初の送信は、差分の後に質問の対象の名前(カテゴリ)を判定する
@@ -569,6 +576,8 @@ def replay_masker(
             if not body.sent or body.body not in first.payload:
                 return None
             if body.sent_diffs != first.sent_diffs or body.unsent.lines != first_unsent:
+                return None
+            if first_others is not None and build_others(masker, first_others).text not in first.payload:
                 return None
         for continuation in continuations:
             if continuation.make(masker) != continuation.value:
@@ -588,11 +597,47 @@ def rebuild_added_diff(
     whole: WholeFirst | None = None,
     first_full_text: bool = False,
     continuations: Sequence[Continuation] = (),
+    first_others: OtherCompares | None = None,
 ) -> AddedDiff | str:
     """会話に足す差分を作る(ADR-0285 決定6・7)。最初の送信と、その後に足した全文・差分を同じ順に作り直した Masker の続きで判定する
     (同じ値は最初の送信と同じ <secret:N>)。作り直しが合わなければ REBUILD_MISMATCH、送れる差分が無ければ REBUILD_NOTHING。
 
     mask_secrets が偽(最初の送信で伏せなかった会話)のときは、足した差分も伏せない(ADR-0270 決定2)。
+    """
+    built = rebuild_additions(
+        first=first,
+        extra_words=extra_words,
+        added=added,
+        others=None,
+        mask_secrets=mask_secrets,
+        single=single,
+        whole=whole,
+        first_full_text=first_full_text,
+        continuations=continuations,
+        first_others=first_others,
+    )
+    if isinstance(built, str):
+        return built
+    assert built[0] is not None
+    return built[0]
+
+
+def rebuild_additions(
+    *,
+    first: LlmAnalysis,
+    extra_words: Sequence[str],
+    added: AddedInput | None,
+    others: OtherCompares | None,
+    mask_secrets: bool = True,
+    single: SingleFirst | None = None,
+    whole: WholeFirst | None = None,
+    first_full_text: bool = False,
+    continuations: Sequence[Continuation] = (),
+    first_others: OtherCompares | None = None,
+) -> tuple[AddedDiff | None, OtherBlock | None] | str:
+    """続けての質問で会話に足す物(表示中の差分 added と、別の比較 others。REQ-449 §6)を、同じ順に作り直した Masker の続きで作る。
+
+    順は表示中の差分 → 別の比較。失敗の返し方は rebuild_added_diff と同じ。
     """
     masker = replay_masker(
         first=first,
@@ -602,14 +647,18 @@ def rebuild_added_diff(
         whole=whole,
         first_full_text=first_full_text,
         continuations=continuations,
+        first_others=first_others,
     )
     if masker is None or first.max_diffs is None:
         return REBUILD_MISMATCH
     try:
-        built = build_added(masker, added, first.max_diffs, with_pick=True)
+        diff = None if added is None else build_added(masker, added, first.max_diffs, with_pick=True)
+        if added is not None and diff is None:
+            return REBUILD_NOTHING
+        block = None if others is None else build_others(masker, others)
     except Exception:  # noqa: BLE001
         return REBUILD_MISMATCH
-    return REBUILD_NOTHING if built is None else built
+    return diff, block
 
 
 def prompt_too_long(text: str, max_chars: int = DEFAULT_MAX_PROMPT_CHARS) -> bool:

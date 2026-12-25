@@ -7,6 +7,8 @@ hostname は `_host` の結果から、末尾に空白なしで付いたかっ�
 FortiGate の形(`fw-01 #`・`fw-01 (root) #`)は `FORTIGATE_PROMPT` の host でまとめる。
 アラクサラ AX の形(`AX_PROMPT`。`> `・`# `・`!OFFICE1# `・20文字までのホスト名)も同じ基準で見分け、host の部分でまとめる
 (`!` と設定モードは名前に含めない。裸のプロンプトは名前が空の 1 台。ADR-0207)。
+裸のプロンプトは、区切りと同じ条件(`splitter._bare_prompt_ok`。設定モードの行・ログインの行・show などの手がかり)を
+満たすときだけ数える(`# ` のコメント行を「名前の無い機器」と数えないため。ADR-0207 の 2026-12-23・2026-12-24 の追記。REQ-450)。
 
 Cisco IOS-XR の形(`XR_PROMPT`。`RP/0/RSP0/CPU0:pe1#`・`RP/0/RP0/CPU0:pe1(config-if)#`)も同じ基準で見分け、host の部分でまとめる
 (場所と設定モードは名前に含めない。場所だけが違う形は 1 台。ADR-0211 決定7)。XR の形の行は XR の規則だけで読み、
@@ -39,8 +41,10 @@ F5 の形の行は F5 の規則だけで読み、ほかの形では数えない(
 
 import collections
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
+from driftpilot.segmentation.device_commands import after_name, is_device_command
 from driftpilot.segmentation.splitter import (
     ASA_PROMPT,
     AX_PROMPT,
@@ -51,6 +55,7 @@ from driftpilot.segmentation.splitter import (
     MAX_PROMPT_LEN,
     PAGER,
     _asa_command,
+    _bare_prompt_ok,
     _clean_line,
     _erase_pager,
     _f5_match,
@@ -205,7 +210,10 @@ def _asa_hosts(plains: list[str]) -> list[str]:
 
 
 def _ax_hosts(plains: list[str]) -> list[str]:
-    """AX の形のプロンプトで機器と決まった名前(ログに最初に出た順)。裸のプロンプトの名前は空の文字列。"""
+    """AX の形のプロンプトで機器と決まった名前(ログに最初に出た順)。裸のプロンプトの名前は空の文字列。
+
+    空の名前は、区切りと同じ条件(`_bare_prompt_ok`)を満たすときだけ返す。
+    """
     total: collections.Counter = collections.Counter()
     score: collections.Counter = collections.Counter()
     for line in plains:
@@ -220,7 +228,10 @@ def _ax_hosts(plains: list[str]) -> list[str]:
         total[host] += 1
         if COMMAND_SHAPED.match(_strip_dollar(m.group("rest"))):
             score[host] += 1
-    return [host for host in total if score[host] >= 1 and total[host] >= 2]
+    hosts = [host for host in total if score[host] >= 1 and total[host] >= 2]
+    if "" in hosts and not _bare_prompt_ok(plains):
+        hosts.remove("")
+    return hosts
 
 
 def _xr_hosts(plains: list[str]) -> list[str]:
@@ -400,6 +411,110 @@ def split_by_device(text: str) -> tuple[DeviceText, ...]:
             current = host
         parts[current].append(line)
     return tuple(DeviceText(host, "".join(parts[host])) for host in order)
+
+
+# 機器と数えない名前に含まれる文字(ADR-0295 決定2 と 2026-12-24 の追記): 引用符・かっこ・`$`、ホスト名に無い記号(空白は別に見る)
+_NOT_DEVICE_CHARS = frozenset("\"'(){}$*=<>|,;?#")
+
+
+def _name_ok(name: str) -> bool:
+    """機器の名前として数えてよい字だけの名前か。空の名前、空白・引用符・かっこ・ホスト名に無い記号を含む名前、`-` で終わる名前(`core1->`)は数えない。"""
+    return bool(name) and not name.endswith("-") and not any(ch.isspace() or ch in _NOT_DEVICE_CHARS for ch in name)
+
+
+def _is_evidence(plain: str, host: str) -> bool:
+    """機器 host のプロンプトの行が、本物の機器の証拠になるか。
+
+    XR・F5・ASA の形は、出力の行と取り違えない形なので、それだけで証拠にする。
+    ほかの形は、設定モード(`(config…)`)か、後ろが機器で打つコマンド(`device_commands.is_device_command`)のとき。
+    """
+    if _xr_match(plain) or _f5_match(plain) or ASA_PROMPT.match(plain):
+        return True
+    huawei = _huawei_match(plain)
+    if huawei:
+        return is_device_command(" ".join(huawei[3].split()))
+    after = after_name(plain[plain.find(host) + len(host) :])
+    if after is None:
+        return False
+    mode, rest = after
+    return mode.startswith("(conf") or is_device_command(" ".join(_strip_dollar(rest).split()))
+
+
+def _counted(lines: list[str], order: list[str], hosts: list[str | None]) -> list[str]:
+    """比べるときに機器と数える名前(ログに最初に出た順)。
+
+    名前の字で選び(`_name_ok`)、2 つ以上残ったときは、証拠になる行(`_is_evidence`)が 1 行も無い名前を除く。
+    """
+    names = [host for host in order if _name_ok(host)]
+    if len(names) < 2:
+        return names
+    waiting = set(names)
+    for line, host in zip(lines, hosts):
+        if host in waiting and _is_evidence(_plain(line), host):
+            waiting.discard(host)
+            if not waiting:
+                break
+    return [name for name in names if name not in waiting]
+
+
+def prompt_device(prompts: Sequence[str]) -> str | None:
+    """区切りが採ったプロンプトの文字列から、機器の名前を求める。機器が 1 台も見つからないログ(プロンプトが 1 回だけ)に使う。
+
+    名前の決まりは機器を見つけるときと同じ。数えてよい名前(`_name_ok`)が無ければ None。
+    """
+    for prompt in prompts:
+        names: list[str] = []
+        if m := _xr_match(prompt):
+            names.append(m.group("host"))
+        elif f5 := _f5_match(prompt):
+            names.append(f5[0])
+        else:
+            if (hw := _huawei_match(prompt)) and hw[0] == "user":
+                names.append(hw[1])
+            if (m := CANDIDATE.match(prompt)) and _within_limit(m.group("prefix")):
+                names.append(device_key(m.group("prefix")))
+            if m := _fortigate_match(prompt):
+                names.append(m.group("host"))
+            if m := BRACKET_PROMPT.match(prompt):
+                names.append(m.group("host"))
+            if m := ASA_PROMPT.match(prompt):
+                names.append(_asa_name(m))
+            if m := AX_PROMPT.match(prompt):
+                names.append(m.group("host"))
+            if m := _long_match(prompt):
+                names.append(device_key(m.group("prefix")))
+        for name in names:
+            if _name_ok(name) and _host_head_ok(name):
+                return name
+    return None
+
+
+def counted_devices(text: str) -> tuple[str, ...]:
+    """比べるときに機器と数える名前(ADR-0295 決定2)を、ログに最初に出た順に返す。見つからなければ空。"""
+    lines = _lines(text)
+    return tuple(_counted(lines, *_hosts_in_order(lines)))
+
+
+def split_by_counted_device(text: str) -> tuple[DeviceText, ...]:
+    """比べるための機器ごとの文(ADR-0295 決定1・2)。`split_by_device` と同じ分け方で、機器と数えない名前を除く。
+
+    除いた名前の行は、直前の(数えた)機器に入れる。最初の数えた機器より前の行は最初の機器に入れる。
+    機器を見つける処理は 1 回だけ行う。数えた機器が 1 台なら全文を 1 つ、0 台なら空を返す。
+    """
+    lines = _lines(text)
+    order, hosts = _hosts_in_order(lines)
+    counted = _counted(lines, order, hosts)
+    if not counted:
+        return ()
+    if len(counted) == 1:
+        return (DeviceText(counted[0], text),)
+    parts: dict[str, list[str]] = {host: [] for host in counted}
+    current = counted[0]
+    for line, host in zip(lines, hosts):
+        if host is not None and host in parts:
+            current = host
+        parts[current].append(line)
+    return tuple(DeviceText(host, "".join(parts[host])) for host in counted)
 
 
 def is_multi_device(text: str) -> bool:

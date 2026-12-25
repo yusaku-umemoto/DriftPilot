@@ -755,11 +755,13 @@ def _run_one(job: Job, prepare: Callable[[Job], CompareRequest], llm: LlmRequest
     try:
         request = prepare(job)
         # 区間の指定が無く区間が 2 つ以上あれば、比較の窓と同じ部品でまとめて比べる(ADR-0178 決定1)
-        from driftpilot.core.compare_all import analyze_all, compare_all, wants_all
+        from driftpilot.core.compare_all import analyze_all, compare_all, compare_splits, wants_all
 
-        if wants_all(request):
+        # 切り分け(複数の機器なら機器ごと)は 1 回だけ作り、wants_all と compare_all に渡す(ADR-0258・ADR-0295)
+        splits = compare_splits(request)
+        if wants_all(request, splits):
             # 中止は job の境界でだけ確かめる(ADR-0016 決定8)ので should_cancel は渡さない
-            multi = compare_all(request, on_progress=stages.append)
+            multi = compare_all(request, on_progress=stages.append, splits=splits)
             if llm is not None:
                 # 組ごとに全体の送る文を 1 つ作って 1 回で送る(比較の窓の analyze_all と同じ作り方。ADR-0178 決定4・REQ-241 §2)。
                 # ★ 1 組の中では全体の上限を見ない(sys.maxsize)。全体の上限は一括比較の全部の組の合計で llm_preview が判定し、

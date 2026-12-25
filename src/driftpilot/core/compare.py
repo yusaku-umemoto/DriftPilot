@@ -100,8 +100,9 @@ from driftpilot.segmentation import (
     classify_exposure,
     command_key,
     diagnose_input,
+    is_typed_command,
     select,
-    split_log,
+    split_for_compare,
 )
 
 # show を単純比較で出した理由が「表に出ない行が変わった」のときの、日本語・英語の文(ADR-0200。REQ-282)。
@@ -186,8 +187,14 @@ def run_compare(
     splits: dict[SideName, SplitResult] = (
         {side: prepared[side].split for side in SIDES}
         if prepared is not None
-        else {side: split_log(inputs[side].text, prompt=request.prompt) for side in SIDES}
+        else {side: split_for_compare(inputs[side].text, prompt=request.prompt) for side in SIDES}
     )
+    if prepared is None:
+        # 片側だけが 2 台以上のログのとき、1 台の側の区間の番号を compare_all の切り分け(align_sides)とそろえる
+        multi = {side: any(seg.device is not None for seg in splits[side].segments) for side in SIDES}
+        if multi["before"] != multi["after"]:
+            single: SideName = "after" if multi["before"] else "before"
+            splits[single] = split_for_compare(inputs[single].text, prompt=request.prompt, other_multi=True)
 
     enter("select")
     chosen: dict[SideName, Segment | Candidates] = {}
@@ -587,8 +594,9 @@ def _llm_show_command(
     request: CompareRequest, kind: str | None, segmentation: dict[SideName, SideSegmentation]
 ) -> str | None:
     """明示指定と選択済みの両側を補完し、秘密の一覧のコマンドがあれば優先する。"""
-    if kind != "show":
-        return None
+    typed = next((s.selected.command for s in segmentation.values() if s.selected and is_typed_command(s.selected.command)), None)
+    if typed is not None:
+        return typed  # 出力の無いコマンドを集めた区間は、種類によらず本文を送らない
     commands = [request.show_command] if request.show_command else []
     for side in SIDES:
         selected = segmentation[side].selected
@@ -597,7 +605,9 @@ def _llm_show_command(
     # 明示指定や変更前の通常コマンドで、変更後の秘密の区間を送る側へ戻さない。略した形も当たる(ADR-0202 決定3)。
     secret = next((found for found in map(secret_show_command, commands) if found is not None), None)
     if secret is not None:
-        return secret
+        return secret  # 種類を config として比べたとき(CLI の既定)も止める(ADR-0202 の 2026-12-25 の追記)
+    if kind != "show":
+        return None
     return command_key(commands[0]) if commands else None
 
 

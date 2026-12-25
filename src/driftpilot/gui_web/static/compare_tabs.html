@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self'; img-src 'self' data:; frame-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script type="module" blocking="render" src="js/theme.js"></script>
+  <title>DriftPilot</title>
+  <link rel="stylesheet" href="pilot.css">
+  <script type="module" src="js/compare_tabs.js"></script>
+</head>
+<!--
+  比較の窓のページ（ADR-0294 / REQ-447）。上から、タブの行（左からタブ、最後のタブのすぐ右に「＋」）と、タブごとの枠。
+  枠の中は compare.html（js/compare_tabs.js が作る）。比較の画面の配置と操作は compare.html のまま。
+  #drop-cover は、ファイルのドラッグが入ったときだけ枠の上に出す透明な受け皿。#drop-anchor はドロップの印の要素
+  （Python の側はこのページの印の要素だけを受ける）。文は書かず、data-text・data-label の鍵で messages.py の文を取る。
+-->
+<body class="pilot-window">
+  <div class="pilot-doc-bar">
+    <div class="pilot-doc-tabs" id="doc-tabs" role="tablist" data-label="compare.tabs.label"></div>
+    <button type="button" class="pilot-doc-add" id="doc-add" data-label="compare.tabs.add">
+      <svg class="pilot-plus-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg>
+    </button>
+    <p class="pilot-doc-note" id="doc-note" role="status" hidden></p>
+  </div>
+  <span id="doc-frame-title" data-text="compare.tabs.frame" hidden></span>
+  <main class="pilot-doc-frames" id="doc-frames">
+    <div class="pilot-drop-cover" id="drop-cover" hidden></div>
+  </main>
+  <div id="drop-anchor" hidden></div>
+</body>
+</html>

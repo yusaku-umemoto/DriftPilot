@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 
 from driftpilot.compare_parts import diff_engine_first
-from driftpilot.core.compare_all import MultiCompareOutcome, PairResult
+from driftpilot.core.compare_all import MultiCompareOutcome, PairResult, pair_devices
 from driftpilot.raw_keys import (
     DEFAULT_RAW_OPTIONS,
     CompiledReplacements,
@@ -34,6 +34,7 @@ from driftpilot.segmentation import command_key
 Kind = Literal["port", "neighbor", "route"]
 Direction = Literal["added", "removed", "changed"]
 PairKey = tuple[int, int]  # (変更前の区間の番号, 変更後の区間の番号)
+_Devices = tuple[str | None, str | None] | None  # 組の機器の名前(変更前, 変更後)。1 台以下は None
 
 # 行の並びの順(ポート → 隣接 → 経路)
 KIND_ORDER: tuple[Kind, ...] = ("port", "neighbor", "route")
@@ -176,15 +177,22 @@ class StateRow:
     command: str | None
     merged: int
     pair_index: int
+    # 組の両側の機器の名前(変更前, 変更後)。複数の機器のログのときだけ入る(ADR-0295。REQ-445)。1 台以下は None
+    devices: tuple[str | None, str | None] | None = None
 
 
 @dataclass(frozen=True)
 class StateSummary:
-    """全体の要約。other_commands は要約に入らない違いのある show の組のコマンドの名前(出てきた順。同じ名前は 1 回)。"""
+    """全体の要約。other_commands は要約に入らない違いのある show の組のコマンドの名前(出てきた順。同じ名前は 1 回)。
+
+    複数の機器のログでは、(機器, コマンドの名前)ごとに 1 回で、other_devices が other_commands と同じ並びで機器の名前を持つ
+    (1 台以下は空のまま。REQ-445)。
+    """
 
     rows: tuple[StateRow, ...]
     read_count: int
     other_commands: tuple[str, ...]
+    other_devices: tuple[tuple[str | None, str | None], ...] = ()
 
 
 _FAILED_UNREADABLE = PairReading("failed", reason=REASON_UNREADABLE)
@@ -577,6 +585,7 @@ class _Placed:
     position: int  # outcome.pairs の中の位置
     key: str  # 組の名前(表の定数の key)
     name: str
+    devices: "_Devices" = None  # 組の機器の名前(複数の機器のログのときだけ。REQ-445)
 
 
 def _split_name(name: str) -> tuple[str, str] | None:
@@ -608,7 +617,9 @@ def _merge_ports(placed: list[_Placed], port_names: Mapping[int, tuple[str, ...]
     番号の部分が同じで、名前の前の部分が片方がもう片方の頭になり、当たる相手が(相手の組の表に出る全部の名前で数えて、
     どちらから見ても)1 つのときだけ。違うコマンドの組の間だけ。3 つ以上のコマンドでもつながったものは 1 行。
     位置・値・コマンドの文は先に出た組のもの。
+    複数の機器のログでは、機器の名前が同じ組の間だけでまとめる(違う機器のポートは別の行。ADR-0295。REQ-445)。
     """
+    devices_at = {p.position: p.devices for p in placed}
     by_rest: dict[int, dict[str, list[str]]] = {}
     for position, names in port_names.items():
         index: dict[str, list[str]] = {}
@@ -621,7 +632,7 @@ def _merge_ports(placed: list[_Placed], port_names: Mapping[int, tuple[str, ...]
     links: list[set[int]] = [set() for _ in placed]
     for i, item in enumerate(placed):
         for position, index in by_rest.items():
-            if position == item.position:
+            if position == item.position or devices_at.get(position) != item.devices:
                 continue
             found = _matches(item.name, index)
             if len(found) != 1 or (position, found[0]) not in rows_by_name:
@@ -652,6 +663,7 @@ def _merge_ports(placed: list[_Placed], port_names: Mapping[int, tuple[str, ...]
             placed[g[0]].row.command,
             len(g) - 1,
             placed[g[0]].row.pair_index,
+            placed[g[0]].row.devices,
         )
         for g in groups
     ]
@@ -667,23 +679,26 @@ def build_summary(outcome: MultiCompareOutcome, readings: Mapping[PairKey, PairR
     by_kind: dict[Kind, list[_Placed]] = {kind: [] for kind in KIND_ORDER}
     port_names: dict[int, tuple[str, ...]] = {}
     read_count = 0
-    others: dict[str, str] = {}
+    others: dict[tuple[_Devices, str], tuple[str, _Devices]] = {}
+    with_devices = outcome.has_devices
     for position, pair in enumerate(outcome.pairs):
         if not _is_show(pair):
             continue
+        devices: _Devices = pair_devices(pair) if with_devices else None
         spec = target_kind(pair.command)
         reading = readings.get((pair.before_number, pair.after_number)) if spec is not None else None
         if spec is None or reading is None or reading.status != "read" or reading.kind is None:
             if pair.outcome.has_diff and pair.command is not None:
-                others.setdefault(command_key(pair.command), pair.command)
+                others.setdefault((devices, command_key(pair.command)), (pair.command, devices))
             continue
         read_count += 1
         if reading.kind == "port":
             port_names[position] = reading.port_names
         for change in reading.changes:
-            row = StateRow(reading.kind, change.target, change.before, change.after, pair.command, 0, pair.index)
-            by_kind[reading.kind].append(_Placed(row, position, spec.key, change.target))
+            row = StateRow(reading.kind, change.target, change.before, change.after, pair.command, 0, pair.index, devices)
+            by_kind[reading.kind].append(_Placed(row, position, spec.key, change.target, devices))
     rows: list[StateRow] = []
     for kind in KIND_ORDER:
         rows += _merge_ports(by_kind[kind], port_names) if kind == "port" else [p.row for p in by_kind[kind]]
-    return StateSummary(tuple(rows), read_count, tuple(others.values()))
+    other_devices = tuple(d for _c, d in others.values() if d is not None)
+    return StateSummary(tuple(rows), read_count, tuple(c for c, _d in others.values()), other_devices)

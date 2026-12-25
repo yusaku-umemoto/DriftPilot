@@ -29,6 +29,7 @@ from driftpilot.compare_parts import diff_engine_first
 from driftpilot.platform_names import AUTO_PLATFORM
 from driftpilot.core import SCHEMA_VERSION, CompareOutcome, CompareRequest
 from driftpilot.core.types import SIDES, Conversation, KindChoice, Mode, bind_diff_types
+from driftpilot.llm_analyzer.types import SentCompare
 from driftpilot.coverage_report import FOLD_VERSION
 from driftpilot.messages import STORE_TEXTS as _T
 from driftpilot.raw_keys import RawOptionsError, options_from_plain, options_to_plain
@@ -42,6 +43,9 @@ JOB_KEY = "job"
 # REQ-269 で足した job の項目。比較の窓で手で組にした行だけ true を書く(自動の組の行・今の保存は今と1文字も変えない)。
 # 版を据え置いたため、無い保存も読む(あれば true か false だけ受け取る)
 PAIRED_BY_HAND_KEY = "paired_by_hand"
+# REQ-444 で足した job の項目。複数の機器のログをまとめて比べた行だけ {"before": 名前|null, "after": 名前|null} を書く(ADR-0295 決定6)。
+# 版を据え置いたため、無い保存も読む(あれば before と after の両方がそろい、どちらも文字列か null のものだけ受け取る)
+DEVICES_KEY = "devices"
 # REQ-16 で足した result の項目。版を据え置いたため、これが無い保存(REQ-16 より前)も読む(docs/notes/req-14-storage.md)
 LLM_KEY = "llm"
 # REQ-22 で足した result の項目。同じく版を据え置いたため、これが無い保存(REQ-22 より前)も空のリストとして読む
@@ -59,6 +63,10 @@ RESULT_RAW_OPTIONS_KEY = "options"
 # REQ-242 で足した result の項目(ADR-0179 決定2)。AI の答えがあり、やり取りのどれかに値があるときだけ書く
 # (答えが無い保存・やり取りの無い保存は今と1文字も変えない)。版を据え置いたため、無い保存も読む(None)
 CONVERSATION_KEY = "conversation"
+# 別の比較を足した件の印とタブの一覧、最初の送信で足した件の欄(REQ-449)。0.2.17 は知らないキーとして読み飛ばす
+FIRST_ADDED_KEY = "first_added"
+OTHER_COMPARE_KEY = "other_compare"
+COMPARES_KEY = "compares"
 # 保存の turns の中の、会話に足した差分の件の種類(REQ-434 / ADR-0285 決定8)。kind の無い件は今までの {question, answer}
 ADDED_DIFF_KIND = "added_diff"
 # REQ-281 で足した result.show の項目(ADR-0200)。表で比べたときも単純比較を流し、説明できなかった行の数を持つ。
@@ -438,7 +446,8 @@ def required_schema_version(record: Mapping[str, Any]) -> str:
 
     "1" しか知らない公開済みの版(0.2.16 以前)が形の誤りで断る物を含むときだけ EXTENDED_SCHEMA_VERSION("2")。
     含まなければ SCHEMA_VERSION("1")のまま(古い版でも開ける保存を、開けなくしない)。
-    今その物に当たるのは、result.conversation.turns の種類のある件(足した差分 added_diff。REQ-434)だけ。
+    今その物に当たるのは、result.conversation.turns の種類のある件(足した差分 added_diff。REQ-434)と、
+    最初の送信で足した別の比較 result.conversation.first_added(REQ-449)だけ。
 
     0.2.16 の読み方が断る形を足したら、ここに足す。断るのは、0.2.16 の型に無い Literal の値・0.2.16 が必須として読む欄の欠けや型の違い・
     settings.raw_options の知らないキー・turns の question と answer の無い件など(知らないキーは、ほかの所では読み飛ばす)。
@@ -448,6 +457,8 @@ def required_schema_version(record: Mapping[str, Any]) -> str:
     conversation = result.get(CONVERSATION_KEY) if isinstance(result, Mapping) else None
     turns = conversation.get("turns") if isinstance(conversation, Mapping) else None
     if isinstance(turns, list) and any(isinstance(turn, Mapping) and "kind" in turn for turn in turns):
+        return EXTENDED_SCHEMA_VERSION
+    if isinstance(conversation, Mapping) and conversation.get(FIRST_ADDED_KEY) is not None:
         return EXTENDED_SCHEMA_VERSION
     return SCHEMA_VERSION
 
@@ -475,21 +486,46 @@ def _plain_conversation(conversation: Conversation | None, answered: bool) -> di
     """conversation_plain の本体(答えがあるかは呼ぶ側が決める)。"""
     if conversation is None or not answered:
         return None
-    if conversation.first_request is None and conversation.profile is None and not conversation.turns:
+    if (
+        conversation.first_request is None
+        and conversation.profile is None
+        and not conversation.turns
+        and conversation.first_added is None
+    ):
         return None
     # 足した差分(REQ-434)は、その質問の件の直前に種類 added_diff の 1 件として入れる。足した差分が無ければ今と同じバイト
     added: dict[int, list[tuple[str, str]]] = {}
     for position, title, text in conversation.added:
         added.setdefault(position, []).append((title, text))
     turns: list[dict[str, Any]] = []
+    compares = dict(conversation.added_compares)
     for index, (question, answer) in enumerate(conversation.turns):
         for title, text in added.get(index, ()):
-            turns.append({"kind": ADDED_DIFF_KIND, "title": title, "text": text})
+            entry = {"kind": ADDED_DIFF_KIND, "title": title, "text": text}
+            if index in compares:
+                entry.update(_compares_plain(compares[index]))  # 別の比較を足した件(REQ-449)。ほかの件は今と同じバイト
+            turns.append(entry)
         turns.append({"question": question, "answer": answer})
-    return {
+    plain: dict[str, Any] = {
         "first_request": conversation.first_request,
         "profile": conversation.profile,
         "turns": turns,
+    }
+    if (first := conversation.first_added) is not None:
+        plain[FIRST_ADDED_KEY] = {
+            "kind": ADDED_DIFF_KIND,
+            "title": first.title,
+            "text": first.text,
+            **_compares_plain(first.compares),
+        }
+    return plain
+
+
+def _compares_plain(compares: tuple[SentCompare, ...]) -> dict[str, Any]:
+    """別の比較を足した件に足す印とタブの一覧(送った形の名前・件数・全文の有無。REQ-449)。"""
+    return {
+        OTHER_COMPARE_KEY: True,
+        COMPARES_KEY: [{"name": item.name, "diffs": item.diffs, "full": item.full} for item in compares],
     }
 
 
@@ -664,7 +700,26 @@ def from_record(record: Any) -> StoredRecord:
         if PAIRED_BY_HAND_KEY in job:
             # JobMeta には無いキー(platform_used と同じ扱い)。あれば真偽値だけを受け取る(REQ-269 §4)
             meta[JOB_KEY][PAIRED_BY_HAND_KEY] = _build(bool, job[PAIRED_BY_HAND_KEY], f"{JOB_KEY}.{PAIRED_BY_HAND_KEY}")
+        if DEVICES_KEY in job:
+            # JobMeta には無いキー(paired_by_hand と同じ扱い)。あれば前と後の名前(文字列か null)だけを受け取る(REQ-444 §6)
+            meta[JOB_KEY][DEVICES_KEY] = _read_devices(job[DEVICES_KEY])
     return StoredRecord(meta, outcome)
+
+
+def _read_devices(value: Any) -> dict[str, str | None]:
+    """job.devices の値を確かめる。before と after がそろったオブジェクトで、値が文字列か null のときだけ受ける(知らないキーは無視する)。"""
+    where = f"{JOB_KEY}.{DEVICES_KEY}"
+    if not isinstance(value, dict):
+        raise _fail(where, _T["not_object"])
+    out: dict[str, str | None] = {}
+    for side in SIDES:
+        if side not in value:
+            raise _fail(f"{where}.{side}", _T["missing_items"].format(names=side))
+        item = value[side]
+        if item is not None and not isinstance(item, str):
+            raise _fail(f"{where}.{side}", _T["str_or_null"].format(value=item))
+        out[side] = item
+    return out
 
 
 def _read_conversation(value: Any) -> Any:
@@ -685,6 +740,7 @@ def _read_conversation(value: Any) -> Any:
         raise _fail(f"{where}.turns", _T["not_array"])
     pairs = []
     added: list[list[Any]] = []
+    compares: list[list[Any]] = []
     waiting: list[Any] | None = None  # 直前に読んだ足した差分の件。直後に質問の件が来るときだけ受ける
     for index, turn in enumerate(turns):
         if not isinstance(turn, dict):
@@ -701,6 +757,8 @@ def _read_conversation(value: Any) -> Any:
             if not isinstance(turn["title"], str) or not isinstance(turn["text"], str):
                 raise _fail(f"{where}.turns[{index}]", _T["not_str"])
             waiting = [len(pairs), turn["title"], turn["text"]]
+            if OTHER_COMPARE_KEY in turn:
+                compares.append([len(pairs), _read_compares(turn, f"{where}.turns[{index}]")])
             continue
         absent = [name for name in ("question", "answer") if name not in turn]
         if absent:
@@ -711,7 +769,37 @@ def _read_conversation(value: Any) -> Any:
         pairs.append([turn["question"], turn["answer"]])
     if waiting is not None:
         raise _fail(f"{where}.turns[{len(turns) - 1}]", _T["missing_items"].format(names="question"))
-    return {**value, "turns": pairs, "added": added}
+    first = value.get(FIRST_ADDED_KEY)
+    if first is not None:
+        spot = f"{where}.{FIRST_ADDED_KEY}"
+        if not isinstance(first, dict):
+            raise _fail(spot, _T["not_object"])
+        absent = [name for name in ("kind", "title", "text", OTHER_COMPARE_KEY) if name not in first]
+        if absent:
+            raise _fail(spot, _T["missing_items"].format(names=", ".join(absent)))
+        if first["kind"] != ADDED_DIFF_KIND:
+            raise _fail(f"{spot}.kind", _T["unexpected_value"].format(value=first["kind"]))
+        if not isinstance(first["title"], str) or not isinstance(first["text"], str):
+            raise _fail(spot, _T["not_str"])
+        first = {"title": first["title"], "text": first["text"], "compares": _read_compares(first, spot)}
+    return {**value, "turns": pairs, "added": added, "added_compares": compares, "first_added": first}
+
+
+def _read_compares(entry: Mapping[str, Any], where: str) -> list[dict[str, Any]]:
+    """別の比較を足した件の印とタブの一覧を確かめる(REQ-449)。形が違えば断る。知らないキーは無視する。"""
+    if entry[OTHER_COMPARE_KEY] is not True:
+        raise _fail(f"{where}.{OTHER_COMPARE_KEY}", _T["unexpected_value"].format(value=entry[OTHER_COMPARE_KEY]))
+    if COMPARES_KEY not in entry:
+        raise _fail(where, _T["missing_items"].format(names=COMPARES_KEY))
+    items = entry[COMPARES_KEY]
+    if not isinstance(items, list):
+        raise _fail(f"{where}.{COMPARES_KEY}", _T["not_array"])
+    found = []
+    for index, item in enumerate(items):
+        spot = f"{where}.{COMPARES_KEY}[{index}]"
+        built = _build(SentCompare, item, spot)
+        found.append({"name": built.name, "diffs": built.diffs, "full": built.full})
+    return found
 
 
 def _fill_llm_mask_secrets(result: dict[str, Any]) -> dict[str, Any]:

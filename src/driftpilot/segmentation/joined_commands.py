@@ -97,6 +97,11 @@ def _skip_prompt(s: str, pos: int, prompts: list[str]) -> int | None:
     return None
 
 
+def is_quiet(command: str) -> bool:
+    """コマンドの全体が、出力の無いコマンドの一覧(QUIET_COMMANDS)のどれかか。"""
+    return any(p.fullmatch(command.strip()) for p in QUIET_COMMANDS)
+
+
 def _skip_gap(s: str, end: int, prompts: list[str]) -> tuple[int, int] | None:
     """出力の無いコマンドの後ろ(位置 end)の区切りを読み飛ばす。(コマンドの終わりの位置, 次のコマンドの始まりの位置) を返す。区切りでなければ None。
 

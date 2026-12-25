@@ -26,9 +26,19 @@ from driftpilot.llm_analyzer.mask_patterns import masking_fingerprint
 from driftpilot.llm_analyzer.masking import Masker, PlainMasker, make_masker, normalize_words
 from driftpilot.llm_analyzer.follow_up import check_typed_text, prompt_too_long
 from driftpilot.llm_analyzer.question_shape import narrow_for_question, shape_of
+from driftpilot.llm_analyzer.other_compare import (
+    OVER_DIFFS,
+    OVER_FULL,
+    OVER_PROMPT,
+    OtherBlock,
+    build_others,
+    over_limit,
+    refusal_detail,
+)
 from driftpilot.llm_analyzer.payload import (
     WHOLE_NAME_OMITTED,
     AfterText,
+    DeviceCommand,
     WholeSection,
     build_after_text,
     build_payload,
@@ -37,10 +47,12 @@ from driftpilot.llm_analyzer.payload import (
     whole_body,
 )
 from driftpilot.llm_analyzer.prompt import (
+    OTHERS_VERSION_SUFFIX,
     PROMPT_VERSION,
     QUESTION_PROMPT_TEMPLATE,
     QUESTION_TARGET_NAMES,
     QUESTION_VERSION_SUFFIX,
+    WHOLE_DEVICES_VERSION_SUFFIX,
     WHOLE_VERSION_SUFFIX,
     after_text_section,
     build_prompt_span,
@@ -53,12 +65,13 @@ from driftpilot.llm_analyzer.prompt import (
     text_attachment_spans,
     text_attachments_section,
     with_extra_instruction,
+    with_other_block,
     with_premise,
     with_question_span,
     with_text_attachments,
     with_whole_rules,
 )
-from driftpilot.llm_analyzer.prompt_parts import ATTACHMENT, DIFF, FULL, QUESTION, InstructionEdit, PromptParts
+from driftpilot.llm_analyzer.prompt_parts import ATTACHMENT, DIFF, FULL, OTHER, QUESTION, InstructionEdit, PromptParts
 from driftpilot.llm_analyzer.types import LlmAnalysis, LlmReason, LlmRequest, LlmSource
 from driftpilot.llm_constants import full_text_limit
 
@@ -122,7 +135,7 @@ def single_template_source(structured: CompareResult | None, show: ShowCompareRe
 def whole_template_source(
     request: LlmRequest,
     sections: Sequence[WholeSection],
-    unchanged: Sequence[str | None] = (),
+    unchanged: Sequence[str | DeviceCommand | None] = (),
 ) -> LlmSource | None:
     """まとめての比較で、ひな形を選ぶ「差分の種類」。本文に入れた組が全部 show のときだけ "show"、ほかは None(ADR-0152 決定5)。
 
@@ -159,7 +172,7 @@ def _analyze(
         "max_diffs": request.max_diffs,
         "masking_fingerprint": masking_fingerprint().digest,
         "secret_words": list(words),
-        "prompt_version": version,
+        "prompt_version": version if request.others is None else version + OTHERS_VERSION_SUFFIX,
     }
     payload = build_payload(
         structured=structured,
@@ -218,6 +231,14 @@ def _analyze(
         if prompt_too_long(prompt, request.max_prompt_chars):
             return LlmAnalysis(status="skipped", reason="full_text_too_long", detail=too_long, **built)
         spans.append((len(prompt) - len(after_text_section(after_text)), len(prompt), FULL))
+    block: OtherBlock | None = None
+    own_diffs, own_full = payload.sent_diffs, 0 if after_text is None else len(after_text.body)
+    if request.others is not None:
+        # ほかのタブの比較(REQ-449)。自分の差分と全文の後ろに、同じ masker で作る
+        block, prompt, span, refused = _add_others(request, masker, prompt, built, own_diffs=own_diffs, own_full=own_full)
+        if refused is not None:
+            return refused
+        spans.append((*span, OTHER))
     # 文字の添付(ADR-0276 決定4)は全文の節の後ろ、前提の前に入れる。下の長さの確かめは添付を入れる前の文で今までどおりに行い、
     # 添付を入れた後の全体を最後にもう一度見る
     extra = (
@@ -262,7 +283,7 @@ def _analyze(
         prompt = with_premise(with_attachments, request.premise)
         if (refused := _too_long(request, prompt, built)) is not None:
             # 添付と前提を足した後が上限を超えたら、全文があるときもないときも送らない(添付の節は作ったので印は付ける)
-            return _attachments_marked(attachment_plan, refused)
+            return _attachments_marked(attachment_plan, _with_others_detail(refused, block, own_diffs, own_full))
     # 利用者が解析の前に打った文(REQ-206)。前提の後ろに置く。送らない1回目にも入るので、送信前の確認の全文と送る直前の照合に同じ文が出る
     prompt = with_extra_instruction(prompt, request.extra_instruction)
     # 表示中の差分への質問の節(REQ-312)。前提の後ろ。extra_instruction とは同時に持たない。後ろに足すだけ。質問の文だけを QUESTION の部分(直せる)に区切る(REQ-431)
@@ -270,7 +291,51 @@ def _analyze(
         prompt, asked = with_question_span(prompt, question, _question_target_name(request, masker))
         if asked is not None:
             spans.append((asked[0], asked[1], QUESTION))  # 質問の文だけの範囲(送る文を作るときに記録した位置。REQ-431)
+    if block is not None and (refused := _too_long(request, prompt, built)) is not None:
+        # 打った文・質問を足した後が上限を超えた。足したタブの件数と文字数を添えて送らない(REQ-449 §5)
+        return _attachments_marked(attachment_plan, _with_others_detail(refused, block, own_diffs, own_full))
     return _send(request, prompt, built, clock, spans, attachment_plan)
+
+
+def _add_others(
+    request: LlmRequest, masker: Masker, prompt: str, built: dict, *, own_diffs: int, own_full: int
+) -> tuple[OtherBlock, str, tuple[int, int], LlmAnalysis | None]:
+    """ほかのタブの比較の節を足す(REQ-449 §4・§5)。返すのは (作った節, 足した文, 節の位置, 送らないときの結果)。
+
+    1 つでも足せない(送れる行が無い・合わせた件数・全文・文全体が上限を超える)なら、何も送らない(切り詰めない)。
+    理由は今ある種類で、detail の others に足したタブごとの件数と文字数を入れる。
+    """
+    assert request.others is not None
+    block = build_others(masker, request.others)
+    added, span = with_other_block(prompt, block.text)
+    kind = over_limit(
+        block, request.others, own_diffs=own_diffs, own_full_chars=own_full, max_prompt_chars=request.max_prompt_chars
+    )
+    if kind is None and prompt_too_long(with_premise(added, request.premise), request.max_prompt_chars):
+        kind = OVER_PROMPT
+    if kind is not None:
+        reasons: dict[str, tuple[LlmReason, dict]] = {
+            OVER_DIFFS: ("over_total_limit", {}),
+            OVER_FULL: ("full_text_too_long", {"max_full_text_chars": full_text_limit(request.max_prompt_chars)}),
+            OVER_PROMPT: ("prompt_too_long", {"max_prompt_chars": request.max_prompt_chars}),
+        }
+        reason, limit = reasons.get(kind, ("nothing_to_send", {}))
+        detail = {**limit, "others": refusal_detail(kind, block, own_diffs=own_diffs, own_full_chars=own_full)}
+        return block, added, span, LlmAnalysis(status="skipped", reason=reason, detail=detail, **built)
+    if request.on_others is not None:
+        try:
+            request.on_others(block)
+        except Exception:  # noqa: BLE001 - 受け取り口の失敗で比較を止めない
+            pass
+    return block, added, span, None
+
+
+def _with_others_detail(result: LlmAnalysis, block: OtherBlock | None, own_diffs: int, own_full: int) -> LlmAnalysis:
+    """ほかのタブを足した文が長すぎた結果に、足したタブごとの集計を入れる(block が無ければそのまま)。"""
+    if block is None:
+        return result
+    detail = refusal_detail(OVER_PROMPT, block, own_diffs=own_diffs, own_full_chars=own_full)
+    return dataclasses.replace(result, detail={**(result.detail or {}), "others": detail})
 
 
 def _question_target_name(request: LlmRequest, masker: Masker) -> str:
@@ -508,7 +573,7 @@ def analyze_whole(
     sections: Sequence[WholeSection],
     *,
     max_total_diffs: int,
-    unchanged: Sequence[str | None] = (),
+    unchanged: Sequence[str | DeviceCommand | None] = (),
     clock: Callable[[], str] = _now,
 ) -> LlmAnalysis:
     """全部の組を1つの文にして1回で送る(比較の窓のまとめての比較。ADR-0152 決定3〜6・決定9)。
@@ -526,7 +591,7 @@ def analyze_whole_sent(
     sections: Sequence[WholeSection],
     *,
     max_total_diffs: int,
-    unchanged: Sequence[str | None] = (),
+    unchanged: Sequence[str | DeviceCommand | None] = (),
     clock: Callable[[], str] = _now,
 ) -> tuple[LlmAnalysis, tuple[int, ...]]:
     """analyze_whole と同じ解析と、送る文の本文に入れた組の sections の位置(送る文ができなかったときは空)。"""
@@ -557,7 +622,10 @@ def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tupl
         "max_diffs": request.max_diffs,
         "masking_fingerprint": masking_fingerprint().digest,
         "secret_words": list(words),
-        "prompt_version": version + WHOLE_VERSION_SUFFIX,
+        "prompt_version": version
+        + WHOLE_VERSION_SUFFIX
+        + (WHOLE_DEVICES_VERSION_SUFFIX if whole.devices else "")
+        + (OTHERS_VERSION_SUFFIX if request.others is not None else ""),
     }
     built = {
         "source": "whole",
@@ -594,7 +662,15 @@ def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tupl
     # 答える内容の決まりは送る文に入れる(確認の全文に出る)。見え方の決まり(LOOK_RULES)は本物の client が後ろに足す。
     # 前提の文(ADR-0172 決定2)は WHOLE_RULES の後ろ、打った文の前
     spans = [(*diff_region(prompt, diff_start, diff_end), DIFF)]  # 差分の範囲(直せる)。以降は後ろに足すだけ(REQ-266・REQ-431)
-    prompt = with_whole_rules(prompt)
+    prompt = with_whole_rules(prompt, whole.devices)
+    block: OtherBlock | None = None
+    if request.others is not None:
+        block, prompt, span, refused = _add_others(
+            request, masker, prompt, built, own_diffs=whole.sent_diffs, own_full=0
+        )
+        if refused is not None:
+            return refused, ()
+        spans.append((*span, OTHER))
     # 文字の添付(ADR-0276 決定4)は WHOLE_RULES の後ろ、前提の前
     extra = tuple(
         line
@@ -624,12 +700,14 @@ def _analyze_whole(request, sections, max_total_diffs, unchanged, clock) -> tupl
     prompt = with_premise(prompt, request.premise)
     if (refused := _too_long(request, prompt, built)) is not None:
         # まとめての比較も、打った文・質問を足す前の文が上限を超えたら送らない(ADR-0259 の追記 2026-12-09)。添付も数える
-        return _attachments_marked(attachment_plan, refused), ()
+        return _attachments_marked(attachment_plan, _with_others_detail(refused, block, whole.sent_diffs, 0)), ()
     prompt = with_extra_instruction(prompt, request.extra_instruction)
     if request.question is not None:
         prompt, asked = with_question_span(prompt, request.question, _question_target_name(request, masker))
         if asked is not None:
             spans.append((asked[0], asked[1], QUESTION))
+    if block is not None and (refused := _too_long(request, prompt, built)) is not None:
+        return _attachments_marked(attachment_plan, _with_others_detail(refused, block, whole.sent_diffs, 0)), ()
     return _send(request, prompt, built, clock, spans, attachment_plan), whole.sent
 
 

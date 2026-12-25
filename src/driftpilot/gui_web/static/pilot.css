@@ -998,6 +998,46 @@ body {
   height: 14px;
 }
 
+/* 「ほかのタブも送る ▾」（REQ-449）。一覧は高くなりすぎないように中でスクロールする */
+.pilot-ai-others {
+  min-width: 0;
+}
+
+.pilot-ai-others-fold > summary {
+  cursor: pointer;
+}
+
+.pilot-ai-others-list {
+  max-height: 12em;
+  margin: 0;
+  padding: var(--pilot-space-1) 0 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.pilot-ai-other-head,
+.pilot-ai-other-full {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pilot-space-1) var(--pilot-space-2);
+}
+
+.pilot-ai-other-full,
+.pilot-ai-other-reason {
+  padding-left: calc(var(--pilot-space-2) * 2);
+}
+
+.pilot-ai-other-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pilot-preview-others-list {
+  margin: 0;
+  padding-left: calc(var(--pilot-space-2) * 2);
+}
+
 .pilot-ai-target-lines {
   margin: 0;
   padding: var(--pilot-space-1) var(--pilot-space-2);
@@ -1069,6 +1109,14 @@ body {
   flex: none;
   margin-left: auto;
   white-space: nowrap;
+}
+
+/* 「＋」の絵（AI の欄とタブの行）。大きさを書かないと、Mac の WebKit では 0 になって見えない */
+.pilot-plus-icon {
+  display: block;
+  flex: none;
+  width: 20px;
+  height: 20px;
 }
 
 /* 「＋」のメニュー（入力欄の右下から上へ開く）。使用中の項目に ✓。押せない項目は薄くして理由を添える */
@@ -2394,6 +2442,49 @@ body[data-pair-dragging="true"] [data-drop-blocked="true"] * {
   width: 56px;
 }
 
+/* 複数の機器のログの左の一覧の 2 段（ADR-0295 決定4。REQ-445）: 機器の見出しの行・コマンドの行の字下げ・開く印・片側だけの印。
+   矢印のキーで見出しに来ている印は aria-current。色は変数なのでダークモードでも切り替わる */
+.pilot-tree-head > td {
+  background: var(--pilot-color-surface);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pilot-tree-head[aria-current="true"] > td {
+  background: var(--pilot-color-selection);
+  color: var(--pilot-color-selection-text);
+}
+
+.pilot-tree-sign {
+  display: inline-block;
+  width: 1.2em;
+  color: var(--pilot-color-text-muted);
+}
+
+.pilot-tree-mark {
+  padding: 0 var(--pilot-space-1);
+  border: 1px solid var(--pilot-color-border);
+  border-radius: 8px;
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.pilot-tree-row > td.pilot-tree-name {
+  padding-left: var(--pilot-space-4);
+}
+
+.pilot-tree-partner {
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+}
+
+/* 「全部」「状態の変化」の表に足す「機器」の列（複数の機器のログのときだけ。REQ-445 §3） */
+.pilot-col-device {
+  width: 18%;
+}
+
 /* 組の手での選び直し（REQ-269）: 一覧の下のボタンの並びと、手で組にした組の小さな印（状態の文の後ろ）。色は変数なのでダークモードでも切り替わる */
 .pilot-multi-pairing {
   margin-top: var(--pilot-space-2);
@@ -2812,6 +2903,156 @@ mark.pilot-mark {
  */
 .pilot-tabpanel.pilot-scroll {
   padding: var(--pilot-space-2) var(--pilot-space-1);
+}
+
+/* --- 比較の窓のタブ(ADR-0294 / REQ-447。compare_tabs.html) --- */
+
+/* タブの行。タブの並びのすぐ右に「＋」。多いときはタブが縮み（今のタブは縮めない）、縮みきったら並びの中だけが横にスクロールする。
+   「＋」は見えたまま */
+.pilot-doc-bar {
+  display: flex;
+  flex: none;
+  align-items: flex-end;
+  gap: var(--pilot-space-1);
+  padding: var(--pilot-space-1) var(--pilot-space-4) 0;
+  border-bottom: 1px solid var(--pilot-color-border);
+  background: var(--pilot-color-bg);
+}
+
+.pilot-doc-tabs {
+  display: flex;
+  flex: 0 1 auto;
+  gap: var(--pilot-space-1);
+  min-width: 0;
+  overflow-x: auto;
+}
+
+/* 1 つのタブ。枠線で見分ける。今のタブは太字と面の色 */
+.pilot-doc-item {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 150px;
+  align-items: center;
+  border: 1px solid var(--pilot-color-border);
+  border-bottom: 0;
+  border-radius: var(--pilot-radius) var(--pilot-radius) 0 0;
+  background: var(--pilot-color-bg);
+}
+
+.pilot-doc-item:has(> [aria-selected="true"]) {
+  flex-shrink: 0;
+  background: var(--pilot-color-surface);
+}
+
+.pilot-doc-tab,
+.pilot-doc-close,
+.pilot-doc-add {
+  border: 0;
+  background: transparent;
+  color: var(--pilot-color-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.pilot-doc-tab {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+  gap: var(--pilot-space-2);
+  height: var(--pilot-control-height);
+  padding: 0 var(--pilot-space-2);
+}
+
+.pilot-doc-tab[aria-selected="true"] {
+  font-weight: 700;
+}
+
+.pilot-doc-name {
+  min-width: 0;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pilot-doc-mark {
+  flex: none;
+  color: var(--pilot-color-text-muted);
+  font-size: var(--pilot-font-size-small);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* 狭いときは、差分の件数から先に縮めて名前を残す（比較中・順番待ち・エラー・新しい返事は縮めない） */
+.pilot-doc-mark[data-kind="diffs"] {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.pilot-doc-mark[data-kind="error"] {
+  color: var(--pilot-color-danger);
+}
+
+.pilot-doc-mark[data-kind="new"] {
+  color: var(--pilot-color-accent);
+}
+
+.pilot-doc-close {
+  flex: none;
+  align-self: stretch;
+  padding: 0 var(--pilot-space-2);
+}
+
+.pilot-doc-close:hover,
+.pilot-doc-add:hover {
+  background: var(--pilot-color-button-hover);
+}
+
+.pilot-doc-add {
+  display: flex;
+  flex: none;
+  padding: 0;
+  align-items: center;
+  justify-content: center;
+  width: var(--pilot-control-height);
+  height: var(--pilot-control-height);
+}
+
+.pilot-doc-note {
+  margin: 0 0 var(--pilot-space-1) var(--pilot-space-2);
+  color: var(--pilot-color-text-muted);
+}
+
+/* 枠は重ねて置き、今のタブの枠だけを見せる(隠した枠も大きさは保つ) */
+.pilot-doc-frames {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.pilot-doc-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.pilot-drop-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+/* AI の別ウィンドウの上の、タブの名前(タブが 2 つ以上のときだけ) */
+.pilot-ai-tab-name {
+  margin: 0;
+  overflow: hidden;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* --- 進み具合（progress） --- */

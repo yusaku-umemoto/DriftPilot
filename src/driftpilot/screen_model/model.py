@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any, Literal
 import driftpilot.inline_marks as inline_marks
 from driftpilot.batch_io import (
     DeviceSplitWritten,
+    counted_segments,
+    device_pair_name,
     find_devices,
     multi_filename,
     pair_record,
@@ -54,6 +56,7 @@ from driftpilot.core import (
     compare_all,
     exclude_pair,
     is_error_output,
+    compare_splits,
     exclude_segment,
     multi_overall_status,
     options_to_plain,
@@ -90,16 +93,21 @@ from driftpilot.llm_analyzer.redact import (  # noqa: F401 - RedactError は窓�
     RedactedResult,
     RedactError,
     plain_result,
+    is_typed_section,
+    omitted_result,
     redact_result,
     redact_text,
 )
 from driftpilot.llm_analyzer.follow_up import check_question
+from driftpilot.llm_analyzer.other_compare import OtherBlock, OtherCompares
 from driftpilot.llm_analyzer.prompt import DEFAULT_PROMPT_TEMPLATE, template_for
 from driftpilot.llm_constants import DEFAULT_MAX_PROMPT_CHARS
 from driftpilot.llm_settings import LlmSettings, SettingsError, current_premise, load_settings
 from driftpilot.llm_settings import build_request as build_llm_request
 from driftpilot.messages import (
     SMODEL_TEXTS,
+    cli_render_device_command,
+    cli_render_device_pair,
     RAW_RULE_KIND_TEXT,
     RAW_RULE_NO_HITS,
     RAW_LINE_RULES_NONE,
@@ -242,6 +250,7 @@ from driftpilot.report_output import (
 from driftpilot.segmentation.input_forms import InputDecodeError, InputNote, normalize_input, normalize_text
 from driftpilot.storage import (
     JOB_KEY,
+    DEVICES_KEY,
     PAIRED_BY_HAND_KEY,
     StorageError,
     StorageFormatError,
@@ -1071,7 +1080,7 @@ def _side_views(outcome: CompareOutcome) -> dict[Side, SideView] | None:
             choices = [
                 SegmentChoice(x.number, segment_label(x), x.line_count, x.number == selected) for x in s.split.segments
             ]
-        views[side] = SideView(s.name, len(s.split.segments), choices, selected, side in waiting)
+        views[side] = SideView(s.name, len(counted_segments(s.split.segments)), choices, selected, side in waiting)
     return views
 
 
@@ -1975,6 +1984,17 @@ def with_attachments(plan: LlmPlan, attachments: Sequence[Attachment]) -> LlmPla
     return LlmPlan(first=replace(plan.first, attachments=items), send=send)
 
 
+def with_others(
+    plan: LlmPlan, others: OtherCompares, on_others: Callable[[OtherBlock], None] | None = None
+) -> LlmPlan:
+    """ほかのタブの比較の写しを、送らない1回目と送る2回目の両方に入れた計画(REQ-449 / ADR-0294 決定4)。
+
+    両方に同じ写しを入れるので、確認の間にほかのタブが変わっても、確認で見せた文だけが送られる。on_others は 1 回目の節の受け取り口。
+    """
+    send = None if plan.send is None else replace(plan.send, others=others)
+    return LlmPlan(first=replace(plan.first, others=others, on_others=on_others), send=send)
+
+
 def wants_preview(plan: LlmPlan | None, outcome: CompareOutcome) -> bool:
     """1回目の結果からプレビューに進むか。送る内容があるときだけ(差分なし・送れる行なしでは送らない)。"""
     return plan is not None and plan.send is not None and outcome.llm is not None and outcome.llm.reason == "dry_run"
@@ -2271,9 +2291,16 @@ def compare_screen(
     (send_approved。ADR-0152 決定3)。max_total_diffs はそのときの全体の上限(設定の値)。承認した2回目は、
     1組の比較と同じく approve で包んだ client を llm に入れて呼ぶ(送る文が確認と違えば changed_after_approval)。
     """
-    if wants_all(request):
+    # 切り分け(複数の機器なら機器ごと)は 1 回だけ作り、wants_all と send_approved の compare_all に渡す(ADR-0258・ADR-0295)
+    splits = compare_splits(request)
+    if wants_all(request, splits):
         return send_approved(
-            request, llm=llm, max_total_diffs=max_total_diffs, on_progress=on_progress, should_cancel=should_cancel
+            request,
+            llm=llm,
+            max_total_diffs=max_total_diffs,
+            on_progress=on_progress,
+            should_cancel=should_cancel,
+            splits=splits,
         )
     return runner(request, llm=llm, on_progress=on_progress, should_cancel=should_cancel)
 
@@ -2305,6 +2332,7 @@ def send_approved(
     max_total_diffs: int = DEFAULT_MAX_TOTAL_DIFFS,
     on_progress: ProgressSink | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    splits: Mapping[str, Any] | None = None,
 ) -> MultiCompareOutcome:
     """まとめて比べ、llm があれば全部の組をまとめて1回で解析する(core.analyze_all。ADR-0152 決定3)。
 
@@ -2318,7 +2346,7 @@ def send_approved(
         if on_progress is not None:
             on_progress(PairProgress(index, total, command))
 
-    outcome = compare_all(request, should_cancel=should_cancel, on_pair=on_pair)
+    outcome = compare_all(request, should_cancel=should_cancel, on_pair=on_pair, splits=splits)
     if llm is None:
         return outcome
     return analyze_screen(
@@ -2393,20 +2421,68 @@ def _enter(stage: str, on_progress: ProgressSink | None, should_cancel: Callable
         on_progress(stage)
 
 
-def _segment_choices(segments: Sequence[Any]) -> list[SegmentChoice]:
-    return [SegmentChoice(s.number, segment_label(s), s.line_count, False) for s in segments]
+SegmentDevices = Mapping[tuple[str, int], str | None]
+
+
+def segment_devices(outcome: MultiCompareOutcome) -> SegmentDevices | None:
+    """(側, 区間の番号) → 機器の名前。結果の中の組・相手なし・エラーの出力・外したものから引く(複数の機器のログのときだけ。ほかは None)。
+
+    1 台の側の区間の名前も同じ所から引く(区間そのものは、2 台以上の側のときだけ機器の名前を持つため)。
+    """
+    if not outcome.has_devices:
+        return None
+    found: dict[tuple[str, int], str | None] = {}
+    for item in (*outcome.pairs, *outcome.excluded):
+        if isinstance(item, Unpaired):
+            found[(item.side, item.segment.number)] = item.device
+        else:
+            found[("before", item.before_number)] = item.before_device
+            found[("after", item.after_number)] = item.after_device
+    for u in (*outcome.unpaired, *outcome.error_outputs):
+        found[(u.side, u.segment.number)] = u.device
+    return found
+
+
+def device_command(device: str | None, command: str) -> str:
+    """「R1 / show version」の形(機器の名前が無いときは「（機器の名前なし）/ …」)。"""
+    return cli_render_device_command(cli_render_device_pair(device, device), command)
+
+
+def _segment_choices(
+    segments: Sequence[Any], devices: SegmentDevices | None = None, side: Side = "before"
+) -> list[SegmentChoice]:
+    if devices is None:
+        return [SegmentChoice(s.number, segment_label(s), s.line_count, False) for s in segments]
+    return [
+        SegmentChoice(s.number, _device_segment_label(s, devices.get((side, s.number), s.device)), s.line_count, False)
+        for s in segments
+    ]
+
+
+def _device_segment_label(segment: Any, device: str | None) -> str:
+    """機器の名前を付けた区間の表示(「3 : R1 / show running-config」)。"""
+    command = segment.command if segment.command is not None else UNKNOWN_COMMAND
+    return f"{segment.number} : {device_command(device, command)}"
 
 
 def segment_views(outcome: MultiCompareOutcome, request: CompareRequest) -> dict[Side, SideView]:
     """まとめて比べたときの区間の選択欄(両側の区間の一覧。選択は「自動」のまま。「選んでください」は出さない)。
 
     区間の一覧は組の結果の切り分け(どの組も同じ一覧を持つ)から取る。組が無い(全部が相手なし)ときは相手なしの区間から作る。
+    複数の機器のログでは、区間の表示に機器の名前を付ける(「3 : R1 / show run」。ADR-0295 決定5)。
     """
+    devices = segment_devices(outcome)
     for pair in outcome.pairs:
         seg = pair.outcome.segmentation
         if seg is not None:
             return {
-                side: SideView(seg[side].name, len(seg[side].split.segments), _segment_choices(seg[side].split.segments), None, False)
+                side: SideView(
+                    seg[side].name,
+                    len(counted_segments(seg[side].split.segments)),
+                    _segment_choices(seg[side].split.segments, devices, side),
+                    None,
+                    False,
+                )
                 for side in SIDES
             }
     views: dict[Side, SideView] = {}
@@ -2415,7 +2491,7 @@ def segment_views(outcome: MultiCompareOutcome, request: CompareRequest) -> dict
         left = (*outcome.unpaired, *outcome.error_outputs)
         segments = sorted((u.segment for u in left if u.side == side), key=lambda s: s.number)
         name = request.before.name if side == "before" else request.after.name
-        views[side] = SideView(name, len(segments), _segment_choices(segments), None, False)
+        views[side] = SideView(name, len(counted_segments(segments)), _segment_choices(segments, devices, side), None, False)
     return views
 
 
@@ -2447,6 +2523,16 @@ class MultiEntry:
     place: str | None = None
     # エラーの出力の区間の行(自動の組から外した。比べていない。全体の文の分母に数えない。「全部」のタブに出さない。ADR-0195 決定1)
     error: bool = False
+    # 複数の機器のログのときだけ入る値(ADR-0295 決定4。REQ-445。1 台以下は既定値のまま。MultiRow は変えない)。
+    # device は一覧で属する機器の名前(組は変更前の機器。相手なし・エラーの出力はその側の機器。名前が無い機器は None)、
+    # device_after は手で組にして前と後の機器が違うときだけの変更後の機器の名前(名前が無い側は None)、
+    # side は組なら "both"(前と後の機器が違う組は "split")、相手なし・エラーの出力・1 回だけの行は "before"・"after"、
+    # number は機器を並べる順を決める区間の番号(組は変更前の番号。開いた保存の結果は行の位置)、has_device は機器の名前を持つ行か
+    device: str | None = None
+    device_after: str | None = None
+    side: str = "both"
+    number: int = 0
+    has_device: bool = False
 
 
 @dataclass(frozen=True)
@@ -2462,6 +2548,12 @@ class MultiView:
     overall: str
     first: int
     llm: LlmAnalysis | None = None
+    # 複数の機器のログか(行に機器の名前があるか。ADR-0295 決定4。REQ-445)。偽なら 1 台以下で、画面・出力は今のまま
+    devices: bool = False
+    # 機器の見出しに「変更前だけ」「変更後だけ」を出せるか(比べた結果で、1 つのログの中で組にしたのでないとき。開いた保存の結果は偽)
+    device_marks: bool = False
+    # 比べる対象から外した組・区間の (機器の名前, 側)。一覧に残った行だけで「片側だけ」を決めると、外した行の側を見落とすので足す
+    hidden_sides: tuple[tuple[str | None, str], ...] = ()
 
 
 def diff_count(outcome: CompareOutcome) -> str:
@@ -2474,13 +2566,23 @@ def diff_count(outcome: CompareOutcome) -> str:
     return NO_COUNT
 
 
-def outcome_entry(name: str, outcome: CompareOutcome, manual: bool = False) -> MultiEntry:
+def outcome_entry(name: str, outcome: CompareOutcome, manual: bool = False, **device: Any) -> MultiEntry:
+    """組の行。device には MultiEntry の機器の値(device・device_after・side・number・has_device)を渡す(複数の機器のログのときだけ)。"""
     return MultiEntry(
-        MultiRow(name, STATUS_LABEL[outcome.status], diff_count(outcome), False, manual, show_method(outcome)), outcome
+        MultiRow(name, STATUS_LABEL[outcome.status], diff_count(outcome), False, manual, show_method(outcome)),
+        outcome,
+        **device,
     )
 
 
-def unpaired_entry(unpaired: Unpaired) -> MultiEntry:
+def _unpaired_device(unpaired: Unpaired, with_devices: bool) -> dict[str, Any]:
+    """相手なし・エラーの出力の区間の行の、機器の値(複数の機器のログのときだけ。それ以外は空)。"""
+    if not with_devices:
+        return {}
+    return {"device": unpaired.device, "side": unpaired.side, "number": unpaired.segment.number, "has_device": True}
+
+
+def unpaired_entry(unpaired: Unpaired, with_devices: bool | None = None) -> MultiEntry:
     segment = unpaired.segment
     command = segment.command if segment.command is not None else UNKNOWN_COMMAND
     row = MultiRow(unpaired_row_name(unpaired.side, segment.number, command), unpaired_status(unpaired.side), NO_COUNT, True)
@@ -2490,18 +2592,19 @@ def unpaired_entry(unpaired: Unpaired) -> MultiEntry:
         unpaired_segment_note(unpaired.side, segment.number, command, segment.line_count),
         command=command,
         place=unpaired_place(unpaired.side, segment.number),
+        **_unpaired_device(unpaired, bool(with_devices)),
     )
 
 
-def single_entry(unpaired: Unpaired) -> MultiEntry:
+def single_entry(unpaired: Unpaired, with_devices: bool | None = None) -> MultiEntry:
     """1つのログの中で組にしたときの、1回だけのコマンド(とコマンド不明)の区間の行(ADR-0152 決定2)。"""
     segment = unpaired.segment
     command = segment.command if segment.command is not None else UNKNOWN_COMMAND
     row = MultiRow(single_row_name(segment.number, command), MULTI_SINGLE, NO_COUNT, True)
-    return MultiEntry(row, None, MULTI_SINGLE_NOTE, single=True)
+    return MultiEntry(row, None, MULTI_SINGLE_NOTE, single=True, **_unpaired_device(unpaired, bool(with_devices)))
 
 
-def error_entry(unpaired: Unpaired, single_log: bool) -> MultiEntry:
+def error_entry(unpaired: Unpaired, single_log: bool, with_devices: bool | None = None) -> MultiEntry:
     """エラーの出力の区間の行(ADR-0195 決定1)。名前は相手なしの行(1つのログの中で組にしたときは「1回だけ」の行)と同じ決まり。"""
     segment = unpaired.segment
     command = segment.command if segment.command is not None else UNKNOWN_COMMAND
@@ -2511,7 +2614,9 @@ def error_entry(unpaired: Unpaired, single_log: bool) -> MultiEntry:
         else unpaired_row_name(unpaired.side, segment.number, command)
     )
     row = MultiRow(name, MULTI_ERROR_OUTPUT, NO_COUNT, True)
-    return MultiEntry(row, None, error_output_note(command, segment.line_count), error=True)
+    return MultiEntry(
+        row, None, error_output_note(command, segment.line_count), error=True, **_unpaired_device(unpaired, bool(with_devices))
+    )
 
 
 def first_row(entries: Sequence[MultiEntry]) -> int:
@@ -2531,8 +2636,36 @@ def overall_text(status: MultiStatus, entries: Sequence[MultiEntry]) -> str:
     return multi_overall(status, len(counted), count)
 
 
-def _multi(entries: list[MultiEntry], status: MultiStatus, llm: LlmAnalysis | None = None) -> MultiView:
-    return MultiView(tuple(entries), status, overall_text(status, entries), first_row(entries), llm)
+def _multi(
+    entries: list[MultiEntry],
+    status: MultiStatus,
+    llm: LlmAnalysis | None = None,
+    *,
+    device_marks: bool = False,
+    hidden_sides: tuple[tuple[str | None, str], ...] = (),
+) -> MultiView:
+    devices = any(e.has_device for e in entries)
+    return MultiView(
+        tuple(entries), status, overall_text(status, entries), first_row(entries), llm, devices, devices and device_marks,
+        hidden_sides if devices else (),
+    )
+
+
+def _hidden_sides(outcome: MultiCompareOutcome) -> tuple[tuple[str | None, str], ...]:
+    """比べる対象から外した組・区間の、(機器の名前, 側)。組は変更前の機器と変更後の機器。"""
+    sides: list[tuple[str | None, str]] = []
+    for item in outcome.excluded:
+        if isinstance(item, Unpaired):
+            sides.append((item.device, item.side))
+        else:
+            sides += [(item.before_device, "before"), (item.after_device, "after")]
+    return tuple(sides)
+
+
+def _shown_devices(names: Iterable[str | None]) -> dict[str | None, str | None]:
+    """機器の名前 → 一覧に出す名前。同じ機器(「人@」だけが違う)は、最初に出た名前の見出し 1 つにまとめる(ADR-0295 の 2026-12-24 の追記)。"""
+    first: dict[str | None, str | None] = {}
+    return {name: first.setdefault(device_pair_name(name), name) for name in names}
 
 
 def multi_view(outcome: MultiCompareOutcome) -> MultiView:
@@ -2542,17 +2675,39 @@ def multi_view(outcome: MultiCompareOutcome) -> MultiView:
     全体の AI の解析(outcome.llm)は MultiView.llm に入れる。
     """
     entries = []
+    with_devices = outcome.has_devices
+    shown = _shown_devices(
+        [d for p in outcome.pairs for d in (p.before_device, p.after_device)]
+        + [u.device for u in (*outcome.unpaired, *outcome.error_outputs)]
+        + [d for d, _side in _hidden_sides(outcome)]
+    )
     for p in outcome.pairs:
         name = p.command if p.command is not None else UNKNOWN_COMMAND
         if outcome.single_log:
             name = single_pair_name(name, p.before_number, p.after_number)
-        entries.append(outcome_entry(name, p.outcome, p.manual))
+        device: dict[str, Any] = {}
+        if with_devices:
+            # 組は変更前の機器の下に置く。前と後の機器が違う(手で組にした)ときだけ変更後の機器を添える(ADR-0295 決定4)
+            before_device, after_device = shown[p.before_device], shown[p.after_device]
+            differs = after_device != before_device
+            device = {
+                "device": before_device,
+                "device_after": after_device if differs else None,
+                "side": "split" if differs else "both",  # split は前と後で機器が違う組(名前の無い側は device_after が None のまま)
+                "number": p.before_number,
+                "has_device": True,
+            }
+        entries.append(outcome_entry(name, p.outcome, p.manual, **device))
     for u, is_error in multi_rest(outcome):
+        u = replace(u, device=shown[u.device])
         if is_error:
-            entries.append(error_entry(u, outcome.single_log))
+            entries.append(error_entry(u, outcome.single_log, with_devices))
         else:
-            entries.append(single_entry(u) if outcome.single_log else unpaired_entry(u))
-    return _multi(entries, outcome.status, outcome.llm)
+            entries.append(single_entry(u, with_devices) if outcome.single_log else unpaired_entry(u, with_devices))
+    return _multi(
+        entries, outcome.status, outcome.llm, device_marks=not outcome.single_log,
+        hidden_sides=tuple((shown[device], side) for device, side in _hidden_sides(outcome)),
+    )
 
 
 def multi_rest(outcome: MultiCompareOutcome) -> list[tuple[Unpaired, bool]]:
@@ -2609,6 +2764,10 @@ def partner_choices(request: CompareRequest, outcome: MultiCompareOutcome, row: 
     rest = {(u.side, u.segment.number): u for u, _e in multi_rest(outcome)}
     unpaired = rest[(side, number)]
     command = unpaired.segment.command if unpaired.segment.command is not None else UNKNOWN_COMMAND
+    # 複数の機器のログでは、コマンドの名前の前に機器の名前を付ける(「変更前 区間 4: R1 / show vlan」。ADR-0295 決定5)
+    devices = segment_devices(outcome)
+    if devices is not None:
+        command = device_command(unpaired.device, command)
     name = unpaired_row_name(side, number, command)
     choices = []
     for candidate in partner_candidates(request, outcome, other):
@@ -2621,10 +2780,17 @@ def partner_choices(request: CompareRequest, outcome: MultiCompareOutcome, row: 
             assert candidate.leftover is not None
             left = candidate.leftover.segment
             left_command = left.command if left.command is not None else UNKNOWN_COMMAND
+            if devices is not None:
+                left_command = device_command(candidate.leftover.device, left_command)
             place = unpaired_place(candidate.leftover.side, left.number)
             text = partner_state_paired_error if candidate.leftover_error else partner_state_paired
             state = text(place, left_command)
-        choices.append(PartnerChoice(segment.number, segment_label(segment), state))
+        label = (
+            segment_label(segment)
+            if devices is None
+            else _device_segment_label(segment, devices.get((other, segment.number), segment.device))
+        )
+        choices.append(PartnerChoice(segment.number, label, state))
     return PartnerList(COMPARE_PARTNER_TITLE, compare_partner_prompt(other, name), tuple(choices))
 
 
@@ -2703,7 +2869,11 @@ def can_exclude_row(outcome: MultiCompareOutcome, row: int) -> bool:
 
 
 def excluded_names(outcome: MultiCompareOutcome) -> list[str]:
-    """外した組と区間の名前(外した順)。名前は一覧の行と同じ決まり。"""
+    """外した組と区間の名前(外した順)。名前は一覧の行と同じ決まり。
+
+    複数の機器のログでは、「R1 / show run」の形にする(組は変更前の機器。区間は「変更前 区間 4: R1 / show vlan」。ADR-0295 決定5)。
+    """
+    with_devices = outcome.has_devices
     names: list[str] = []
     for item in outcome.excluded:
         if isinstance(item, Unpaired):
@@ -2711,10 +2881,25 @@ def excluded_names(outcome: MultiCompareOutcome) -> list[str]:
                 entry = error_entry(item, outcome.single_log)
             else:
                 entry = single_entry(item) if outcome.single_log else unpaired_entry(item)
-            names.append(entry.row.name)
+            segment = item.segment
+            if with_devices:
+                command = segment.command if segment.command is not None else UNKNOWN_COMMAND
+                command = device_command(item.device, command)
+                name = (
+                    single_row_name(segment.number, command)
+                    if entry.single or outcome.single_log
+                    else unpaired_row_name(item.side, segment.number, command)
+                )
+                names.append(name)
+            else:
+                names.append(entry.row.name)
         else:
             name = item.command if item.command is not None else UNKNOWN_COMMAND
-            names.append(single_pair_name(name, item.before_number, item.after_number) if outcome.single_log else name)
+            if outcome.single_log:
+                name = single_pair_name(name, item.before_number, item.after_number)
+            if with_devices:  # 前と後の機器が違う組(手で組にした)は「R1 → R2 / show run」
+                name = cli_render_device_command(cli_render_device_pair(item.before_device, item.after_device), name)
+            names.append(name)
     return names
 
 
@@ -2881,6 +3066,14 @@ class AllRow:
     after: str
     # 言語によらない操作の鍵(構造化比較の行はその鍵、単純比較の「~」の行は "changed"、ほかは "")。印の判定はこの鍵で行う(ADR-0190)
     op_key: str = ""
+    # 機器の名前(複数の機器のログのときだけ。ほかは空。前と後の機器が違う組は「R1 → R2」。ADR-0295 決定5。REQ-445)
+    device: str = ""
+
+
+def entry_device_text(entry: "MultiEntry") -> str:
+    """一覧の行の機器の名前の表示。組は変更前の機器(前と後が違えば「R1 → R2」)、相手なしはその側の機器。名前が無ければ決まった文。"""
+    after = entry.device_after if entry.side == "split" else entry.device
+    return cli_render_device_pair(entry.device, after)
 
 
 def _target_item(target: str, item: str) -> str:
@@ -2904,26 +3097,27 @@ def all_rows(entries: Sequence[MultiEntry]) -> list[AllRow]:
             continue
         name = entry.row.name
         outcome = entry.outcome
+        device = entry_device_text(entry) if entry.has_device else ""
         if outcome is None:
             if entry.command is not None and entry.place is not None:
-                rows.append(AllRow(entry.command, entry.row.status, "", entry.place, "", ""))
+                rows.append(AllRow(entry.command, entry.row.status, "", entry.place, "", "", "", device))
             else:  # 作られない想定(開いた .jsonl には相手なしの行が無い)。落ちないように一覧の名前を使う
-                rows.append(AllRow(name, entry.row.status, "", "", "", ""))
+                rows.append(AllRow(name, entry.row.status, "", "", "", "", "", device))
             continue
         if outcome.status in _STATUS_ONLY:
-            rows.append(AllRow(name, STATUS_LABEL[outcome.status], "", "", "", ""))
+            rows.append(AllRow(name, STATUS_LABEL[outcome.status], "", "", "", "", "", device))
             continue
         view = view_outcome(outcome)
         if view.structured_rows:
             rows += [
-                AllRow(name, r.op, r.category, _target_item(r.target, r.item), r.before, r.after, r.op_key)
+                AllRow(name, r.op, r.category, _target_item(r.target, r.item), r.before, r.after, r.op_key, device)
                 for r in view.structured_rows
             ]
             if show_method(outcome) != "both":
                 continue
         # 表と単純比較の両方の組は、表の差分のあとに単純比較の差分を続ける(REQ-282 §2)
         rows += [
-            AllRow(name, raw_mark_label(r), ALL_RAW_CATEGORY, "", r.before_text, r.after_text, "changed" if r.mark == "~" else "")
+            AllRow(name, raw_mark_label(r), ALL_RAW_CATEGORY, "", r.before_text, r.after_text, "changed" if r.mark == "~" else "", device)
             for r in view.raw_rows
             if r.is_diff
         ]
@@ -3012,7 +3206,10 @@ def read_saved_lines_raw(path: str | Path) -> tuple[list[dict[str, Any]], list[S
 
 
 def record_name(record: StoredRecord) -> str:
-    """開いた行の一覧の名前。job.label、無ければ job.id、無ければ変更前の区間のコマンド。"""
+    """開いた行の一覧の名前。job.label、無ければ job.id、無ければ変更前の区間のコマンド。
+
+    複数の機器のログの行も、名前はコマンドのまま(機器の名前は一覧の機器の見出しに出す。REQ-445。値は opened_multi が job.devices から入れる)。
+    """
     job = record.meta.get(JOB_KEY)
     if job is not None:
         return job["label"] or job["id"]
@@ -3027,10 +3224,27 @@ def opened_multi(records: Sequence[StoredRecord]) -> tuple[MultiView, str]:
     相手なしがあったかどうかはファイルから分からないので、いつも出す)。
     """
     # 手で組にした行(job.paired_by_hand が true。REQ-269 §4)には印を付ける。無い保存・一括比較の保存は印なし
-    entries = [
-        outcome_entry(record_name(r), r.outcome, (r.meta.get(JOB_KEY) or {}).get(PAIRED_BY_HAND_KEY) is True)
-        for r in records
-    ]
+    # 複数の機器のログの保存(どれかの行の job に devices がある)は、行ごとに機器の名前を入れて 2 段で出す(ADR-0295 決定4・6。REQ-445)。
+    # 機器の並びは保存の行の順(number は行の位置)。devices が無い行は機器の名前なしの機器に入る
+    with_devices = any((r.meta.get(JOB_KEY) or {}).get(DEVICES_KEY) is not None for r in records)
+    saved_devices = [(r.meta.get(JOB_KEY) or {}).get(DEVICES_KEY) or {"before": None, "after": None} for r in records]
+    shown = _shown_devices(d[side] for d in saved_devices for side in SIDES)
+    entries = []
+    for k, r in enumerate(records):
+        device: dict[str, Any] = {}
+        if with_devices:
+            pair = {side: shown[saved_devices[k][side]] for side in SIDES}
+            differs = pair["before"] != pair["after"]
+            device = {
+                "device": pair["before"],
+                "device_after": pair["after"] if differs else None,
+                "side": "split" if differs else "both",
+                "number": k,
+                "has_device": True,
+            }
+        entries.append(
+            outcome_entry(record_name(r), r.outcome, (r.meta.get(JOB_KEY) or {}).get(PAIRED_BY_HAND_KEY) is True, **device)
+        )
     inputs = records[0].meta["inputs"]
     band = opened_band(records[0].meta["saved_at"], inputs["before"]["name"], inputs["after"]["name"])
     return _multi(entries, multi_overall_status(records, []), opened_whole(records)), f"{band}\n{MULTI_UNPAIRED_NOT_IN_FILE}"
@@ -3225,8 +3439,11 @@ def pair_report(
     first_request: str | None = None,
     platform: str | None = None,
     masked: bool = True,
+    device: str | None = None,
 ) -> ReportPair:
     """1 組の出力。比較が失敗した組と選択待ちの組は状態だけ(差分の行・件数の文・答えを出さない)。
+
+    device は複数の機器のログの組の機器の名前の文(「R1」・「R1 → R2」。ADR-0295 決定5)。名前と同じ判定に通す(masked が偽なら通さない)。
 
     状態は STATUS_LABEL の名前だけで、エラーの文・帯の文・警告・診断は入れない(ADR-0156 決定3)。
     名前は判定に通す(空はそのまま)。区間の行が取れないのに差分があれば RedactError(出力は失敗にする)。
@@ -3237,6 +3454,7 @@ def pair_report(
     ADR-0276 の追記 2026-12-12・REQ-423)も同じに入れず、withheld_by_attachments を真にする(秘密語を伏せずに送ったほうが先)。
     """
     shown_name = (redact_text(name, words) if masked else name) if name else ""
+    shown_device = (redact_text(device, words) if masked else device) if device else None
     status = STATUS_LABEL[outcome.status]
     structured, raw, unparsed, ai = pair_columns(outcome)
     if outcome.status in _STATUS_ONLY:
@@ -3252,13 +3470,16 @@ def pair_report(
             before_name=before_name,
             after_name=after_name,
             status_key=outcome.status,
+            device=shown_device,
         )
     seg = outcome.segmentation
     bodies = {
         side: (seg[side].selected.body if seg is not None and seg[side].selected is not None else None) for side in SIDES
     }
     table = _raw_rows(outcome)
-    if masked:
+    if masked and seg is not None and is_typed_section(s.selected.command for s in seg.values() if s.selected is not None):
+        redacted = omitted_result(structured=outcome.structured, show=outcome.show, raw_rows=table)
+    elif masked:
         redacted = redact_result(
             structured=outcome.structured,
             raw=outcome.raw,
@@ -3299,6 +3520,7 @@ def pair_report(
         raw_compared=outcome.raw is not None or (outcome.show is not None and outcome.show.raw is not None),
         answer_withheld=withheld,
         withheld_by_attachments=withheld and not by_words,
+        device=shown_device,
     )
 
 
@@ -3457,6 +3679,7 @@ def multi_report(
             first_request=first_requests.get(k),
             platform=config_platform_used(pair.request.platform, pair.outcome.kind, pair.outcome.auto_platform),
             masked=masked,
+            device=entry_device_text(view.entries[k]) if view.devices else None,
         )
         for k, pair in enumerate(whole_pair_results(outcome))
     )
@@ -3506,12 +3729,18 @@ class DeviceNotice:
 
 
 def device_notice(inp: ScreenInput) -> DeviceNotice | None:
-    """どちらかの側が複数の機器のログなら知らせ。どちらも 1 台以下なら None(何も出さない)。"""
+    """どちらかの側が複数の機器のログなら知らせ。どちらも 1 台以下なら None(何も出さない)。
+
+    台数は、出すかを決めるときも文の中でも「人@」を外した名前で数える(同じ機器に別の人が入っただけのログには出さない)。
+    before・after は元の名前のまま(ボタンで分けるファイルは名前ごと)。
+    """
     before = find_devices(inp.before.text)
     after = find_devices(inp.after.text)
-    if len(before) < 2 and len(after) < 2:
+    shown = _shown_devices((*before, *after))
+    sides = [list(dict.fromkeys(shown[name] or "" for name in names)) for names in (before, after)]
+    if all(len(names) < 2 for names in sides):
         return None
-    return DeviceNotice(before, after, device_notice_text(before, after), inp.before.text == inp.after.text)
+    return DeviceNotice(before, after, device_notice_text(*sides), inp.before.text == inp.after.text)
 
 
 def device_split_reason(notice: DeviceNotice, busy: bool) -> str | None:

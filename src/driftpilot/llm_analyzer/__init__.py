@@ -50,7 +50,7 @@ from driftpilot.llm_analyzer.custom_http import (
 from driftpilot.llm_analyzer.custom_http_client import CustomHttpJsonClient
 from driftpilot.llm_analyzer.follow_up import same_sent_body
 from driftpilot.llm_analyzer.openai_http_client import OpenAIApiKeyClient
-from driftpilot.llm_analyzer.payload import WholeSection
+from driftpilot.llm_analyzer.payload import DeviceCommand, WholeSection
 from driftpilot.llm_analyzer.pair_suggestion import (
     MAX_PAIR_NAMES,
     PairReading,
@@ -209,6 +209,7 @@ __all__ = [
     "ThinkingParam",
     "Unsent",
     "UnsentShape",
+    "DeviceCommand",
     "WholeSection",
     "WireOptions",
     "analyze",

@@ -8,6 +8,8 @@
 行頭のページ送りの印(--More--)は、制御文字を消す前に外し、外した数を持つ(ADR-0134 決定1・2)。
 FortiGate の形のプロンプト(`<host> # `・`<host> (<文脈>) # `)は別の規則でも見分ける(ADR-0134 決定3)。
 アラクサラ AX の形のプロンプト(`> `・`# `・`(config)# `・`!<host># `・20文字までのホスト名)も別の規則で見分ける。
+ホスト名が空の形(裸のプロンプト)は、人がコマンドを打ったログだと分かる手がかり(設定モードの行・ログインの並び・show など)があるときだけ採る
+(`_bare_prompt_ok`。`# ` のコメントが多い設定ファイルをコマンドに分けないため。ADR-0207 の 2026-12-23・2026-12-24 の追記。REQ-450)。
 Cisco IOS-XR の形のプロンプト(`RP/0/RSP0/CPU0:<host>#`・`RP/0/RP0/CPU0:<host>(config-if)#`)も別の規則で見分け、
 設定モードの形の行のコマンドの頭の `do ` は外す(ADR-0211 決定7。場所の部分だけで 14〜15 文字あり、一般の候補の上限を超えるため)。
 括弧の形のプロンプト(`[RTX1210] > `・`[RTX1210]# `・`[RTX830 Tokyo] > `。ヤマハ RTX の `console prompt`、Check Point Gaia の expert)も
@@ -31,10 +33,10 @@ F5 BIG-IP の形のプロンプト(tmsh の `<人>@(<名前>)(…)(tmos)# ` と 
 import collections
 import re
 from dataclasses import dataclass, field
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
-from driftpilot.segmentation.joined_commands import strip_quiet_commands
+from driftpilot.segmentation.joined_commands import is_view, strip_quiet_commands
 
 # 端末制御文字: ESC シーケンス、ベル、バックスペース、復帰。ESC が落ちた状態で残る "[D[K" も消す
 CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x07\x08\r]|\[D\[K")
@@ -186,6 +188,11 @@ class Segment:
     # 出力の無いコマンドの後ろに show などがくっついた行(`sw1#ter len 0 show run`)から外した、頭のコマンドの文字(`ter len 0`。ADR-0263 決定3。REQ-401)。
     # 外したときだけ入る。比べる文・区間どうしの比較・保存には入れない(prompt_line と同じ)
     quiet_command: str | None = field(default=None, compare=False, metadata={"saved": False})
+    # 複数の機器が入ったログを機器ごとに分けて比べるときの、この区間の機器の名前(ADR-0295 決定1。REQ-444)。
+    # 2 台以上に分けたときだけ入る(1 台以下のログ・プロンプトを指定したときは None)。比べる文・区間どうしの比較・保存には入れない(prompt_line と同じ)
+    device: str | None = field(default=None, compare=False, metadata={"saved": False})
+    # 出力の無いコマンドを集めた区間か(ADR-0295 の 2026-12-24 の追記。compare_split だけが作る)。保存には入れない
+    typed: bool = field(default=False, compare=False, metadata={"saved": False})
 
     @property
     def text(self) -> str:
@@ -383,6 +390,7 @@ def _ax_forms(lines: list[str]) -> tuple[dict[str, collections.Counter], collect
 
     ホスト名が空(裸のプロンプト)も1つのホスト名として数える。空でなければ、頭の字が文字か数字のものだけ数える。
     コマンドの形は、後ろの頭の `$` を外してから `COMMAND_SHAPED` で判定する。
+    ここは数えるだけで、裸のプロンプトを採ってよいかは使う側が `_bare_prompt_ok` で見る。
     """
     forms: dict[str, collections.Counter] = {}
     total: collections.Counter = collections.Counter()
@@ -399,6 +407,115 @@ def _ax_forms(lines: list[str]) -> tuple[dict[str, collections.Counter], collect
         if COMMAND_SHAPED.match(_strip_dollar(m.group("rest"))):
             score[host] += 1
     return forms, total, score
+
+
+# 裸のプロンプト(ホスト名の無い `> `・`# `)と `# ` のコメント行を見分ける手がかり(ADR-0207 の 2026-12-24 の追記)。
+# `> ` で打つ、管理者になるコマンド(行の全体)。すぐ次の行が Password で始まるときだけ、ログインの並びとみる
+_BARE_LOGIN = re.compile(r"(?:administrator|admin|enable|ena|en)$")
+# ヤマハの show config の頭の決まったコメント。設定ファイルの証拠に数えず、割合の母数にも入れない
+_YAMAHA_HEADER = re.compile(r"\S+ Rev\.\d|MAC Address :|Memory \d|main:|Reporting Date:")
+# 英語の文にだけ出る語。コマンドの引数にも出る in・on・to・as・no は入れない
+_PROSE_WORDS = frozenset(
+    "the a an this that these those is are was be by of for not and or if with your you it its will should must can".split()
+)
+# 行の最後の、ファイルの置き場(`dir flash:`・`copy run tftp:`)。`:` で終わっても文の終わりとみない
+_FILE_PLACE = re.compile(r"\s(?:[\w-]*(?:flash|nvram|harddisk)|t?ftp|sftp|scp|volatile|crashinfo):$", re.IGNORECASE)
+# 見るためのコマンドの頭の語(略した形と、秘密の一覧に当たる `s` も)。1 つも無い行は、コマンドとして調べない(大きなファイルで遅くしないため)
+_VIEW_WORDS = KEEP_EMPTY_COMMANDS | frozenset(
+    word[:n] for word, shortest in (("show", 1), ("display", 3), ("write", 2)) for n in range(shortest, len(word) + 1)
+)
+_DIGITS_AND_ENDS = str.maketrans(dict.fromkeys("0123456789#>", " "))  # `ter len 0show run` の show も語に分ける
+
+
+def _is_prose(text: str) -> bool:
+    """裸の行の後ろの文字が、コマンドでなくコメントの文に見えるか。`|` の後ろ(絞り込みの文字)は見ない。"""
+    head = text.partition("|")[0].rstrip()
+    return (
+        not COMMAND_SHAPED.match(text)
+        or not head.isascii()
+        or not _PROSE_WORDS.isdisjoint(head.lower().split())
+        or (head[-1:] in (".", ":") and head[-2:-1].isalpha() and not _FILE_PLACE.search(head))
+    )
+
+
+def _bare_secret(command: str) -> bool:
+    """秘密の一覧のコマンド(`show crypto isakmp key` など。略した形も)か。分けないと、本文を AI に送らない決まり(ADR-0199 決定5)が効かない。"""
+    # 区間分けだけを使うときに読まないよう、使うときに読む
+    from driftpilot.llm_analyzer.mask_patterns import SECRET_SHOW_COMMANDS, secret_show_command
+
+    # secret_show_command は組のキーを作るので遅い。語の数と語の頭が一覧と合う行だけに通す(キーは語の数も頭の字も変えない)
+    words = command.lower().partition("|")[0].split()
+    return any(
+        len(words) == len(listed) and all(full.startswith(word) for full, word in zip(listed, words, strict=True))
+        for listed in (secret.split() for secret in SECRET_SHOW_COMMANDS)
+    ) and secret_show_command(command) is not None
+
+
+def _bare_view_command(rest: str, prefix: str) -> str | None:
+    """裸の行の後ろに見るためのコマンドの語があれば、出力の無いコマンド(ADR-0263 決定2)を外したコマンド。無ければ None。"""
+    if _first_word(rest) in _VIEW_WORDS:
+        return _display_command(rest)  # 頭の語が見るためのコマンドなら、外す物は無い
+    if _VIEW_WORDS.isdisjoint(rest.lower().translate(_DIGITS_AND_ENDS).split()):
+        return None
+    return _unjoined(rest, prefix)
+
+
+def _has_bare_secret(lines: list[str]) -> bool:
+    """裸のプロンプトの行に、秘密の一覧のコマンドが 1 つでもあるか。"""
+    for line in lines:
+        m = AX_PROMPT.match(line)
+        if m and not m.group("host") and not m.group("mode"):
+            command = _bare_view_command(_strip_dollar(m.group("rest")), m.group("prefix"))
+            if command and _bare_secret(command):
+                return True
+    return False
+
+
+def _bare_prompt_ok(lines: list[str]) -> bool:
+    """ホスト名が空の AX の形(`> `・`# `・`!# `・`(config)# `)を、プロンプトとして採ってよいか(ADR-0207 の 2026-12-23・2026-12-24 の追記)。
+
+    `# ` のコメント行をコマンドと取り違えないための条件で、区切る側(`_detect`)と機器を数える側(`devices`)が同じものを使う。
+    1. 次のどれかがあれば採る: 設定モードの行(`(config)# ` など)・ログインの並び(`> administrator` のすぐ次に Password)・
+       秘密の一覧のコマンド(`_bare_secret`)
+    2. 無ければ、見るためのコマンド(`KEEP_EMPTY_COMMANDS`・`is_view`。略した形も)が 1 行以上要る
+    3. 設定ファイルの証拠(`#Port 22` のように `#` の直後に字が続く行か、裸の行の文(`_is_prose`))が 1 つでもあれば、
+       見るためのコマンドが、後ろに文字のある裸の行の半分以上のときだけ採る。文に見える行は、頭の語が show でも数えない
+    ヤマハの show config の頭のコメントは、証拠にも割合にも数えない。
+    """
+    total = views = 0
+    comment = False
+    for i, line in enumerate(lines):
+        if line[:1] not in ("!", "#", ">", "("):
+            continue  # 裸の形の頭の字でない行は、正規表現を通さない(大きなファイルで遅くしないため)
+        m = AX_PROMPT.match(line)
+        if not m:
+            comment = comment or (line[0] == "#" and len(line) > 1 and not line[1].isspace())
+            continue
+        if m.group("host"):
+            continue
+        if m.group("mode"):
+            return True
+        prefix = m.group("prefix")
+        rest = _strip_dollar(m.group("rest"))
+        if not rest:
+            continue
+        if ">" in prefix and _BARE_LOGIN.match(rest) and lines[i + 1 : i + 2] and lines[i + 1].lstrip().startswith("Password"):
+            return True
+        command = _bare_view_command(rest, prefix)
+        if command is None:
+            if _YAMAHA_HEADER.match(rest):
+                continue
+            total += 1
+            comment = comment or _is_prose(rest)
+            continue
+        if _bare_secret(command):
+            return True
+        total += 1
+        if _is_prose(command):
+            comment = True
+        elif _first_word(command) in KEEP_EMPTY_COMMANDS or is_view(command):
+            views += 1
+    return views >= 1 and (not comment or 2 * views >= total)
 
 
 def _ax_bang_forms(ax: dict[str, collections.Counter], host: str) -> list[str]:
@@ -620,7 +737,10 @@ def detect_prompt(lines: list[str]) -> tuple[str, ...]:
     それでも決まらなければ ASA の形(`ASA_PROMPT`。`fw-01/pri/act# `)をホスト名ごとに同じ基準で数え、
     順位1位のホスト名の形を設定モードの形も含めてすべて返す(ADR-0214 決定7)。
     それでも決まらなければ AX の形(`AX_PROMPT`)を同じ基準でホスト名ごとに数え、順位1位のホスト名の形を
-    設定モードの形も含めてすべて返す(ADR-0207 決定2)。
+    設定モードの形も含めてすべて返す(ADR-0207 決定2)。ホスト名が空の形は、`_bare_prompt_ok` を満たすときだけ数に入れる
+    (満たさなければ裸のプロンプトは無いものとして、続きの規則を見る。ADR-0207 の 2026-12-23 の追記)。
+    どの規則でも決まらず、プロンプトの 1 行が秘密の一覧のコマンドなら、1 回だけでも採る(裸のプロンプトは ADR-0207 の 2026-12-24 の追記、
+    名前のあるプロンプトは ADR-0202 の 2026-12-25 の追記。`_detect_secret_prompt`)。
     最後に、プロンプトが 1 回だけのログの決まりを見る(`_detect_single_prompt`)。
     それでも決まらなければ Huawei の形(`<HUAWEI>display …`・`[HUAWEI]`・`[~HUAWEI]`)を同じ基準でホスト名ごとに数え(`_huawei_forms`)、
     順位1位のホスト名の形を返す(ADR-0231 決定 4)。次に Huawei の形の 1 回だけのログを見る。
@@ -695,6 +815,10 @@ def _detect(lines: list[str]) -> tuple[tuple[str, ...], str]:
     for host in asa_hosts:
         if asa_score[host] >= 1 and asa_total[host] >= 2:
             return tuple(_by_count(asa[host])), "asa"
+    # 裸のプロンプト(ホスト名が空)は、条件を満たさなければ AX の候補から外す。1 回だけのログの判定も、ここで残った候補だけを見る
+    if "" in ax_total and not _bare_prompt_ok(lines):
+        for counted in (ax, ax_total, ax_score):
+            counted.pop("", None)
     ax_hosts = sorted(ax_total, key=lambda h: (ax_score[h], ax_total[h]), reverse=True)
     for host in ax_hosts:
         if ax_score[host] >= 1 and ax_total[host] >= 2:
@@ -718,6 +842,12 @@ def _detect(lines: list[str]) -> tuple[tuple[str, ...], str]:
     long_prompts = _detect_long(lines)
     if long_prompts:
         return long_prompts, "long"
+    secret_prompt = _detect_secret_prompt(lines, freq, forms, xr, br, asa, ax)
+    if secret_prompt[1] != "none":
+        return secret_prompt
+    if "" in ax and _has_bare_secret(lines):
+        # 裸のプロンプトが 1 回だけでも、秘密の一覧のコマンドなら採る(`# sh crypto isakmp key` だけのログの表を、--all-segments のとき送らないため)
+        return tuple(_by_count(ax[""])), "ax"
     return (), "none"
 
 
@@ -734,41 +864,119 @@ def _detect_single_prompt(
 
     一般の候補を先に見て、次に FortiGate の形(`[` で始まるホスト名を除く)、XR の形、括弧の形、ASA の形、最後に AX の形を見る。同じホスト名の候補を後ろに足す。
     XR の形・ASA の形では、設定モードなら頭の `do ` を外してから頭の語を見る(ADR-0211 決定7・ADR-0214 決定7)。
-    AX の形では、後ろの頭の `$` を外してから頭の語を見る(ADR-0207 決定2)。
+    AX の形では、後ろの頭の `$` を外してから頭の語を見る(ADR-0207 決定2)。`ax` に残っているホスト名のときだけ採る
+    (裸のプロンプトは、ファイル全体で `_bare_prompt_ok` を満たすときだけ残る。満たさなければ `_detect` が外している)。
     (プロンプトの組, 規則) を返す。XR の形で決まったときの規則は single-xr、ASA の形は single-asa、ほかは single-other、決まらなければ none。
     """
     first = next((line for line in lines if line.strip()), None)
     if first is None:
         return (), "none"
+    return _single_prompt_of(first, lambda rest, prefix: _keep_word(rest, prefix) in KEEP_EMPTY_COMMANDS, freq, forms, xr, br, asa, ax)
+
+
+# 秘密の一覧のコマンドを探す行の長さの上限(これより長い行はコマンドの行と見ない)
+_SECRET_LINE_MAX = 400
+# 秘密の一覧のコマンドがありそうな行(正規表現を何本も通す前の、軽いふるい)
+_MAYBE_SECRET = re.compile(r"s(?:h(?:ow?)?)?\s+[cs]", re.IGNORECASE)
+
+
+def _detect_secret_prompt(
+    lines: list[str],
+    freq: collections.Counter,
+    forms: dict[str, collections.Counter],
+    xr: dict[str, collections.Counter],
+    br: dict[str, collections.Counter],
+    asa: dict[str, collections.Counter],
+    ax: dict[str, collections.Counter],
+) -> tuple[tuple[str, ...], str]:
+    """ほかのどの規則でも決まらなかったログで、名前のあるプロンプトの行が秘密の一覧のコマンドなら、1 回だけでも採る。
+
+    `sw1#sh crypto isakmp key` と表だけのログを分けないと、コマンドが分からず表の本文が AI に送られるため(ADR-0202 の 2026-12-25 の追記)。
+    形は `_single_prompt_of` と同じで、ほかに長いホスト名の形を見る。最初の行でなくてもよい。
+    """
+    for line in lines:
+        found = _secret_prompt_line(line, freq, forms, xr, br, asa, ax)
+        if found is not None:
+            return found[0], found[1]
+    return (), "none"
+
+
+def _secret_prompt_line(
+    line: str,
+    freq: collections.Counter,
+    forms: dict[str, collections.Counter],
+    xr: dict[str, collections.Counter],
+    br: dict[str, collections.Counter],
+    asa: dict[str, collections.Counter],
+    ax: dict[str, collections.Counter],
+) -> tuple[tuple[str, ...], str, str] | None:
+    """行がプロンプト + 秘密の一覧のコマンド(略した形も)なら (採るプロンプトの組, 規則, コマンド)。そうでなければ None。"""
+    if len(line) > _SECRET_LINE_MAX or not _MAYBE_SECRET.search(line):
+        return None
+    command = ""
+
+    def accept(rest: str, prefix: str) -> bool:
+        nonlocal command
+        command = _strip_do(_unjoined(_strip_dollar(rest), prefix))
+        return _bare_secret(command)
+
+    prompts, rule = _single_prompt_of(line, accept, freq, forms, xr, br, asa, ax)
+    if rule != "none":
+        return prompts, rule, command
+    m = LONG_PROMPT.match(line)
+    if m and accept(m.group("rest"), m.group("prefix")):
+        return (m.group("prefix"),), "long", command
+    return None
+
+
+def _other_secret_command(line: str) -> str | None:
+    """区切りにしていないプロンプト(1 回だけ出た別の機器など)の行が秘密の一覧のコマンドなら、そのコマンド。裸のプロンプトは見ない(コメントの行と紛れる)。"""
+    m = AX_PROMPT.match(line)
+    ax = {m.group("host"): collections.Counter()} if m and m.group("host") else {}
+    found = _secret_prompt_line(line, collections.Counter(), {}, {}, {}, {}, ax) if line[:1] not in ("", " ", "#", ">") else None
+    return found[2] if found is not None else None
+
+
+def _single_prompt_of(
+    first: str,
+    accept: Callable[[str, str], bool],
+    freq: collections.Counter,
+    forms: dict[str, collections.Counter],
+    xr: dict[str, collections.Counter],
+    br: dict[str, collections.Counter],
+    asa: dict[str, collections.Counter],
+    ax: dict[str, collections.Counter],
+) -> tuple[tuple[str, ...], str]:
+    """行 first がプロンプト + accept(後ろの文, プロンプト) が真のコマンドなら、採るプロンプトの組と規則。形の順は `_detect_single_prompt`。"""
     m = CANDIDATE.match(first)
     if m and _within_limit(m.group("prefix")):
         prefix = m.group("prefix")
         host = _host(prefix)
-        if host and _host_head_ok(host) and _keep_word(m.group("rest"), prefix) in KEEP_EMPTY_COMMANDS:
+        if host and _host_head_ok(host) and accept(m.group("rest"), prefix):
             adopted = [prefix, *(q for q in freq if q != prefix and _host(q) == host)]
             adopted += [q for q in _ax_bang_forms(ax, host) if q not in adopted]
             return tuple(adopted), "single-other"
     m = _fortigate_match(first)
-    if m and _keep_word(m.group("rest"), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
+    if m and accept(m.group("rest"), m.group("prefix")):
         host = m.group("host")
         prefix = m.group("prefix")
         return (prefix, *(q for q in _by_count(forms.get(host, collections.Counter())) if q != prefix)), "single-other"
     m = _xr_match(first)
-    if m and _keep_word(_xr_command(m), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
+    if m and accept(_xr_command(m), m.group("prefix")):
         prefix = m.group("prefix")
         return (prefix, *(q for q in _by_count(xr.get(m.group("host"), collections.Counter())) if q != prefix)), "single-xr"
     m = BRACKET_PROMPT.match(first)
-    if m and _keep_word(m.group("rest"), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
+    if m and accept(m.group("rest"), m.group("prefix")):
         prefix = m.group("prefix")
         return (prefix, *(q for q in _by_count(br.get(m.group("host"), collections.Counter())) if q != prefix)), "single-other"
     m = ASA_PROMPT.match(first)
-    if m and _keep_word(_asa_command(m), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
+    if m and accept(_asa_command(m), m.group("prefix")):
         prefix = m.group("prefix")
         return (prefix, *(q for q in _by_count(asa.get(m.group("host"), collections.Counter())) if q != prefix)), "single-asa"
     m = AX_PROMPT.match(first)
-    if m and _host_head_ok(m.group("host")) and _keep_word(_strip_dollar(m.group("rest")), m.group("prefix")) in KEEP_EMPTY_COMMANDS:
+    if m and m.group("host") in ax and accept(_strip_dollar(m.group("rest")), m.group("prefix")):
         prefix = m.group("prefix")
-        return (prefix, *(q for q in _by_count(ax.get(m.group("host"), collections.Counter())) if q != prefix)), "single-other"
+        return (prefix, *(q for q in _by_count(ax[m.group("host")]) if q != prefix)), "single-other"
     return (), "none"
 
 
@@ -889,6 +1097,11 @@ def _tab_remnant(command: str, next_command: str) -> bool:
 
 def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResult:
     """端末ログを区間に切り分ける。prompt を渡すと自己校正をせずそれを使う(1つでも複数でもよい)。"""
+    return split_log_silent(text, prompt)[0]
+
+
+def split_log_silent(text: str, prompt: str | Sequence[str] | None = None) -> tuple[SplitResult, tuple[str, ...]]:
+    """(`split_log` の結果, 出力が無いので区間にしなかったコマンドの並び) を返す。Tab で補った跡は並びに入れない。"""
     text, marks = _strip_pager(text)
     lines = _clean_lines(text)
     prompts: tuple[str, ...] = ((prompt,) if prompt else ()) if isinstance(prompt, str) else tuple(p for p in (prompt or ()) if p)
@@ -902,7 +1115,7 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
     if not prompts:
         # 特定できなければ切り分けない。1ファイル=1区間(現在の動作への縮退)
         pre, body = _finish(lines)
-        return SplitResult((), "none", (Segment(1, None, pre, body, len(body)),), marks)
+        return SplitResult((), "none", (Segment(1, None, pre, body, len(body)),), marks), ()
     # 複数が一致するときは最長のものでコマンドとの境目を決める
     by_length = sorted(prompts, key=len, reverse=True)
     # 設定モードのプロンプト(sw1(config)#)で区切るための、使うプロンプトのホスト名(ADR-0201 決定3)。
@@ -965,8 +1178,17 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
         sections.append((name, body, started, dropped))
 
     def body_line(line: str) -> None:
-        """本文の行を足す。待っているログインの行があれば、この行(空でないとき)で区切りか本文かを決める(LOGIN の説明)。"""
-        nonlocal buf, pending_login, pending_password
+        """本文の行を足す。待っているログインの行があれば、この行(空でないとき)で区切りか本文かを決める(LOGIN の説明)。
+
+        採っていないプロンプトの行でも、秘密の一覧のコマンドなら区切る(前のコマンドの本文に混ざると、表が AI に送られるため。
+        ADR-0202 の 2026-12-25 の追記)。
+        """
+        nonlocal buf, pending_login, pending_password, cmd, pline
+        secret = _other_secret_command(line)
+        if secret is not None:
+            flush()
+            cmd, pline = secret, line
+            return
         if pending_login is not None and line.strip():
             if _looks_like_prompt(line):
                 # 別の機器のプロンプトの形: 今までどおり、ログインの行で区間を閉じ、後ろの行は新しい区間に入れる。
@@ -1025,7 +1247,7 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             flush()
             pline = line
             c = _strip_dollar(_display_command(line[len(hit) :]))
-            if hit in do_mode_prompts:
+            if hit in do_mode_prompts or _bare_secret(_strip_do(c)):
                 c = _strip_do(c)
             dropped, c = strip_quiet_commands(c, prompts)
             if c:
@@ -1065,6 +1287,7 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             following = sections[i][0]
 
     segments: list[Segment] = []
+    silent: list[str] = []
     for index, (name, body, started, dropped) in enumerate(sections):
         pre, rest = _finish(body)
         if any(line.strip() for line in rest):
@@ -1076,4 +1299,6 @@ def split_log(text: str, prompt: str | Sequence[str] | None = None) -> SplitResu
             if following_command is not None and _tab_remnant(name, following_command):
                 continue
             segments.append(Segment(len(segments) + 1, name, pre, (), 0, started, dropped))
-    return SplitResult(prompts, source, tuple(segments), marks)
+        elif name:
+            silent.append(name)
+    return SplitResult(prompts, source, tuple(segments), marks), tuple(silent)

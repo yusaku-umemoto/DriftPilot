@@ -148,6 +148,22 @@ WHOLE_RULES_EN = "\n".join(
 )
 WHOLE_RULES = i18n.choose(WHOLE_RULES_JA, WHOLE_RULES_EN)
 WHOLE_VERSION_SUFFIX = "-whole"
+# 機器が 2 台以上のログのときだけ、WHOLE_RULES の後ろに足す決まり(ADR-0295 決定5。REQ-444)。1 台以下のときの文は変えない。
+# 区切りの行の形は payload.whole_header(機器の名前つき)と同じ並び。版は WHOLE_VERSION_SUFFIX の後ろに WHOLE_DEVICES_VERSION_SUFFIX を付けて区別する
+WHOLE_DEVICE_SEPARATOR_QUOTE_JA = "--- 機器: … / コマンド: … ---"
+WHOLE_DEVICE_SEPARATOR_QUOTE_EN = "--- Device: … / Command: … ---"
+WHOLE_DEVICES_RULES_JA = "\n".join(
+    (
+        f"- 複数の機器のログです。「{WHOLE_DEVICE_SEPARATOR_QUOTE_JA}」の機器ごとに分けて書く。機器の間で食い違う変更があれば書く。",
+    )
+)
+WHOLE_DEVICES_RULES_EN = "\n".join(
+    (
+        f'- This log has several devices. Write separately for each device in the separator lines "{WHOLE_DEVICE_SEPARATOR_QUOTE_EN}". If a change differs between devices, write that.',
+    )
+)
+WHOLE_DEVICES_RULES = i18n.choose(WHOLE_DEVICES_RULES_JA, WHOLE_DEVICES_RULES_EN)
+WHOLE_DEVICES_VERSION_SUFFIX = "-devices"
 
 
 def diff_format_text(sources: "Sequence[LlmSource]") -> str:
@@ -155,9 +171,13 @@ def diff_format_text(sources: "Sequence[LlmSource]") -> str:
     return " ".join(_SOURCE_LABEL[source] for source in sources)
 
 
-def with_whole_rules(prompt: str) -> str:
-    """指示文の後ろに、空行1つを挟んで WHOLE_RULES を足した文(ADR-0152 決定5)。"""
-    return prompt + "\n\n" + WHOLE_RULES
+def with_whole_rules(prompt: str, devices: bool = False) -> str:
+    """指示文の後ろに、空行1つを挟んで WHOLE_RULES を足した文(ADR-0152 決定5)。
+
+    devices が真(区切りの行に機器の名前がある)のときだけ、その後ろに WHOLE_DEVICES_RULES を足す(ADR-0295 決定5)。
+    """
+    rules = WHOLE_RULES + "\n" + WHOLE_DEVICES_RULES if devices else WHOLE_RULES
+    return prompt + "\n\n" + rules
 
 
 def with_look_rules(prompt: str) -> str:
@@ -469,6 +489,42 @@ def with_question(prompt: str, text: str | None, target_name: str) -> str:
     target_name は判定を通した後の名前。
     """
     return with_question_span(prompt, text, target_name)[0]
+
+
+# ほかのタブの比較を足す節(REQ-449 / ADR-0294 決定6・7)。自分の差分と全文の後ろ、添付・前提・質問の前に置く。
+# 中は今の形(区切りの行と差分、続けて全文の節)。決まりの 1 行は、会話で初めて足したときだけ節の後ろに足す
+OTHER_HEADER_JA = "=== 別の比較: {name} ==="
+OTHER_HEADER_EN = "=== Another comparison: {name} ==="
+OTHER_FOOTER_JA = "=== 別の比較ここまで ==="
+OTHER_FOOTER_EN = "=== End of another comparison ==="
+OTHER_RULE_JA = "別の比較は別の機器のことがあります。関係が無ければ、無理に結び付けないでください。どの比較の話かを名前で書いてください。"
+OTHER_RULE_EN = (
+    "Another comparison may be about a different device. If it is unrelated, do not force a connection. "
+    "Say which comparison you are talking about by its name."
+)
+OTHER_HEADER = i18n.choose(OTHER_HEADER_JA, OTHER_HEADER_EN)
+OTHER_FOOTER = i18n.choose(OTHER_FOOTER_JA, OTHER_FOOTER_EN)
+OTHER_RULE = i18n.choose(OTHER_RULE_JA, OTHER_RULE_EN)
+_OTHER_UNSENT = i18n.choose("（送れなかった行 {count} 行）", "({count} lines could not be sent)")
+_OTHER_OMITTED = i18n.choose("（上限で省いた差分 {count} 件）", "({count} differences were omitted because of the limit)")
+OTHERS_VERSION_SUFFIX = "-others"
+
+
+def other_notes(unsent: int, omitted: int) -> str | None:
+    """別の比較の節の、送れなかった行と 1 組の上限で省いた差分の数の 1 行。どちらも 0 なら None。"""
+    parts = []
+    if unsent:
+        parts.append(_OTHER_UNSENT.format(count=unsent))
+    if omitted:
+        parts.append(_OTHER_OMITTED.format(count=omitted))
+    return " ".join(parts) if parts else None
+
+
+def with_other_block(prompt: str, block: str) -> tuple[str, tuple[int, int]]:
+    """指示文の後ろに、空行 1 つを挟んで別の比較の節を足した文と、足した節の位置(始まり, 終わり)。"""
+    separator = "\n" if prompt.endswith("\n") else "\n\n"
+    start = len(prompt) + len(separator)
+    return prompt + separator + block, (start, start + len(block))
 
 
 # 変更後の全文の節(ADR-0158 決定4)。指示文(ひな形)の後ろに、空行1つを挟んで足す。ひな形と PROMPT_VERSION は変えない

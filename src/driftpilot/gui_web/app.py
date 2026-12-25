@@ -1,6 +1,7 @@
 """pywebview の窓を開く(ADR-0074 / REQ-103 §3・REQ-104 §3・REQ-105 §2・REQ-106 §2)。
 
-既定は比較の画面(static/compare.html)。そこから設定の窓と一括比較の窓を開く(gui_web/session.py の WebSession)。
+既定は比較の画面(static/compare_tabs.html。タブの行と枠だけを持ち、枠の中が static/compare.html。ADR-0294 / REQ-447)。
+そこから設定の窓と一括比較の窓を開く(gui_web/session.py の WebSession)。
 設定の画面だけ(static/settings.html)、一括比較の画面だけ(static/batch.html)と、見本のページ(static/sample.html)も単独で開ける。
 
 - 表示部品は pywebview の既定(Windows は WebView2、Mac は WKWebView)。start に gui= を渡さない
@@ -61,6 +62,7 @@ from driftpilot.gui_web import bundled_files
 from driftpilot.gui_web import theme as theme_module
 from driftpilot.gui_web.bridge import Api, create_window_with_public_api
 from driftpilot.gui_web.compare_api import CompareApi
+from driftpilot.gui_web.compare_tabs_api import CompareTabsApi
 from driftpilot.gui_web.session import WebSession
 from driftpilot.gui_web.settings_api import SettingsApi
 from driftpilot.gui_web.theme import themed_url, themed_window
@@ -81,7 +83,8 @@ PAGE = "static/sample.html"
 # 比較の画面(REQ-105)。窓の題・大きさ・最小の大きさは wx の比較画面と同じ
 COMPARE_SIZE = (1180, 860)
 COMPARE_MIN_SIZE = (800, 600)
-COMPARE_PAGE = "static/compare.html"
+# 比較の窓のページはタブの行と枠だけ。枠の中が static/compare.html(ADR-0294 決定12 / REQ-447)
+COMPARE_PAGE = "static/compare_tabs.html"
 # 設定の画面(REQ-104)。窓の題は wx の設定画面と同じ SETTINGS_TITLE
 SETTINGS_SIZE = (960, 760)
 SETTINGS_PAGE = "static/settings.html"
@@ -394,7 +397,8 @@ def run(
             )
             # 音声入力(ADR-0233)。比較の画面のときだけ持つ。子の起動・止めるのは hub(窓を閉じる処理は待たせない)
             voice = VoiceHub()
-            compare = CompareApi(session, voice=voice)
+            # 比較の窓の js_api はタブの入口(ADR-0294 / REQ-447)。タブごとの CompareApi は入口が作る
+            compare = CompareTabsApi(session, voice=voice, make_api=CompareApi)
             window = create_window(
                 COMPARE_TITLE,
                 url=themed_url(page_url(COMPARE_PAGE), theme),

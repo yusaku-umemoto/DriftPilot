@@ -203,6 +203,17 @@ Main fields (`schema_version` `"1"`):
 | `notices[]` | Notes such as `unknown_both` (cannot tell normal / with-defaults) |
 | `llm` | The AI result. `status` is `skipped` when AI analysis was not used. |
 
+With `--all-segments`, the output has `status`, `results[]` (one per pair, with the same fields as above), `unpaired[]` (parts without a partner) and, when there are any, `error_output[]`. The top level also has `schema_version`. `single_log` (`true`) is added only when the pairs were made inside one log: both inputs have the same content and a command appears two or more times (on the same device, for a log with several devices).
+
+For logs with two or more devices, these keys are added. A log of one device (or none) does not have them.
+
+| Field | Meaning |
+|---|---|
+| `segmentation.before` / `.after` → `segments[].device` | Device name of the part (only on a side with two or more devices). `candidates[]` has it too |
+| `results[].devices` | `{before, after}` — device names of the pair (`--all-segments`). `null` when a side has no name |
+| `unpaired[].device`, `error_output[].device` | Device name of the part, or `null` |
+| `job.devices` | `{before, after}`, on the lines written by `--all-segments --save` and `batch` |
+
 Example with `jq` — list only the structured changes:
 
 ```bash
@@ -289,10 +300,10 @@ driftpilot compare logs/before.log logs/after.log --before-segment 3 --after-seg
 driftpilot compare logs/before.log logs/after.log --before-command "running-config" --after-command "running-config"
 ```
 
-Or compare every command at once. Parts are paired by command; configuration commands (such as `show running-config`) are compared as configs and the others as show output. With a platform name in `--platform` (for example `cisco_ios`), show output that can be read is compared as a table; without it, line by line:
+Or compare every command at once. Parts are paired by command; configuration commands (such as `show running-config`) are compared as configs and the others as show output. With a platform name in `--platform` (for example `cisco_ios`) and `--kind auto`, show output that can be read is compared as a table; without it, line by line:
 
 ```bash
-driftpilot compare logs/before.log logs/after.log --all-segments --platform cisco_ios
+driftpilot compare logs/before.log logs/after.log --all-segments --platform cisco_ios --kind auto
 ```
 
 ```text
@@ -315,7 +326,11 @@ driftpilot compare logs/before.log logs/after.log --all-segments --platform cisc
 - Parts that are error output from a mistyped command (`% Invalid input detected`, Si-R `<ERROR> … : Unknown command` and so on) are not paired or compared; they are listed under `=== Error output (not compared) ===`.
 - `--all-segments` cannot be combined with `--before-segment`, `--after-segment`, `--before-command`, `--after-command` or `--show-command`.
 - If the prompt is not found, pass it with `--prompt 'edge-rtr-01#'`.
-- A log that contains several devices can be split into one file per device in the app (**Split by device and open in Batch compare…**); the command line compares one device per log.
+- A log with two or more devices is split by device first, then by command (not when you pass `--prompt`). The list shows `device / command`, and commands are paired only between devices with the same name. A command on a device that is in one log only has no partner.
+- Without `--all-segments`, `--before-command` / `--after-command` that match commands on more than one device leave the choice open: the command stops with exit code **3**. Choose by number with `--before-segment` / `--after-segment`.
+- When either log has two or more devices, commands that printed no output (such as settings typed at the terminal) are collected per device into one part named `(commands with no output)`, so that a change in them is not missed. `exit`, `end`, `terminal length` and similar commands are left out, unless the device has nothing else to compare.
+- You see the lines of that part on screen and in the output of the command line, but its body is not sent to the AI (only the count of lines that were not sent is reported).
+- To get one file per device, use **Split by device and open in Batch compare…** in the app.
 
 ## Compare show output as a table
 

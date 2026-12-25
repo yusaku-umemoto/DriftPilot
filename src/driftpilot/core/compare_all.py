@@ -48,20 +48,26 @@ from driftpilot.core.types import (
     SideName,
     SideSelection,
 )
-from driftpilot.llm_analyzer import LlmAnalysis, LlmRequest, WholeSection
+from driftpilot.llm_analyzer import DeviceCommand, LlmAnalysis, LlmRequest, WholeSection
 from driftpilot.llm_analyzer.follow_up import same_sent_whole_body
 from driftpilot.llm_analyzer.payload import LlmInputs
 from driftpilot.segmentation import (
+    CompareSplit,
     Segment,
     SegmentPair,
     SplitResult,
+    align_sides,
     command_key,
     has_repeats,
+    has_repeats_by_device,
     is_error_output,
+    pair_by_device,
     pair_segments,
     pair_within,
-    split_log,
+    pair_within_by_device,
+    split_devices,
 )
+from driftpilot.segmentation.pairing import segment_device
 
 _TEXTS_JA = {"unexpected": "予期しないエラーで比較できませんでした: {error_type}: {error}"}
 _TEXTS_EN = {"unexpected": "The comparison failed with an unexpected error: {error_type}: {error}"}
@@ -104,6 +110,9 @@ class PairResult:
     index: int
     # 比較の窓で手で組にした組か(REQ-269。自動の組は偽。保存の job.paired_by_hand に出る)
     manual: bool = False
+    # 両側の機器の名前(複数の機器のログのときだけ入る。手で組にして違う機器を選べば両方が違う。ADR-0295。REQ-444)。無ければ None
+    before_device: str | None = None
+    after_device: str | None = None
 
     @property
     def job(self) -> PairJob:
@@ -117,6 +126,8 @@ class Unpaired:
 
     side: SideName
     segment: Segment
+    # 区間の機器の名前(複数の機器のログのときだけ入る。名前が求まらない側は None。ADR-0295。REQ-444)
+    device: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +154,19 @@ class MultiCompareOutcome:
     # 比べる対象から外した組と区間(外した順。REQ-367)。画面だけの値で、CLI の JSON・保存・報告書には入れない。
     # 新しく比べた結果では空(外したものは消えて、全部の区間が対象に戻る)
     excluded: tuple[PairResult | Unpaired, ...] = ()
+
+    @property
+    def has_devices(self) -> bool:
+        """機器の名前を持つ組・区間があるか(複数の機器のログ。ADR-0295。CLI の出力・保存・AI に送る文に機器の名前を付けるかの判定)。"""
+        return any(
+            (e.before_device, e.after_device) != (None, None) if isinstance(e, PairResult) else e.device is not None
+            for e in (*self.pairs, *self.unpaired, *self.error_outputs, *self.excluded)
+        )
+
+
+def pair_devices(pair: PairResult) -> tuple[str | None, str | None]:
+    """組の機器の名前(変更前, 変更後)。"""
+    return pair.before_device, pair.after_device
 
 
 def is_config_command(key: str) -> bool:
@@ -177,14 +201,61 @@ def pair_request(request: CompareRequest, pair: SegmentPair) -> CompareRequest:
     return dataclasses.replace(numbered, kind="show", platform=request.platform, show_command=show_command)
 
 
-def wants_all(request: CompareRequest) -> bool:
+Splits = Mapping[SideName, CompareSplit]
+
+
+def compare_splits(request: CompareRequest) -> dict[SideName, CompareSplit]:
+    """両側の文を、比べるための区切り(複数の機器なら機器ごとに分ける。ADR-0295 決定1)で切り分ける。機器を見つけるのは 1 つの文につき 1 回。
+
+    wants_all・compare_all などに splits として渡すと、同じ文を切り分け直さない(ADR-0258。値は呼び出しの中の変数にだけ持つ)。
+    """
+    before, after = align_sides(*(split_devices(getattr(request, side).text, prompt=request.prompt) for side in SIDES))
+    return {"before": before, "after": after}
+
+
+@dataclass(frozen=True)
+class _Names:
+    """切り分けから決まる、区間の機器の名前の付け方(ADR-0295 決定3)。
+
+    use は、どちらかの側が 2 台以上か(真のときだけ機器の名前で組にし、名前を付ける。偽なら今のまま)。
+    own は、側が 1 台のログのときのその名前(求まらなければ None)。
+    """
+
+    use: bool
+    own: Mapping[SideName, str | None]
+
+    def device(self, side: SideName, segment: Segment) -> str | None:
+        return segment_device(segment, self.own[side]) if self.use else None
+
+    def unpaired(self, side: SideName, segment: Segment) -> Unpaired:
+        return Unpaired(side, segment, self.device(side, segment))
+
+    def pair_result(self, command: str | None, before: Segment, after: Segment, request: CompareRequest,
+                    outcome: CompareOutcome, index: int, manual: bool = False) -> "PairResult":
+        return PairResult(
+            command, before.number, after.number, request, outcome, index, manual,
+            self.device("before", before), self.device("after", after),
+        )
+
+
+def _names_of(splits: Splits) -> _Names:
+    own: dict[SideName, str | None] = {
+        side: (splits[side].devices[0] if len(splits[side].devices) == 1 else None) for side in SIDES
+    }
+    return _Names(any(splits[side].multi for side in SIDES), own)
+
+
+def wants_all(request: CompareRequest, splits: Splits | None = None) -> bool:
     """比較の画面がまとめて比べる場面か(REQ-122 §2)。区間の選択が両側とも無く、どちらかの入力が2区間以上に分かれるとき
     (今の run_compare が「区間を選んでください」で止まる場面)。
+
+    splits は compare_splits の結果(渡すと切り分け直さない。要求と同じ文・同じプロンプトから作った値だけを渡す)。
     """
     for selection in (request.before_selection, request.after_selection):
         if selection.command is not None or selection.number is not None:
             return False
-    return any(len(split_log(side.text, prompt=request.prompt).segments) >= 2 for side in (request.before, request.after))
+    splits = splits if splits is not None else compare_splits(request)
+    return any(len(splits[side].split.segments) >= 2 for side in SIDES)
 
 
 def compare_all(
@@ -195,6 +266,7 @@ def compare_all(
     llm: LlmRequest | None = None,
     approved: Mapping[str, str] | None = None,
     on_pair: Callable[[int, int, str | None], None] | None = None,
+    splits: Splits | None = None,
 ) -> MultiCompareOutcome:
     """全部の組を比べる。should_cancel は組の境目で見て、真なら CompareCancelled("pair") を送出する。
 
@@ -203,30 +275,45 @@ def compare_all(
     approved は送る段で使う「組の番号の文字列 → 確認で承認した送信内容」(run_batch と同じ)。
     on_pair(何組目か, 比べる組の数, コマンドの文)は各組を比べる前に1回呼ぶ(REQ-264 §3。数は両側がそろった組。
     コマンド不明は None)。どれも省けば今と同じ動き。
+
+    splits は compare_splits の結果(wants_all で作った値をそのまま渡すと、同じ文を切り分け直さない)。省けば自分で作る。
+    どちらかの側が 2 台以上のログのときは、組を同じ名前の機器の中で作り、組・相手なし・エラーの出力に機器の名前を付ける(ADR-0295 決定3)。
     """
     from driftpilot.core.compare import prepare_sides
     # 両側の切り分けと入力の案内は 1 回だけ作り、組ごとの run_compare に渡す(ADR-0258。この呼び出しの中の変数にだけ持つ)
-    splits = _splits(request)
-    prepared = prepare_sides(request, splits)
-    all_before = splits["before"].segments
-    all_after = splits["after"].segments
+    if splits is None:
+        splits = compare_splits(request)
+    names = _names_of(splits)
+    sides = {side: splits[side].split for side in SIDES}
+    prepared = prepare_sides(request, sides)
+    all_before = sides["before"].segments
+    all_after = sides["after"].segments
     # エラーの出力の区間は組にする前に外す(ADR-0195 決定1)
     before = tuple(s for s in all_before if not is_error_output(s))
     after = tuple(s for s in all_after if not is_error_output(s))
     results: list[PairResult] = []
     unpaired: list[Unpaired] = []
     llm_per_pair = _LlmPerJob(llm, approved)
-    # 両側の本文が同じで、同じコマンドが2回以上あれば、1つのログの中で組にする(ADR-0152 決定2。パスは見ない)
-    single_log = request.before.text == request.after.text and has_repeats(before)
-    pairs = pair_within(before) if single_log else pair_segments(before, after)
-    error_outputs = tuple(Unpaired("before", s) for s in all_before if is_error_output(s))
+    # 両側の本文が同じで、同じコマンドが2回以上あれば、1つのログの中で組にする(ADR-0152 決定2。パスは見ない)。
+    # 複数の機器のログは、同じ機器の中で 2 回以上あるコマンドだけを見る(ADR-0295 決定3)
+    if names.use:
+        single_log = request.before.text == request.after.text and has_repeats_by_device(before, names.own["before"])
+        pairs = (
+            pair_within_by_device(before, names.own["before"])
+            if single_log
+            else pair_by_device(before, after, names.own["before"], names.own["after"])
+        )
+    else:
+        single_log = request.before.text == request.after.text and has_repeats(before)
+        pairs = pair_within(before) if single_log else pair_segments(before, after)
+    error_outputs = tuple(names.unpaired("before", s) for s in all_before if is_error_output(s))
     if not single_log:
-        error_outputs += tuple(Unpaired("after", s) for s in all_after if is_error_output(s))
+        error_outputs += tuple(names.unpaired("after", s) for s in all_after if is_error_output(s))
     total = sum(1 for pair in pairs if pair.before is not None and pair.after is not None)
     for pair in pairs:
         if pair.before is None or pair.after is None:
             side: SideName = "before" if pair.after is None else "after"
-            unpaired.append(Unpaired(side, pair.before if pair.before is not None else pair.after))
+            unpaired.append(names.unpaired(side, pair.before if pair.before is not None else pair.after))
             continue
         if should_cancel is not None and should_cancel():
             raise CompareCancelled("pair")
@@ -236,26 +323,16 @@ def compare_all(
         pair_req = pair_request(request, pair)
         outcome = _run_one(pair_req, llm_per_pair.request(str(index)), on_progress, prepared=prepared)
         llm_per_pair.record(outcome.llm)
-        results.append(PairResult(pair.before.command, pair.before.number, pair.after.number, pair_req, outcome, index))
+        results.append(names.pair_result(pair.before.command, pair.before, pair.after, pair_req, outcome, index))
     if single_log:
         # 1回だけのコマンドとコマンド不明の区間は比べていないので、全体の状態に数えない(terminal length 0 などで差分ありにしない)
         return MultiCompareOutcome(overall_status(results, []), results, unpaired, single_log=True, error_outputs=error_outputs)
     return MultiCompareOutcome(overall_status(results, unpaired), results, unpaired, error_outputs=error_outputs)
 
 
-def _splits(request: CompareRequest) -> dict[SideName, SplitResult]:
-    """両側の文を、要求のプロンプトで切り分ける(compare_all と同じ切り分け)。"""
-    return {side: split_log(getattr(request, side).text, prompt=request.prompt) for side in SIDES}
-
-
-def _numbered_from(splits: Mapping[SideName, SplitResult]) -> tuple[dict[int, Segment], dict[int, Segment]]:
+def _numbered_from(splits: Splits) -> tuple[dict[int, Segment], dict[int, Segment]]:
     """切り分けの結果から、両側の区間を番号から引ける形にする(エラーの出力の区間も含む)。"""
-    return {s.number: s for s in splits["before"].segments}, {s.number: s for s in splits["after"].segments}
-
-
-def _numbered(request: CompareRequest) -> tuple[dict[int, Segment], dict[int, Segment]]:
-    """両側の区間を、compare_all と同じ切り分けで番号から引ける形にする(エラーの出力の区間も含む)。"""
-    return _numbered_from(_splits(request))
+    return {s.number: s for s in splits["before"].split.segments}, {s.number: s for s in splits["after"].split.segments}
 
 
 def _regroup(
@@ -309,7 +386,9 @@ class PartnerCandidate:
 
 def partner_candidates(request: CompareRequest, outcome: MultiCompareOutcome, side: SideName) -> list[PartnerCandidate]:
     """side の側の区間のすべてを、番号の順に候補として返す(相手なし・エラーの出力・組になっている区間のすべて)。"""
-    befores, afters = _numbered(request)
+    splits = compare_splits(request)
+    names = _names_of(splits)
+    befores, afters = _numbered_from(splits)
     segments = befores if side == "before" else afters
     other = afters if side == "before" else befores
     unpaired = {u.segment.number for u in outcome.unpaired if u.side == side}
@@ -322,7 +401,7 @@ def partner_candidates(request: CompareRequest, outcome: MultiCompareOutcome, si
             pair = paired[number]
             left_side: SideName = "after" if side == "before" else "before"
             left = other[pair.after_number if side == "before" else pair.before_number]
-            candidates.append(PartnerCandidate(segment, "paired", Unpaired(left_side, left), is_error_output(left)))
+            candidates.append(PartnerCandidate(segment, "paired", names.unpaired(left_side, left), is_error_output(left)))
         elif number in errors:
             candidates.append(PartnerCandidate(segment, "error"))
         elif number in unpaired:
@@ -350,7 +429,8 @@ def pair_by_hand(
     from driftpilot.core.compare import prepare_sides
     if outcome.single_log:
         raise ValueError("single_log")
-    splits = _splits(request)
+    splits = compare_splits(request)
+    names = _names_of(splits)
     befores, afters = _numbered_from(splits)
     if before_number not in befores or after_number not in afters:
         raise ValueError("no such segment")
@@ -361,9 +441,9 @@ def pair_by_hand(
         if pair.before_number == before_number or pair.after_number == after_number:
             # 解ける組。選んだ区間でないほうの区間は、相手なしかエラーの出力に戻す
             if pair.before_number != before_number:
-                loose.append(Unpaired("before", befores[pair.before_number]))
+                loose.append(names.unpaired("before", befores[pair.before_number]))
             if pair.after_number != after_number:
-                loose.append(Unpaired("after", afters[pair.after_number]))
+                loose.append(names.unpaired("after", afters[pair.after_number]))
         else:
             kept.append(pair)
     loose += [
@@ -378,8 +458,8 @@ def pair_by_hand(
         raise CompareCancelled("pair")
     key = None if before.command is None else command_key(before.command)
     pair_req = pair_request(request, SegmentPair(key, before, after))
-    result = _run_one(pair_req, None, on_progress, prepared=prepare_sides(request, splits))
-    kept.append(PairResult(before.command, before_number, after_number, pair_req, result, 0, manual=True))
+    result = _run_one(pair_req, None, on_progress, prepared=prepare_sides(request, {side: splits[side].split for side in SIDES}))
+    kept.append(names.pair_result(before.command, before, after, pair_req, result, 0, manual=True))
     return _regroup(outcome, kept, loose)
 
 
@@ -392,12 +472,14 @@ def unpair(request: CompareRequest, outcome: MultiCompareOutcome, position: int)
         raise ValueError("single_log")
     if not 0 <= position < len(outcome.pairs):
         raise ValueError("no such pair")
-    befores, afters = _numbered(request)
+    splits = compare_splits(request)
+    names = _names_of(splits)
+    befores, afters = _numbered_from(splits)
     target = outcome.pairs[position]
     kept = [p for k, p in enumerate(outcome.pairs) if k != position]
     loose = [
-        Unpaired("before", befores[target.before_number]),
-        Unpaired("after", afters[target.after_number]),
+        names.unpaired("before", befores[target.before_number]),
+        names.unpaired("after", afters[target.after_number]),
         *_loose_segments(outcome),
     ]
     return _regroup(outcome, kept, loose)
@@ -496,15 +578,16 @@ def restore_excluded(
         else:
             unpaired = sorted([*unpaired, target], key=lambda u: (u.side != "before", u.segment.number))
         return _assemble(outcome, pairs, unpaired, error_outputs, excluded)
-    splits = _splits(request)
+    splits = compare_splits(request)
+    names = _names_of(splits)
     befores, afters = _numbered_from(splits)
     before, after = befores[target.before_number], afters[target.after_number]
     if should_cancel is not None and should_cancel():
         raise CompareCancelled("pair")
     key = None if before.command is None else command_key(before.command)
     pair_req = pair_request(request, SegmentPair(key, before, after))
-    result = _run_one(pair_req, None, on_progress, prepared=prepare_sides(request, splits))
-    restored = PairResult(before.command, target.before_number, target.after_number, pair_req, result, 0, manual=target.manual)
+    result = _run_one(pair_req, None, on_progress, prepared=prepare_sides(request, {side: splits[side].split for side in SIDES}))
+    restored = names.pair_result(before.command, before, after, pair_req, result, 0, manual=target.manual)
     at = next((n for n, p in enumerate(pairs) if p.before_number > restored.before_number), len(pairs))
     pairs.insert(at, restored)
     return _assemble(outcome, pairs, unpaired, error_outputs, excluded)
@@ -558,7 +641,7 @@ def whole_candidates(outcome: MultiCompareOutcome) -> list[int]:
 
 def whole_sections(
     outcome: MultiCompareOutcome, chosen: Collection[int] | None = None
-) -> tuple[list[int], list[WholeSection], list[str | None]]:
+) -> tuple[list[int], list[WholeSection], list[str | DeviceCommand | None]]:
     """全部の組をまとめて送るときの組(ADR-0152 決定3・決定9)。返すのは (組の pairs の位置, 組, 差分の無かった組のコマンド)。
 
     行は core の _llm_analysis が analyze に渡すのと同じ(llm_inputs。区間の本文は outcome.segmentation の selected.text)。
@@ -567,15 +650,17 @@ def whole_sections(
     """
     positions: list[int] = []
     sections: list[WholeSection] = []
-    unchanged: list[str | None] = []
+    unchanged: list[str | DeviceCommand | None] = []
+    with_devices = outcome.has_devices
     for position, pair in enumerate(outcome.pairs):
         if chosen is not None and position not in chosen:
             continue
         inputs = _whole_input(pair)
         if inputs is None:
             continue
+        devices = pair_devices(pair) if with_devices else None
         if pair.outcome.status == "no_difference":
-            unchanged.append(pair.command)
+            unchanged.append(pair.command if devices is None else DeviceCommand(pair.command, devices))
         kind = pair.outcome.kind if pair.outcome.kind in ("config", "show") else None
         positions.append(position)
         sections.append(
@@ -591,6 +676,7 @@ def whole_sections(
                 after_source=inputs.after_source,
                 show_command=inputs.show_command,
                 platform=inputs.platform,
+                devices=devices,
             )
         )
     return positions, sections, unchanged

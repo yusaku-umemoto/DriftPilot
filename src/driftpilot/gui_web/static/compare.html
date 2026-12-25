@@ -225,10 +225,12 @@
 
     <!-- 設定の窓で保存した設定を受けたとき・「いつも効く設定に足す」で足したときの帯（REQ-361 §3・§5b）。変更の欄（#settings-panel）が
          閉じていても見えるよう、欄の外に置く。文は Python が返し textContent で描く。ボタンは、この窓だけの設定を直接書いていて
-         入れ替えなかったときだけ（押すと「いつも効く設定に戻す」と同じ） -->
+         入れ替えなかったときだけ（押すと「いつも効く設定に戻す」と同じ）。「比べ直す」は、前に出ていない間に保存されたタブだけ
+         （ADR-0294 の 2026-12-25 の追記） -->
     <div class="pilot-band pilot-band--info" id="raw-follow" role="status" hidden>
       <span class="pilot-lines pilot-grow" id="raw-follow-text"></span>
       <button type="button" class="pilot-button pilot-button--secondary" id="raw-follow-load" data-text="raw_follow.load" hidden></button>
+      <button type="button" class="pilot-button pilot-button--secondary" id="raw-follow-recompare" data-text="raw_follow.recompare" hidden></button>
     </div>
     <!-- 起動したときに見つけた新しい版の知らせ（REQ-252 §5 / ADR-0188 決定2）。文は Python が返す。
          「更新…」で設定の窓を「更新」のタブで開き、「閉じる」でその起動の間は出さない -->
@@ -666,6 +668,8 @@
         <div class="pilot-bubble pilot-bubble--me" id="first-request" data-label="compare.ai.first_request" hidden>
           <p class="pilot-lines" id="first-request-text"></p>
         </div>
+        <!-- 最初の送信で足したほかのタブの比較の吹き出し（REQ-449）。js/ai_view.js が Python の文を textContent で入れる -->
+        <div class="pilot-chat-turns" id="first-added" hidden></div>
         <!-- 最初の答え（左の吹き出し。REQ-204）。読むだけで、文字は選んでコピーできる。Python が読み取ったブロックを js/answer_view.js が
              textContent だけで描く。コピーのアイコンは答えがあるときだけ出す -->
         <!-- 答えの吹き出しの上の顔と名前（ADR-0181 決定1）。キャラクターがオンで吹き出しが出ているときだけ js/ai_view.js が hidden を外す。
@@ -711,6 +715,15 @@
           <span class="pilot-ai-mark pilot-ai-mark--warning" id="ai-mark-unmasked" data-text="compare.ai.mark.unmasked" hidden></span>
         </div>
         <ul class="pilot-ai-target-lines pilot-mono" id="ai-target-lines" hidden></ul>
+        <!-- 「ほかのタブも送る ▾」（REQ-449 / ADR-0294 決定4）。ほかに比べ終わったタブがあるときだけ出し、初めは閉じる。
+             閉じていても付けた物の 1 行（summary）は出す。行は js/other_tabs.js が Python の文で作る -->
+        <div class="pilot-ai-others" id="ai-others" hidden>
+          <p class="pilot-note pilot-lines" id="ai-others-summary" hidden></p>
+          <details class="pilot-ai-others-fold" id="ai-others-fold">
+            <summary id="ai-others-button"></summary>
+            <ul class="pilot-ai-others-list" id="ai-others-list"></ul>
+          </details>
+        </div>
         <!-- 入力欄の枠（REQ-364・REQ-434）。入力欄は文に合わせて広がる（js/ai_compose.js）。右下に「＋」（添付と定型の質問のメニュー。決定9）と
              マイクのボタン。マイクのボタンは音声入力が使えないときは出さない（hidden。ADR-0233 / REQ-341）。送るボタンは下の送る行に 1 つだけ置く -->
         <div class="pilot-chat-input">

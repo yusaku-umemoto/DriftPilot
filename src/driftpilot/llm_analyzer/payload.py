@@ -58,6 +58,10 @@ _MARKS_JA = {
     "whole_row": "(行全体)",
     "unknown_command": "(コマンド不明)",
     "whole_header": "--- コマンド: {name}（{kind} の差分）---",
+    "whole_header_device": "--- 機器: {device} / コマンド: {name}（{kind} の差分）---",
+    "unknown_device": "(機器の名前なし)",
+    "device_arrow": "{before} → {after}",
+    "device_command": "{device} / {name}",
     "no_diff_head": "差分の無かったコマンド: ",
     "no_diff_none": "なし",
     "name_separator": "、",
@@ -74,6 +78,10 @@ _MARKS_EN = {
     "whole_row": "(whole line)",
     "unknown_command": "(unknown command)",
     "whole_header": "--- Command: {name} ({kind} differences) ---",
+    "whole_header_device": "--- Device: {device} / Command: {name} ({kind} differences) ---",
+    "unknown_device": "(no device name)",
+    "device_arrow": "{before} → {after}",
+    "device_command": "{device} / {name}",
     "no_diff_head": "Commands with no differences: ",
     "no_diff_none": "none",
     "name_separator": ", ",
@@ -82,6 +90,8 @@ _MARKS_EN = {
 _M = i18n.choose(_MARKS_JA, _MARKS_EN)
 
 SECRET_SHOW_REASON = "秘密の一覧のコマンド"
+# 出力の無いコマンドを集めた区間の本文を送らなかった理由(ADR-0295 の 2026-12-24 の追記)
+TYPED_REASON = "端末で打ったコマンド"
 
 CONTEXT_LINES = 2
 # 変更後の全文で、判定できずに除いた行の代わりに置く1行(差分の文脈の行と同じ文。ADR-0158 決定3)
@@ -925,6 +935,9 @@ def pick_lines(
     親の行は " > " でつなぐ(本文の行の形と同じ)。秘密の show コマンドの比較・差分が無い・行の取り出しに失敗したときは空。
     """
     from driftpilot.llm_analyzer.mask_patterns import secret_show_command
+    from driftpilot.segmentation import is_typed_command
+    if is_typed_command(show_command):
+        return ()
     try:
         found = source_of(structured, raw, show, prefer)
         lines = _raw_result_of(raw, show)
@@ -1139,6 +1152,7 @@ def build_payload(
     偽なら今と同じ結果。
     """
     from driftpilot.llm_analyzer.mask_patterns import secret_show_command
+    from driftpilot.segmentation import is_typed_command
     found = source_of(structured, raw, show, prefer)
     if found is None:
         return None
@@ -1147,13 +1161,17 @@ def build_payload(
     rec = _Recorder()
     secret = secret_show_command(show_command)  # 略した形も当たる。記録には一覧の文を書く(ADR-0202 決定3)
     # 文脈・親の行の判定より先に止め、元の行から記録の形を作らない。
-    if source == "raw" and secret is not None:
+    # 出力の無いコマンドを集めた区間は、手で設定の区間と組にして構造化比較になっても止める(ADR-0295 の 2026-12-24 の追記)
+    # 秘密の一覧のコマンドの区間は、設定として比べて構造化比較になったときも止める(ADR-0202 の 2026-12-25 の追記)
+    typed = is_typed_command(show_command)
+    if typed or (source in ("raw", "structured") and secret is not None):
+        unsent = f"[{show_command}] {TYPED_REASON}" if typed else f"[{secret}] {SECRET_SHOW_REASON}"
         for _ in selected:
-            rec.line(f"[{secret}] {SECRET_SHOW_REASON}")
+            rec.line(unsent)
         after_text = None
         if include_after_text:
             for _ in after_lines:
-                rec.line(f"[{secret}] {SECRET_SHOW_REASON}", context=True)
+                rec.line(unsent, context=True)
             after_text = AfterText("", 0, len(after_lines))
         return Payload(source, "", len(diffs), 0, len(diffs) > max_diffs, rec.result(), after_text)
     sides = _Sides(before_lines, after_lines, before_source, after_source, masker)
@@ -1207,7 +1225,8 @@ def build_after_text(
     (同じ値は最初の送信と同じ <secret:N> になる)。
     """
     from driftpilot.llm_analyzer.mask_patterns import secret_show_command
-    if secret_show_command(show_command) is not None:
+    from driftpilot.segmentation import is_typed_command
+    if is_typed_command(show_command) or secret_show_command(show_command) is not None:
         return AfterText("", 0, len(after_lines))
     rec = _Recorder()
     sides = _Sides(before_lines, after_lines, before_source, after_source, masker)
@@ -1227,9 +1246,24 @@ WHOLE_NAME_SEPARATOR = _M["name_separator"]
 _KIND_LABEL = {"config": "config", "show": "show"}
 
 
-def whole_header(name: str, kind: str) -> str:
-    """組の区切りの行。name は判定を通した後の名前。"""
-    return _M["whole_header"].format(name=name, kind=kind)
+WHOLE_UNKNOWN_DEVICE = _M["unknown_device"]
+# 組の機器の名前(変更前, 変更後)。機器の名前を持たない側は None(ADR-0295 決定5。REQ-444)
+DevicePair = tuple[str | None, str | None]
+
+
+@dataclass(frozen=True)
+class DeviceCommand:
+    """差分の無かったコマンド 1 つ。2 台以上の機器のログのときだけ、機器の名前(変更前, 変更後)を付けて渡す。"""
+
+    command: str | None
+    devices: DevicePair
+
+
+def whole_header(name: str, kind: str, device: str | None = None) -> str:
+    """組の区切りの行。name は判定を通した後の名前。device は判定を通した後の機器の名前(2 台以上のときだけ渡す)。"""
+    if device is None:
+        return _M["whole_header"].format(name=name, kind=kind)
+    return _M["whole_header_device"].format(device=device, name=name, kind=kind)
 
 
 @dataclass(frozen=True)
@@ -1251,6 +1285,8 @@ class WholeSection:
     show_command: str | None = None
     # config として比べた機種の系統(LlmInputs.platform と同じ)
     platform: str | None = None
+    # 組の機器の名前(変更前, 変更後)。2 台以上の機器のログのときだけ入る(None は 1 台以下のログ。区切りの行は今のまま。ADR-0295 決定5)
+    devices: DevicePair | None = None
 
 
 @dataclass(frozen=True)
@@ -1276,6 +1312,8 @@ class WholeBody:
     structured_zero: bool
     # 本文に入れた組の種類(組の順。区切りの行の config / show と同じ。ADR-0152 決定5 の「送る組が全部 show」の判定に使う)
     kinds: tuple[str, ...] = ()
+    # 本文に機器の名前を付けた区切りの行があるか(真なら決まりに機器ごとの書き方を足す。ADR-0295 決定5)
+    devices: bool = False
 
 
 def _merge_unsent(parts: Sequence[Unsent]) -> Unsent:
@@ -1295,13 +1333,14 @@ def _merge_unsent(parts: Sequence[Unsent]) -> Unsent:
     )
 
 
-def _judge_name(command: str | None, masker: Masker, rec: _Recorder) -> str:
+def _judge_name(command: str | None, masker: Masker, rec: _Recorder, unknown: str = WHOLE_UNKNOWN_COMMAND) -> str:
     """区切りの行と差分の無かったコマンドの行に出す名前(ADR-0152 決定4)。秘密語の判定(masker.judge)を通す。
 
-    送れない名前は WHOLE_NAME_OMITTED にし、送らなかった文脈の行として数える。コマンド不明は WHOLE_UNKNOWN_COMMAND。
+    送れない名前は WHOLE_NAME_OMITTED にし、送らなかった文脈の行として数える。コマンド不明は WHOLE_UNKNOWN_COMMAND
+    (機器の名前なしは unknown に WHOLE_UNKNOWN_DEVICE を渡す)。
     """
     if command is None:
-        return WHOLE_UNKNOWN_COMMAND
+        return unknown
     judged = masker.judge(command, ())
     if judged.text is None:
         rec.line(judged.shape or "", context=True)
@@ -1309,8 +1348,32 @@ def _judge_name(command: str | None, masker: Masker, rec: _Recorder) -> str:
     return judged.text
 
 
+def _judge_device(devices: DevicePair, masker: Masker, rec: _Recorder) -> str:
+    """機器の名前の表示(ADR-0295 決定5)。コマンドの名前と同じ判定(_judge_name)を、変更前・変更後の順に通す。
+
+    両側が同じ名前なら 1 つ、違えば「前 → 後」(名前の無い側は WHOLE_UNKNOWN_DEVICE)。送れない名前は WHOLE_NAME_OMITTED。
+    """
+    before, after = devices
+    first = _judge_name(before, masker, rec, WHOLE_UNKNOWN_DEVICE)
+    if before == after:
+        return first
+    return _M["device_arrow"].format(before=first, after=_judge_name(after, masker, rec, WHOLE_UNKNOWN_DEVICE))
+
+
+def _device_command(command: str | DeviceCommand | None, masker: Masker, rec: _Recorder) -> str:
+    """差分の無かったコマンドの行の 1 つ(機器の名前があれば「機器 / コマンド」。機器 → コマンドの順に判定する)。"""
+    if not isinstance(command, DeviceCommand):
+        return _judge_name(command, masker, rec)
+    device = _judge_device(command.devices, masker, rec)
+    return _M["device_command"].format(device=device, name=_judge_name(command.command, masker, rec))
+
+
 def whole_body(
-    sections: Sequence[WholeSection], masker: Masker, max_diffs: int, *, unchanged: Sequence[str | None] = ()
+    sections: Sequence[WholeSection],
+    masker: Masker,
+    max_diffs: int,
+    *,
+    unchanged: Sequence[str | DeviceCommand | None] = (),
 ) -> WholeBody:
     """全部の組の差分を1つの本文にする(ADR-0152 決定3・決定4・決定9)。masker は全部の組で1つ(同じ値は同じ <secret:N>)。
 
@@ -1318,6 +1381,9 @@ def whole_body(
     build_payload が None の組(差分なし・構造化が 0 件)と、送れる差分が 0 件の組は本文に入れない(その組の名前の記録も数えない)。
     本文に入れた組があるときだけ、最後に unchanged(両側があって差分の無かった組のコマンド)の名前を順に判定して1行足す。
     名前は件数と上限に数えない。
+
+    組が機器の名前(section.devices)を持つときは、区切りの行に機器の名前を付ける(ADR-0295 決定5)。
+    機器の名前もコマンドの名前と同じ判定を通し(機器 → コマンドの順)、送れない名前は省略の文にして送らなかった行として数える。
     """
     parts: list[str] = []
     unsents: list[Unsent] = []
@@ -1325,9 +1391,10 @@ def whole_body(
     kinds: list[str] = []
     sent: list[int] = []
     diff_total = sent_diffs = sent_range = omitted = 0
-    truncated = found = structured_zero = False
+    truncated = found = structured_zero = with_devices = False
     for index, section in enumerate(sections):
         names = _Recorder()
+        device = _judge_device(section.devices, masker, names) if section.devices is not None else None
         name = _judge_name(section.command, masker, names)
         payload = build_payload(
             structured=section.structured,
@@ -1358,13 +1425,14 @@ def whole_body(
         unsents.append(names.result())
         kind = section.kind or ("show" if payload.source == "show" else "config")
         kinds.append(kind)
-        parts.append("\n".join([whole_header(name, _KIND_LABEL[kind]), payload.body]))
+        parts.append("\n".join([whole_header(name, _KIND_LABEL[kind], device), payload.body]))
+        with_devices = with_devices or device is not None
         sent.append(index)
         if payload.source not in sources:
             sources.append(payload.source)
     if parts:
         names = _Recorder()
-        shown = [_judge_name(command, masker, names) for command in unchanged]
+        shown = [_device_command(command, masker, names) for command in unchanged]
         unsents.append(names.result())
         parts.append(WHOLE_NO_DIFF_HEAD + (WHOLE_NAME_SEPARATOR.join(shown) if shown else WHOLE_NO_DIFF_NONE))
     return WholeBody(
@@ -1380,6 +1448,7 @@ def whole_body(
         found=found,
         structured_zero=structured_zero,
         kinds=tuple(kinds),
+        devices=with_devices,
     )
 
 
@@ -1402,6 +1471,8 @@ class MaskedSection:
 
     command: str | None
     section: WholeSection | None
+    # 組の機器の名前(変更前, 変更後)。2 台以上の機器のログのときだけ入る。見出しは「## 機器 / コマンド」(ADR-0295 決定5)
+    devices: DevicePair | None = None
 
 
 @dataclass(frozen=True)
@@ -1426,7 +1497,12 @@ def masked_body(sections: Sequence[MaskedSection], *, extra_words: Sequence[str]
     not_sent = 0
     for item in sections:
         names = _Recorder()
-        name = _judge_name(item.command, masker, names) if headings else ""
+        if not headings:
+            name = ""
+        elif item.devices is not None:
+            name = _device_command(DeviceCommand(item.command, item.devices), masker, names)
+        else:
+            name = _judge_name(item.command, masker, names)
         heading = [MASKED_HEADING.format(name=name)] if headings else []
         not_sent += names.lines + names.context_lines
         section = item.section

@@ -341,3 +341,67 @@ def has_repeats(segments: Sequence[Segment]) -> bool:
     """同じコマンドの名前の区間が2つ以上あるか(コマンド不明の区間は数えない。ADR-0152 決定2)。"""
     keys = [command_key(seg.command) for seg in segments if seg.command is not None]
     return len(keys) != len(set(keys))
+
+
+# --- 機器ごとの組(ADR-0295 決定3。REQ-444) ---
+# 今の関数(pair_segments・pair_within・has_repeats)の決まりは変えず、機器ごとに呼ぶだけ。
+# 区間の機器は「seg.device。無ければ、その側の 1 台の名前(own)。それも無ければ None(名前の無い機器)」で決める。
+# 名前の無い機器の区間は、名前のある機器の区間とは組にならない。
+
+
+_USER_AT = re.compile(r"^[^\s@]+@(?=.)")
+
+
+def device_pair_name(name: str | None) -> str | None:
+    """同じ機器かを見るときの名前。「人@機器」の「人@」を外す(ログインした人が違っても同じ機器。表示の名前には使わない)。"""
+    return None if name is None else _USER_AT.sub("", name)
+
+
+def segment_device(seg: Segment, own: str | None = None) -> str | None:
+    """区間の機器の名前(区間が持つ名前、無ければその側の 1 台の名前 own、それも無ければ None)。"""
+    return seg.device if seg.device is not None else own
+
+
+def _group_by_device(segments: Sequence[Segment], own: str | None) -> dict[str | None, list[Segment]]:
+    """機器の名前(`device_pair_name`)ごとの区間(機器は最初に出た順。機器の中は今の順)。"""
+    groups: dict[str | None, list[Segment]] = {}
+    for seg in segments:
+        groups.setdefault(device_pair_name(segment_device(seg, own)), []).append(seg)
+    return groups
+
+
+def pair_by_device(
+    before: Sequence[Segment],
+    after: Sequence[Segment],
+    before_name: str | None = None,
+    after_name: str | None = None,
+) -> list[SegmentPair]:
+    """同じ名前の機器の中で、今の決まり(pair_segments)で組にする。
+
+    before_name・after_name は、その側が 1 台のログのときの機器の名前(求まらなければ None)。
+    並びは、変更前の機器の順、続けて変更後だけの機器。機器の中は今の順。
+    """
+    left = _group_by_device(before, before_name)
+    right = _group_by_device(after, after_name)
+    pairs: list[SegmentPair] = []
+    for device in [*left, *(d for d in right if d not in left)]:
+        pairs += pair_segments(tuple(left.get(device, ())), tuple(right.get(device, ())))
+    return pairs
+
+
+def pair_within_by_device(segments: Sequence[Segment], name: str | None = None) -> list[SegmentPair]:
+    """1つのログの中の組(pair_within)を、機器ごとに作る。並びは機器の順、機器の中は今の順。
+
+    出力の無いコマンドを集めた区間(同じ機器に人が 2 人いると 2 つある)は組にせず、1 回だけのコマンドと同じに残す。
+    """
+    pairs: list[SegmentPair] = []
+    for group in _group_by_device(segments, name).values():
+        found = pair_within([seg for seg in group if not seg.typed])
+        found += [SegmentPair(command_key(seg.command), seg, None) for seg in group if seg.typed]
+        pairs += sorted(found, key=lambda pair: pair.before.number)
+    return pairs
+
+
+def has_repeats_by_device(segments: Sequence[Segment], name: str | None = None) -> bool:
+    """同じ機器の中に、同じコマンドの名前の区間が2つ以上あるか(has_repeats を機器ごとに見る。出力の無いコマンドを集めた区間は数えない)。"""
+    return any(has_repeats([seg for seg in group if not seg.typed]) for group in _group_by_device(segments, name).values())

@@ -190,6 +190,17 @@ driftpilot compare cisco/before.cfg cisco/after.cfg --format json > result.json
 | `notices[]` | `unknown_both`（ふつうか既定値込みか分からない）などの注意 |
 | `llm` | AI の結果。使わなかったときの `status` は `skipped` |
 
+`--all-segments` のときは、`status`・`results[]`（組ごと。中身は上と同じ形）・`unpaired[]`（相手の無い区間）と、あれば `error_output[]` を出します。一番上には `schema_version` も出ます。`single_log`（`true`）は、1 つのログの中で組にしたときだけ出ます。前と後の中身が同じで、同じコマンドが 2 回以上あるとき（複数の機器のログでは、同じ機器の中で 2 回以上）です。
+
+2 台以上の機器が入ったログでは、次のキーが増えます。1 台以下のログには出ません。
+
+| 項目 | 意味 |
+|---|---|
+| `segmentation.before`・`.after` の `segments[].device` | 区間の機器の名前（2 台以上ある側だけ）。`candidates[]` にも出ます |
+| `results[].devices` | `{before, after}`。組の機器の名前（`--all-segments`）。名前が無い側は `null` |
+| `unpaired[].device`・`error_output[].device` | 区間の機器の名前。無ければ `null` |
+| `job.devices` | `{before, after}`。`--all-segments --save` と `batch` が書く行に出ます |
+
 `jq` の例。構造化比較の変更だけを並べます:
 
 ```bash
@@ -268,10 +279,10 @@ driftpilot compare logs/before.log logs/after.log --before-segment 3 --after-seg
 driftpilot compare logs/before.log logs/after.log --before-command "running-config" --after-command "running-config"
 ```
 
-または全部のコマンドをまとめて比べます。区間はコマンドで組にし、設定のコマンド（`show running-config` など）は config として、ほかは show の出力として比べます。`--platform` に機種の名前（例: `cisco_ios`）を付けると、読める show は表で比べます。付けなければ行で比べます。
+または全部のコマンドをまとめて比べます。区間はコマンドで組にし、設定のコマンド（`show running-config` など）は config として、ほかは show の出力として比べます。`--platform` に機種の名前（例: `cisco_ios`）と `--kind auto` を付けると、読める show は表で比べます。付けなければ行で比べます。
 
 ```bash
-driftpilot compare logs/before.log logs/after.log --all-segments --platform cisco_ios
+driftpilot compare logs/before.log logs/after.log --all-segments --platform cisco_ios --kind auto
 ```
 
 ```text
@@ -294,7 +305,11 @@ driftpilot compare logs/before.log logs/after.log --all-segments --platform cisc
 - 打ち間違いのエラーの出力（`% Invalid input detected`、Si-R の `<ERROR> … : Unknown command` など）の区間は組にせず、比べません。`=== エラーの出力（比べていません） ===` の下に並べます
 - `--all-segments` は、`--before-segment`・`--after-segment`・`--before-command`・`--after-command`・`--show-command` と一緒には使えません
 - プロンプトが見つからないときは `--prompt 'edge-rtr-01#'` で渡します
-- 複数の機器が入ったログは、画面の「機器ごとに分けて一括比較で開く…」で機器ごとのファイルに分けられます。コマンドは 1 つのログを 1 台として比べます
+- 2 台以上の機器が入ったログは、先に機器ごとに分けてから、コマンドごとに分けます（`--prompt` を渡したときは分けません）。一覧には `機器 / コマンド` と出て、同じ名前の機器の中で組にします。片方のログにしか無い機器のコマンドは、相手なしになります
+- `--all-segments` を付けず、`--before-command`・`--after-command` が 2 台以上の機器のコマンドに当たると、自動では決めません。終了コード **3** で止まるので、`--before-segment`・`--after-segment` の番号で選び直してください
+- どちらかのログが 2 台以上のときは、出力の無いコマンド（端末で打った設定など）を、機器ごとに「（出力の無いコマンド）」という区間に集めます。打った内容の違いを落とさないためです。`exit`・`end`・`terminal length` などは入れません（ほかに比べる区間が無い機器では入れます）
+- この区間の行は、画面とコマンドの出力には出ますが、本文は AI に送りません（送らなかった行の数だけが出ます）
+- 機器ごとのファイルに分けたいときは、画面の「機器ごとに分けて一括比較で開く…」を使います
 
 ## show の出力を表として比べる
 

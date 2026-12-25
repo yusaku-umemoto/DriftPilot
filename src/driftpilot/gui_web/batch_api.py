@@ -175,6 +175,7 @@ from driftpilot.messages import (
     BATCH_PAIR_AI_TITLE,
     BATCH_SAVED_TITLE,
     BATCH_DROP_EDITED,
+    BATCH_HANDOFF,
     BATCH_REBUILD_CONFIRM_BODY,
     BATCH_REBUILD_CONFIRM_TITLE,
     BATCH_REBUILD_CONFIRM_YES,
@@ -247,6 +248,7 @@ from driftpilot.screen_model.batch_model import (
     TEXT_WILDCARD,
     ApprovalView,
     BatchOrigin,
+    BatchPair,
     BatchSetupError,
     BatchTableRow,
     PreparedBatch,
@@ -2323,7 +2325,8 @@ class BatchApi(Api):
             if not 0 <= index < len(jobs):
                 return self._ok(self._notice(BATCH_SELECT_PROMPT, BATCH_SELECT_TITLE))
             job = jobs[index]
-            handoff = handoff_for(job)
+            # 同じ組を開いているタブへ移るための目印は、結果が無くてもいつも付ける(REQ-448 §3)
+            handoff = replace(handoff_for(job), pair=BatchPair(job.id, job.before.path, job.after.path, self))
             # その組の AI の答え(送って答えが届いた組だけ。無ければ None。ADR-0170 決定1)。区間は渡さないので、
             # まとめて比べた組は比較の窓でもまとめての比較になり、全体の答え(outcome.llm と同じ multi.llm)を持っていく(REQ-241 §5)
             result = self._results.get(job.id)
@@ -2334,8 +2337,10 @@ class BatchApi(Api):
                 handoff = replace(
                     handoff, origin=BatchOrigin(job.id, job.before.path, job.after.path, self._results_version, self)
                 )
-        self._session.handoff(handoff, answer)  # 比較の窓の Python の側を呼ぶ間はロックを持たない
+        refused = self._session.handoff(handoff, answer)  # 比較の窓の Python の側を呼ぶ間はロックを持たない
         with self._lock:
+            if isinstance(refused, str):  # タブの上限で開けなかった(REQ-448 §3)
+                return self._ok(self._notice(refused, BATCH_HANDOFF))
             return self._ok()
 
     def _take_compare_result(self, origin: BatchOrigin, request: Any, outcome: Any) -> bool:

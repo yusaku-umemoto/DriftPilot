@@ -25,6 +25,8 @@ from driftpilot.core.state_summary import (
 )
 from driftpilot.messages import (
     STATE_VALUE_NONE,
+    cli_render_device_command,
+    cli_render_device_pair,
     STATE_VALUE_PRESENT,
     state_command_label,
     state_empty,
@@ -168,15 +170,26 @@ def _neighbor_value(value: "str | tuple[str, ...] | None") -> str:
 
 
 def row_payload(row: Any) -> dict[str, str]:
-    """要約の 1 行を、画面に渡す形(どれも文字)にする。隣接は種類に OSPF・BGP・EIGRP を付け、数だけの状態は何の数かを書く。"""
+    """要約の 1 行を、画面に渡す形(どれも文字)にする。隣接は種類に OSPF・BGP・EIGRP を付け、数だけの状態は何の数かを書く。
+
+    複数の機器のログ(row.devices がある行)だけ、機器の名前の項目 device を足す(前と後で違えば「R1 → R2」。ADR-0295 決定5。REQ-445)。
+    """
     neighbor = row.kind == "neighbor"
-    return {
+    payload = {
         "kind": state_kind_label(row.kind, neighbor_protocol(row.command) if neighbor else ""),
         "target": row.target,
         "before": _neighbor_value(row.before) if neighbor else value_text(row.before),
         "after": _neighbor_value(row.after) if neighbor else value_text(row.after),
         "command": state_command_label(row.command or "", row.merged),
     }
+    if getattr(row, "devices", None) is not None:
+        payload["device"] = cli_render_device_pair(*row.devices)
+    return payload
+
+
+def has_devices(summary: StateSummary) -> bool:
+    """要約が複数の機器のログのものか(行か「要約に入らない違い」が機器の名前を持つ)。"""
+    return bool(summary.other_devices) or any(row.devices is not None for row in summary.rows)
 
 
 def tab_title(summary: StateSummary | None) -> str | None:
@@ -188,16 +201,29 @@ def tab_title(summary: StateSummary | None) -> str | None:
 
 def rows_payload(summary: StateSummary | None) -> dict[str, Any]:
     """表の中身。rows は先頭の STATE_ROW_LIMIT 行、more は超えたときの「ほか N 行」、empty は 0 行のときの文、
-    others は要約に入らない違いの 1 行(無ければ None)。"""
+    others は要約に入らない違いの 1 行(無ければ None)。
+
+    複数の機器のログのときだけ、devices(真)を足し、行に device、「要約に入らない違い」の名前を「R1 / show x」の形にする(REQ-445)。
+    """
     if summary is None:
         return {"rows": [], "more": None, "empty": None, "others": None}
     total = len(summary.rows)
-    return {
+    names = list(summary.other_commands)
+    with_devices = has_devices(summary)
+    if with_devices and len(summary.other_devices) == len(names):
+        names = [
+            cli_render_device_command(cli_render_device_pair(*devices), name)
+            for name, devices in zip(names, summary.other_devices, strict=True)
+        ]
+    payload = {
         "rows": [row_payload(row) for row in summary.rows[:STATE_ROW_LIMIT]],
         "more": state_more_rows(total - STATE_ROW_LIMIT) if total > STATE_ROW_LIMIT else None,
         "empty": state_empty(summary.read_count) if total == 0 else None,
-        "others": state_others(summary.other_commands) if summary.other_commands else None,
+        "others": state_others(names) if names else None,
     }
+    if with_devices:
+        payload["devices"] = True
+    return payload
 
 
 # --- 窓が持つ値 ---

@@ -21,6 +21,7 @@ from driftpilot.batch_io import (
     ManifestWriteError,
     Pairing,
     PairingError,
+    counted_segments,
     load_job_rules,
     load_manifest,
     make_prepare,
@@ -54,6 +55,7 @@ from driftpilot.screen_model.model import (
     LlmPlan,
     Mode,
     file_label,
+    entry_device_text,
     multi_view,
     pair_report,
     plain_llm,
@@ -73,6 +75,7 @@ from driftpilot.report_output import Report, ReportPair
 from driftpilot.llm_analyzer import LlmAnalysis, LlmRequest, same_sent_body
 from driftpilot.llm_analyzer.answer_format import first_sentence
 from driftpilot.llm_settings import LlmSettings, default_base_url, display_model, plain_http_marked
+from driftpilot.messages import cli_render_device_command, cli_render_device_pair
 from driftpilot.messages import (
     BATCH_APPROVAL_EDITED_LINE,
     BATCH_AUTO_PLATFORM_MIXED,
@@ -547,7 +550,16 @@ def command_rows(result: JobResult, words: Sequence[str] | None) -> tuple[BatchC
     rows = []
     for entry in multi_view(result.multi).entries:
         outcome = entry.outcome
-        name = BATCH_WAITING_NAMES_HIDDEN if words is None else redact_text(entry.row.name, words)
+        # 複数の機器のログは「<機器> / <コマンド>」にしてから判定に通す(2 段にはしない。ADR-0295 決定5。REQ-445)
+        shown = entry.row.name
+        if entry.has_device:
+            device = entry_device_text(entry)
+            if entry.place and entry.command and shown == f"{entry.place}: {entry.command}":
+                # 相手なしの行は、外した区間の一覧と同じ「変更前 区間 7: sw-b / show version」の形にそろえる
+                shown = f"{entry.place}: {cli_render_device_command(device, entry.command)}"
+            else:
+                shown = cli_render_device_command(device, shown)
+        name = BATCH_WAITING_NAMES_HIDDEN if words is None else redact_text(shown, words)
         if outcome is None:
             counts = (NO_COUNT, NO_COUNT, NO_COUNT)
             platform = ""
@@ -693,7 +705,18 @@ def batch_report(results: Sequence[JobResult], words: Sequence[str], *, masked: 
         group = redact_text(job_name(job), words) if masked else job_name(job)
         for pair in job_pair_results(result.multi):
             platform = config_platform_used(pair.request.platform, pair.outcome.kind, pair.outcome.auto_platform)
-            shown = pair_report(multi_pair_name(job_name(job), pair.command), pair.outcome, words, platform=platform, masked=masked, **names)
+            device = (
+                cli_render_device_pair(pair.before_device, pair.after_device) if result.multi.has_devices else None
+            )  # 複数の機器のログの組だけ。伏せるかは pair_report が名前と同じ判定で決める(ADR-0295 決定5)
+            shown = pair_report(
+                multi_pair_name(job_name(job), pair.command),
+                pair.outcome,
+                words,
+                platform=platform,
+                masked=masked,
+                device=device,
+                **names,
+            )
             # コマンドは組の名前の形に頼らず別に持つ(出力の小見出しに出す。ADR-0190)
             command = (redact_text(pair.command, words) if masked else pair.command) if pair.command is not None else ""
             pairs.append(replace(shown, group=group, command=command))
@@ -723,7 +746,7 @@ def waiting_reason(outcome: CompareOutcome, words: Sequence[str] | None) -> str 
         side = outcome.candidates[0].side if outcome.candidates else "before"
     seg = outcome.segmentation
     if seg is not None:
-        segments = list(seg[side].split.segments)
+        segments = list(counted_segments(seg[side].split.segments))
     else:
         segments = [c.segment for c in outcome.candidates if c.side == side]
     if words is None:
@@ -752,6 +775,20 @@ class BatchOrigin:
 
 
 @dataclass(frozen=True)
+class BatchPair:
+    """「比較画面で開く」の組の目印(REQ-448 §3)。同じ組を開いているタブへ移るために、いつも付ける。
+
+    job_id は組の id、before・after は組のファイルのパス、owner は送り元の一括比較の窓(開き直した窓の組は別の組とみなす。
+    == の比べには使わない)。
+    """
+
+    job_id: str
+    before: Path
+    after: Path
+    owner: object = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
 class CompareHandoff:
     """比較画面の入力欄に入れるもの。2つのパスと比較の設定だけで、結果は持たない。"""
 
@@ -766,6 +803,8 @@ class CompareHandoff:
     # 元の組の目印(REQ-362)。pywebview の一括比較の窓だけが付ける(wx の「比較画面で開く」は付けず、結果も返さない)。
     # == の比べには使わない(handoff_for(job) と等しいかを確かめる今のテストはそのまま通る)
     origin: BatchOrigin | None = field(default=None, compare=False)
+    # 組の目印(REQ-448)。同じく pywebview の一括比較の窓だけが付け、== の比べには使わない
+    pair: BatchPair | None = field(default=None, compare=False)
 
 
 def handoff_for(job: Job) -> CompareHandoff:

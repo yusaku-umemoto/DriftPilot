@@ -46,6 +46,7 @@ from driftpilot.messages import (
     COMPARE_COL_ITEM,
     COMPARE_COL_OP,
     COMPARE_COL_TARGET,
+    COMPARE_MULTI_COL_DEVICE,
     EXPORT_ANSWER,
     EXPORT_ANSWER_ATTACHMENTS_WITHHELD,
     EXPORT_ANSWER_UNMASKED_WITHHELD,
@@ -88,6 +89,12 @@ from driftpilot.messages import (
 # 伏せずに出したファイルの題の下の 1 行の形(ADR-0257 決定3)。今ある変数だけを使う(アプリの警告の帯と同じ色の値)。伏せないときだけ足す
 _UNMASKED_STYLE = """
 .unmasked { margin: 12px 0 0; padding: 8px 12px; border-left: 4px solid var(--chg-bar); background: var(--chg-bg); border-radius: 0 6px 6px 0; font-weight: 700; }
+"""
+
+# 複数の機器のログの出力にだけ足す、機器の見出しの CSS(ADR-0295 決定5。REQ-445)。固定の文字だけ(値は入れない)。1 台以下の出力には足さない
+_DEVICE_STYLE = """
+.device { margin: 18px 0 4px; font-size: 14px; font-weight: 700; color: var(--brand); overflow-wrap: anywhere; }
+.pairs tr.device-row th { text-align: left; background: var(--surface); color: var(--brand); font-weight: 700; overflow-wrap: anywhere; }
 """
 
 # CSV で式の頭とみなす文字(ADR-0156 決定6)
@@ -315,6 +322,9 @@ class ReportPair:
     answer_withheld: bool = False
     # 答えを入れなかった理由が、伏せていない添付を付けて送ったことか(REQ-423)。秘密語を伏せずに送ったときは偽(その文が先)
     withheld_by_attachments: bool = False
+    # 複数の機器のログの組の機器の名前の文(判定に通した後。「R1」・前と後で違えば「R1 → R2」。ADR-0295 決定5。REQ-445)。
+    # どの組も None なら、HTML に機器の見出しも CSV に「機器」の列も出さない(1 台以下の出力は今のまま)
+    device: str | None = None
 
 
 @dataclass(frozen=True)
@@ -342,6 +352,11 @@ class Report:
     @property
     def omitted_lines(self) -> int:
         return sum(pair.redacted.omitted_lines for pair in self.pairs if pair.redacted is not None)
+
+    @property
+    def has_devices(self) -> bool:
+        """機器の名前を持つ組があるか(複数の機器のログ。ADR-0295 決定4・5)。"""
+        return any(pair.device is not None for pair in self.pairs)
 
 
 # --- HTML ---
@@ -480,15 +495,21 @@ def _pairs_table(report: Report, numbers: Sequence[int]) -> list[str]:
         BATCH_COL_UNPARSED,
         BATCH_COL_LLM,
     ]
-    rows = [
-        f'<tr><td><a href="#pair-{int(number)}">{_e(pair.name)}</a></td><td>{_badge(pair.status, pair.status_key)}</td>'
-        + _td(_number(pair.structured), "num")
-        + _td(_number(pair.raw), "num")
-        + _td(pair.unparsed, "")
-        + _td(pair.ai, "")
-        + "</tr>"
-        for pair, number in zip(report.pairs, numbers, strict=True)
-    ]
+    rows: list[str] = []
+    last: str | None = None
+    for pair, number in zip(report.pairs, numbers, strict=True):
+        if report.has_devices and pair.device is not None and pair.device != last:
+            # 機器が変わる所に、機器の見出しの行を出す(複数の機器のログだけ。ADR-0295 決定5)
+            rows.append(f'<tr class="device-row"><th colspan="{len(head)}" scope="colgroup">{_e(pair.device)}</th></tr>')
+        last = pair.device
+        rows.append(
+            f'<tr><td><a href="#pair-{int(number)}">{_e(pair.name)}</a></td><td>{_badge(pair.status, pair.status_key)}</td>'
+            + _td(_number(pair.structured), "num")
+            + _td(_number(pair.raw), "num")
+            + _td(pair.unparsed, "")
+            + _td(pair.ai, "")
+            + "</tr>"
+        )
     return [_el("h2", EXPORT_PAIRS), *_table(_head(head), rows, "pairs")]
 
 
@@ -701,10 +722,16 @@ def _command_of(pair: ReportPair) -> str:
     return pair.command or pair.name
 
 
-def _frame_html(number: int, pairs: Sequence[ReportPair], show_rules: bool = True) -> list[str]:
+def _device_heading(device: str) -> str:
+    """機器の見出し(複数の機器のログだけ)。文字は _e を通す。"""
+    return _el("h3", device, "device")
+
+
+def _frame_html(number: int, pairs: Sequence[ReportPair], show_rules: bool = True, devices: bool = False) -> list[str]:
     """組ごとの枠(details.pair#pair-N)。差分なしの枠は閉じ、ほか(差分あり・失敗・選択待ち)は開く(ADR-0180 決定1 の 4・5)。
 
     id は番号だけ。summary に名前・状態の札・件数とファイル名。まとめた枠は中にコマンドごとの小見出しと今の表と答え。
+    devices が真(複数の機器のログ)なら、まとめた枠は中のコマンドの小見出しの前に、機器が変わる所で機器の見出しを出す(ADR-0295 決定5)。
     """
     first = pairs[0]
     grouped = first.group is not None
@@ -721,9 +748,13 @@ def _frame_html(number: int, pairs: Sequence[ReportPair], show_rules: bool = Tru
     if not grouped:
         out += _pair_content(first, show_rules)
     else:
+        last: str | None = None
         for pair in pairs:
             kind = EXPORT_KIND_STRUCTURED if pair.structured is not None else EXPORT_KIND_RAW
             counts = _counts_text(pair)
+            if devices and pair.device is not None and pair.device != last:
+                out.append(_device_heading(pair.device))
+            last = pair.device
             out.append(
                 '<div class="cmd">'
                 + _el("code", _command_of(pair))
@@ -796,7 +827,7 @@ def render_html(report: Report, *, saved_at: datetime) -> str:
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">",
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         _el("title", report.title),
-        f"<style>{_STYLE if report.masked else _STYLE + _UNMASKED_STYLE}</style>",
+        f"<style>{_STYLE}{'' if report.masked else _UNMASKED_STYLE}{_DEVICE_STYLE if report.has_devices else ''}</style>",
         "</head>",
         "<body>",
         '<div class="page">',
@@ -815,8 +846,13 @@ def render_html(report: Report, *, saved_at: datetime) -> str:
         if shared is not None:
             out += _raw_rules_html(shared[0], "h2", shared[1], EXPORT_RAW_COL_HITS_TOTAL)
         out += _pairs_table(report, numbers)
+        last_device: str | None = None
         for number, frame in enumerate(frames, start=1):
-            out += _frame_html(number, frame, show_rules=shared is None)
+            first = frame[0]
+            if report.has_devices and first.group is None and first.device is not None and first.device != last_device:
+                out.append(_device_heading(first.device))  # 組ごとの枠の前に、機器が変わる所で機器の見出しを出す
+            last_device = frame[-1].device
+            out += _frame_html(number, frame, show_rules=shared is None, devices=report.has_devices)
     else:
         for pair in report.pairs:
             out += ["<section>", *_pair_content(pair), "</section>"]
@@ -867,17 +903,20 @@ def render_diffs_csv(report: Report) -> bytes:
         EXPORT_COL_BEFORE_LINE,
         EXPORT_COL_AFTER_LINE,
     ]
-    rows: list[list[Any]] = [[EXPORT_COL_PAIR, *head] if report.multiple else head]
+    # 複数の機器のログ(機器の名前を持つ組がある)のときだけ、今の列の並びの最後に「機器」の列を足す(ADR-0295 決定5)
+    devices = report.has_devices
+    rows: list[list[Any]] = [[*([EXPORT_COL_PAIR] if report.multiple else []), *head, *([COMPARE_MULTI_COL_DEVICE] if devices else [])]]
     for pair in report.pairs:
         if pair.redacted is None:
             continue
         lead = [pair.name] if report.multiple else []
+        tail = [pair.device or ""] if devices else []
         for d in pair.redacted.diffs:
-            rows.append([*lead, EXPORT_KIND_STRUCTURED, _OP_TEXT.get(d.op, d.op), d.category, d.target, d.item, d.before, d.after, NO_COUNT, NO_COUNT])
+            rows.append([*lead, EXPORT_KIND_STRUCTURED, _OP_TEXT.get(d.op, d.op), d.category, d.target, d.item, d.before, d.after, NO_COUNT, NO_COUNT, *tail])
         for r in pair.redacted.raw_rows:
             if not r.is_diff:
                 continue
-            rows.append([*lead, EXPORT_KIND_RAW, r.mark, "", "", "", r.before_text, r.after_text, _line(r.before_no), _line(r.after_no)])
+            rows.append([*lead, EXPORT_KIND_RAW, r.mark, "", "", "", r.before_text, r.after_text, _line(r.before_no), _line(r.after_no), *tail])
     return _csv(rows)
 
 
@@ -889,10 +928,15 @@ def render_pairs_csv(report: Report) -> bytes:
     """
     grouped = any(pair.group is not None for pair in report.pairs)
     head = [EXPORT_COL_PAIR, BATCH_COL_STATUS, BATCH_COL_STRUCTURED, BATCH_COL_RAW, BATCH_COL_UNPARSED, BATCH_COL_LLM]
-    rows: list[list[Any]] = [[*head, *([EXPORT_COL_GROUP] if grouped else []), EXPORT_COL_RAW_SETTINGS]]
+    devices = report.has_devices  # 複数の機器のログのときだけ、今の列の最後に「機器」の列を足す(ADR-0295 決定5)
+    rows: list[list[Any]] = [
+        [*head, *([EXPORT_COL_GROUP] if grouped else []), EXPORT_COL_RAW_SETTINGS, *([COMPARE_MULTI_COL_DEVICE] if devices else [])]
+    ]
     for pair in report.pairs:
         row = [pair.name, pair.status, _line(pair.structured), _line(pair.raw), pair.unparsed, pair.ai]
-        rows.append([*row, *([pair.group or ""] if grouped else []), _raw_settings_cell(pair.raw_rules)])
+        rows.append(
+            [*row, *([pair.group or ""] if grouped else []), _raw_settings_cell(pair.raw_rules), *([pair.device or ""] if devices else [])]
+        )
     return _csv(rows)
 
 

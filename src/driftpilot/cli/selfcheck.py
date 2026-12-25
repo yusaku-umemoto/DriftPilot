@@ -72,6 +72,12 @@ GUI_WEB_FILES = (
     "static/sample.html",
     "static/settings.html",
     "static/compare.html",
+    # 比較の窓のタブの行と枠、AI の窓がタブについていく部品(ADR-0294 / REQ-447)
+    "static/compare_tabs.html",
+    "static/js/compare_tabs.js",
+    "static/js/tab_strip.js",
+    "static/js/tab_frames.js",
+    "static/js/ai_tabs.js",
     "static/batch.html",
     "static/ai_pane.html",
     "static/log_view.html",  # 「ログを見る」の窓(ADR-0248 決定2 / REQ-377)
@@ -85,6 +91,7 @@ GUI_WEB_FILES = (
     "static/js/ai_view.js",
     "static/js/ai_compose.js",  # AI の入力欄の高さ・「＋」のメニュー・前のやり取りのたたみの部品(REQ-434 / ADR-0285)
     "static/js/ai_pane.js",
+    "static/js/other_tabs.js",  # AI の欄の「ほかのタブも送る」(REQ-449)
     "static/js/attachments_view.js",  # AI の面の添付の一覧と、送る前の確認の添付の欄の描き方(REQ-412)
     "static/js/send_confirm.js",  # AI に送る前の確認の本文(質問・差分の枠・添付の枠・指示のたたみ。REQ-431 / ADR-0284)
     "static/js/preview_cards.js",  # 送る前の確認の差分を件ごとのカードで見せる部品(REQ-431 / ADR-0284)
@@ -105,7 +112,9 @@ GUI_WEB_FILES = (
     "static/js/raw_view.js",  # 単純比較の表の、見えている行だけを作る部品(ADR-0272)
     "static/js/structured_list.js",  # 構造化比較のタブの一覧と詳細(REQ-409 / ADR-0274)
     "static/js/raw_same.js",  # 単純比較の表で同じ変更を隠す、窓の側の小さな部品(REQ-443 / ADR-0292)
+    "static/js/raw_follow.js",  # 「いつも効く設定」の帯とボタン(REQ-361・ADR-0294 の 2026-12-25 の追記)
     "static/js/result_load.js",  # 比較の窓の結果の受け取り方。表が変わっていなければ AI の答えだけを受け取る(REQ-439 / ADR-0289)
+    "static/js/device_tree.js",  # 比較の窓の左の一覧の「機器 → コマンド」の 2 段(REQ-445 / ADR-0295 決定4)
     "static/js/marks.js",
     "static/js/raw_options.js",
     "static/js/raw_rule_text.js",

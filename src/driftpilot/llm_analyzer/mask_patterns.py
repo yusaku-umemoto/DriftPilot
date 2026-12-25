@@ -398,6 +398,13 @@ _AAA_SECRETISH = rf"(?:{_AAA_BEFORE_WORD})*[A-Za-z0-9_-]*(?i:{_SECRETISH})[A-Za-
 _AAA_TAIL = rf"(?=(?:\S+ )*\S*(?i:{_SECRETISH})\S* \S)"
 
 
+# 端末で打った認証の確かめのコマンド(ADR-0282 の 2026-12-25 の追記。MSK-188〜190。入口は GH-61〜63)。秘密語が無く、値は並びの位置だけで決まる。
+# 行の頭のプロンプト。別の機器のプロンプトが前の機器の本文に混ざった行にも当てるので、masking.py の `_PROMPT` より広く、空白の無い形なら何でもよい
+_TYPED_PROMPT = r"(?:(?:\S{1,90}|[A-Za-z0-9_.-]{1,63} ?\([^()]{0,79}\)) ?[#>$\]] ?)?(?:do )?"
+_TEST_AAA_GROUP = r"te(?:st?)? aaa? g(?:r(?:o(?:up?)?)?)?"
+_TEST_AAA_TAIL = r"(?:l(?:e(?:g(?:a(?:cy?)?)?)?)?|n(?:e(?:w(?:-(?:c(?:o(?:de?)?)?)?)?)?)?)"  # legacy・new-code(略した形も)
+_DIAG_AUTHSERVER = r"diag(?:n(?:o(?:se?)?)?)? test auths(?:e(?:r(?:v(?:er?)?)?)?)?"
+
 MASK_PATTERNS: tuple[MaskPattern, ...] = (
     # --- 利用者・特権(Cisco / Arista / NX-OS) ---
     MaskPattern(
@@ -1198,6 +1205,26 @@ MASK_PATTERNS: tuple[MaskPattern, ...] = (
         "client 192.0.2.33 hashed <値>", "Cisco IOS (dynamic-author)",
         note="`aaa server radius dynamic-author` の下の行。MSK-184 と同じ(後ろに `server-key …` が続けば、それも含めて伏せる)",
     ),
+    # 端末で打った認証の確かめのコマンド(ADR-0282 の 2026-12-25 の追記)。利用者の名前の次の語がパスワード。並びが確かな形だけを伏せて送り、
+    # 語の数や最後の語が違う行(空白を含む値・打ち間違い・NX-OS の `legacy` の無い形)は当てず、行の頭の形(GH-61〜63)で送らない側に落とす
+    MaskPattern(
+        "MSK-188", "*",
+        rf"(?i:{_TYPED_PROMPT}{_TEST_AAA_GROUP} \S+(?: server(?: name)? \S+(?: (?:auth-port|acct-port) \d+)*)? \S+ )(?P<secret>\S+)"
+        rf"(?i: {_TEST_AAA_TAIL}(?: profile \S+)?)", "mask",
+        "test aaa group radius USER <値> legacy", "Cisco IOS",
+        note="端末で打った行。利用者の名前の次の語を伏せる。並びが違う行は送らない",
+    ),
+    MaskPattern(
+        "MSK-189", "*",
+        rf"(?i:{_TYPED_PROMPT}{_DIAG_AUTHSERVER} (?:radius \S+ (?:auto|chap|pap|mschap2?)|ldap \S+|tacacs\+ \S+) \S+ )(?P<secret>\S+)", "mask",
+        "diagnose test authserver ldap SERVER USER <値>", "FortiGate",
+        note="端末で打った行。利用者の名前の次の語を伏せる。並びが違う行は送らない",
+    ),
+    MaskPattern(
+        "MSK-190", "*", rf"(?i:{_TYPED_PROMPT}test-aaa \S+ )(?P<secret>\S+)(?i: radius-template \S+(?: (?:chap|pap))?)", "mask",
+        "test-aaa USER <値> radius-template TEMPLATE", "Huawei VRP",
+        note="端末で打った行。利用者の名前の次の語を伏せる。並びが違う行は送らない",
+    ),
 )
 
 # --- 利用者に見える説明の英語の版(REQ-259 / ADR-0190 決定3) ---
@@ -1291,6 +1318,9 @@ MASK_NOTES_EN: dict[str, str] = {
     "MSK-185": "A line under `tacacs server <name>`. The same as MSK-184",
     "MSK-186": "A line under `aaa group server ...`. The same as MSK-184",
     "MSK-187": "A line under `aaa server radius dynamic-author`. The same as MSK-184 (a following `server-key ...` is masked with it)",
+    "MSK-188": "A line typed at the terminal. The word after the user name is masked. A line in another order is not sent",
+    "MSK-189": "A line typed at the terminal. The word after the user name is masked. A line in another order is not sent",
+    "MSK-190": "A line typed at the terminal. The word after the user name is masked. A line in another order is not sent",
 }
 # 出どころの英語の版(日本語の出どころだけ。ほかはもともと英語)
 _SOURCES_EN: dict[str, str] = {
@@ -1569,6 +1599,15 @@ GATE_HEADS: tuple[tuple[str, str], ...] = (
     ("GH-58", _guarded(rf"address {_AAA_TAIL}")),
     ("GH-59", _guarded(rf"(?:server|server-private) {_AAA_TAIL}")),
     ("GH-60", _guarded(rf"client {_AAA_TAIL}")),
+    # GH-61〜63 は 2026-12-25(ADR-0282 の追記)。端末で打った認証の確かめのコマンド。表の MSK-188〜190 を引く入口で、当たらない並びは送らない。
+    # GH-61 は IOS の `test aaa group …`・NX-OS の `test aaa server …`・ASA の `test aaa-server authentication …` と、IOS の
+    # `show history all` の `CMD: 'test aaa …`。GH-62 は FortiGate、GH-63 は Huawei
+    (
+        "GH-61",
+        rf"(?:CMD: ')?{_TYPED_PROMPT}(?:(?:{_TEST_AAA_GROUP}|te(?:st?)? aaa? s(?:e(?:r(?:v(?:er?)?)?)?)?) \S+ \S|te(?:st?)? aaa-server authe\S* \S+ \S)",
+    ),
+    ("GH-62", rf"{_TYPED_PROMPT}{_DIAG_AUTHSERVER} \S+ \S+ \S"),
+    ("GH-63", rf"{_TYPED_PROMPT}test-aaa \S+ \S"),
 )
 # 行の頭の形の場所の条件(書き方は UNSENT_FORM_SCOPES と同じ)。ここに無い形はどこでも当てる
 GATE_HEAD_SCOPES: dict[str, str] = {

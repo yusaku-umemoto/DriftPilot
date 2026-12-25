@@ -5,14 +5,28 @@
 // 結果の行は受け取らない。view.result_revision が変わったときだけ ai_result()（AI の答えの部分だけ）を呼ぶ。
 // 比較の設定の欄は無い（form は Python が持つ最後の値を使う）。入力・比較・保存はこの窓からは操作しない。
 
-import { call, on } from "./bridge.js";
+import * as bridge from "./bridge.js";
 import { notice } from "./dialog.js";
 import { text } from "./dom.js";
 import { createAiView } from "./ai_view.js";
+import { switchAiDraft } from "./ai_view.js";
+import { createAiTabs } from "./ai_tabs.js"; // 比較の窓の今のタブについていく（ADR-0294 決定11 / REQ-447 §5-1）
 import "./drop.js"; // ドロップしても既定の動き（ファイルを開く）を止めるだけ。印の要素が無いので Python へは送らない
 
 const $ = (id) => document.getElementById(id);
 const statusMain = $("status-main");
+
+// call と on は、見えているタブの番号を付ける・見えているタブの知らせだけを受ける口（js/ai_tabs.js）
+const tabs = createAiTabs(bridge, {
+  switchTarget,
+  reload: () => reload(),
+  heading: (value) => {
+    $("ai-tab-name").hidden = value === null;
+    text($("ai-tab-name"), value);
+  },
+  dialogs: () => document.querySelectorAll("dialog"),
+});
+const { call, on } = tabs;
 
 let view = null; // いま描いている状態
 // 描いた状態の番号・描いた結果の番号・出した知らせの番号
@@ -76,6 +90,18 @@ function render(next) {
     shown.notice = next.notice.id;
     notice(next.notice.title, next.notice.body, next.notice.ok);
   }
+}
+
+// タブを替える: 今の画面の状態を控えて返し、next（前に返した値。初めてのタブは null）を戻す。状態の番号はタブごとに別なので戻す。
+// 呼び出しの返事を待っている間は呼ばれない（js/ai_tabs.js）
+function switchTarget(next) {
+  const previous = { notice: shown.notice, draft: switchAiDraft(next?.draft ?? null) };
+  view = null;
+  shown.revision = 0;
+  shown.result = 0;
+  shown.notice = next?.notice ?? null;
+  text(statusMain, "");
+  return previous;
 }
 
 // 結果の番号が変わったら ai_result() を呼ぶ。呼んでいる途中なら、終わってからもう1回。
@@ -160,5 +186,6 @@ window.addEventListener("focus", () => {
 });
 
 if (await fillTexts()) {
+  await tabs.start();
   await reload();
 }

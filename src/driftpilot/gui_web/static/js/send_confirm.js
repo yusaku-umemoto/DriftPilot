@@ -14,7 +14,7 @@ import { make, text } from "./dom.js";
 import { appendPagesLines, attachmentBand } from "./attachments_view.js";
 import { renderCards, splitCards } from "./preview_cards.js";
 
-const BODY_KINDS = ["diff", "full", "attachment"]; // 先頭の空行（差分と全文の間の区切り）は欄に出さず、渡すときに戻す
+const BODY_KINDS = ["diff", "full", "attachment", "other"]; // 先頭の空行（差分と全文の間の区切り）は欄に出さず、渡すときに戻す
 
 function area(value, className, readOnly) {
   const el = make("textarea", className, null);
@@ -51,6 +51,8 @@ function newField(piece) {
     className += "pilot-preview-question-input";
   } else if (piece.kind === "attachment") {
     className += "pilot-nowrap pilot-preview-attachment-text";
+  } else if (piece.kind === "other") {
+    className += "pilot-nowrap pilot-preview-diff pilot-preview-other";
   } else {
     className += `pilot-nowrap pilot-preview-${piece.kind}`;
   }
@@ -107,6 +109,17 @@ function attachmentsBox(attachments, fields) {
     }
     box.append(list);
   }
+  return box;
+}
+
+// ほかのタブの比較も送るときの一覧と添え書き（REQ-449）。名前と文は Python が決めた物を textContent で出すだけ。
+function othersBox(others) {
+  const box = make("section", "pilot-band pilot-band--warning pilot-preview-others", null);
+  const inner = make("div", "pilot-band-body", null);
+  const list = make("ul", "pilot-preview-others-list", null);
+  list.append(...others.rows.map((row) => make("li", "pilot-lines", row)));
+  inner.append(make("strong", "pilot-band-title", others.title), list, make("span", "pilot-band-text", others.note));
+  box.append(inner);
   return box;
 }
 
@@ -177,6 +190,9 @@ export function buildSendConfirm(preview, deps) {
   if ((preview.send_band === null || preview.send_band === undefined) && preview.unmasked !== null) {
     body.push(make("p", "pilot-band pilot-band--warning", preview.unmasked)); // 秘密語を伏せずに送る（ADR-0270 決定2）
   }
+  if (preview.others !== null && preview.others !== undefined) {
+    body.push(othersBox(preview.others));
+  }
   if (preview.notes.length > 0) {
     body.push(make("p", "pilot-lines", preview.notes.join("\n")));
   }
@@ -210,6 +226,12 @@ export function buildSendConfirm(preview, deps) {
   if (preview.parts !== null) {
     diffHandles = diffBox(preview, fields);
     main.append(diffHandles.box);
+    // 別の比較（読むだけ。自分の差分などは上で今までどおり直せる）
+    for (const field of fields.filter((item) => item.piece.kind === "other")) {
+      const section = make("section", "pilot-preview-box pilot-preview-box--diff", null);
+      section.append(make("p", "pilot-preview-box-title", field.piece.title), field.el);
+      main.append(section);
+    }
   } else {
     // 部分に分けない確認（追加の質問で全文を送る前の確認）は、今の読むだけの 1 つの欄
     const box = make("section", "pilot-preview-box pilot-preview-box--diff", null);

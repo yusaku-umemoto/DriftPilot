@@ -345,5 +345,20 @@ export function createVoice(options) {
     }
   }
 
-  return { start, render, flush, dismiss };
+  // 欄の持ち主（比較の窓のタブ）を替える（REQ-447 §5-1）。ためた文字と入れた部分の記録を前の持ち主の分として返し、
+  // next（前に返した値。無ければ null）の分を戻す。2 つのボタンは消す
+  function switchTarget(next) {
+    const previous = { pending: pending.splice(0), placed: Array.from(placed) };
+    placed.clear();
+    dismiss();
+    if (next !== null) {
+      pending.push(...next.pending);
+      for (const [id, record] of next.placed) {
+        placed.set(id, record);
+      }
+    }
+    return previous;
+  }
+
+  return { start, render, flush, dismiss, switchTarget };
 }

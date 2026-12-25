@@ -1,8 +1,9 @@
 """pywebview の窓をまたいで共有する物(REQ-105 §2.3・REQ-106 §2)。比較の窓が1つ作り、窓の Python の側に渡す。
 
-- 門(RunGate。比較と一括比較を同時に走らせない。ADR-0029 決定9)。RunGate は「メインスレッドからだけ触る」物だが、
-  pywebview の js_api は別々のスレッドで動くので、RunGate に触るのはこのロックの中だけにする。RunGate の中身は変えない。
-  subscribe は使わない(門が変わったら、変えた窓が gate_changed を呼び、ほかの窓へ知らせて読み直させる)
+- 門(RunSlots。ADR-0029 決定9・ADR-0294 決定5・13・14)。比較は全部の窓を通して同時に 1 つ(ほかが比較中なら順番待ち)、
+  AI の送信は別の窓なら同時に 3 つまで(CLI の形式は CLI どうしで 1 つ)、一括比較は誰も動いていないときだけ取れる。
+  pywebview の js_api は別々のスレッドで動くので、RunSlots に触るのはこのロックの中だけにする(RunSlots も自分の Lock を持つ)。
+  subscribe は使わない(門が変わったら、変えた窓が gate_changed を呼ぶ。gate_changed は番が来た窓を呼んでから、ほかの窓へ知らせて読み直させる)
 - 設定の窓(比較の画面と一括比較の画面の「設定…」で開く。1つだけ。ADR-0176 決定4)。開いていれば前に出す。
   比較の窓を閉じたら一緒に閉じる(wx の親子の窓と同じ)。設定の窓で保存できたら、開いている比較の窓と一括比較の窓へ知らせる
 - 一括比較の窓(比較の画面の「一括比較…」で開く。1つだけ。REQ-106)。開いていれば前に出す。比較の窓を閉じたら一緒に閉じる
@@ -51,7 +52,7 @@ from driftpilot.gui_web.settings_change import NOTICE, SettingsChange
 from driftpilot.messages import AI_PANE_TITLE, BATCH_TITLE, LOG_VIEW_TITLE, SETTINGS_TITLE, update_notice_text
 from driftpilot.update import STATE_NEWER, UpdateStatus, check_latest
 from driftpilot.update.apply import write_started_ok
-from driftpilot.screen_model.worker import RunGate
+from driftpilot.screen_model.worker import AiTicket, RunSlots
 
 if TYPE_CHECKING:  # compare_api は session を読むので、型の注記のときだけ読む
     from driftpilot.gui_web.compare_api import CompareApi
@@ -102,7 +103,8 @@ class WebSession:
     watch_drop は一括比較の窓の読み込みの後にドロップを受ける関数(app.watch_drop。窓と Python の側の _on_drop を渡す。
     REQ-115)。省くとドロップを受けない。
     ai_window は AI の窓の create_window に足す引数(url・大きさ・位置・min_size・text_select。app.run が渡す。ADR-0160 決定2)。
-    ai_api は AI の窓の Python の側を作る関数(比較の窓の CompareApi を受け取る。開くたびに新しく作る。テストで差し替える)。
+    ai_api は AI の窓の Python の側を作る関数(比較の窓の Python の側を受け取る。pywebview ではタブの入口 CompareTabsApi。
+    開くたびに新しく作る。テストで差し替える)。
     log_view_window は「ログを見る」の窓の create_window に足す引数(url・大きさ・位置・min_size・text_select。app.run が渡す。
     ADR-0248 決定2)。log_view_api はその窓の Python の側を作る関数(開くたびに新しく作る。テストで差し替える)。
     update_fetch は起動したときの新しい版の確かめでつなぐ関数(REQ-252 §5。None なら check_latest の既定。テストは偽物を渡す)。
@@ -137,7 +139,7 @@ class WebSession:
     ) -> None:
         self._app_icon = app_icon
         self.lock = threading.RLock()
-        self._gate = RunGate()
+        self._gate = RunSlots()
         self._create_window = create_window or _webview_create_window
         self._settings_window = dict(settings_window or {})
         self._settings_api = settings_api
@@ -278,6 +280,7 @@ class WebSession:
     # --- 門 ---
 
     def free_for(self, who: object) -> bool:
+        """who が走らせてよいか(誰も動いていないか、who 自身だけが動いている。一括比較の側の口)。"""
         with self.lock:
             return self._gate.free_for(who)
 
@@ -286,6 +289,7 @@ class WebSession:
             return self._gate.acquire(who)
 
     def release(self, who: object) -> None:
+        """who の持ち物と待ちを全部返す(比較・AI の枠・順番待ち・送る文を作る段・一括比較)。返した後は gate_changed を呼ぶ(番が来た窓を動かす)。"""
         with self.lock:
             self._gate.release(who)
 
@@ -293,6 +297,37 @@ class WebSession:
     def owner(self) -> object | None:
         with self.lock:
             return self._gate.owner
+
+    # 比較の窓の側の口(ADR-0294)。RunSlots へそのまま渡す
+
+    def batch_running(self, who: object) -> bool:
+        """who 以外の一括比較が走っているか(比較の窓の「押せる・押せない」。ほかの比較の窓が動いていても押せる〈順番待ちに入る〉)。"""
+        with self.lock:
+            return self._gate.batch_running(who)
+
+    def begin_compare(self, who: object, on_turn: Callable[[], None]) -> str:
+        with self.lock:
+            return self._gate.begin_compare(who, on_turn)
+
+    def leave_compare_queue(self, who: object) -> None:
+        with self.lock:
+            self._gate.leave_compare_queue(who)
+
+    def enter_ai(self, who: object, cli: bool) -> AiTicket | None:
+        with self.lock:
+            return self._gate.enter_ai(who, cli)
+
+    def swap_to_ai(self, who: object, cli: bool) -> AiTicket:
+        with self.lock:
+            return self._gate.swap_to_ai(who, cli)
+
+    def abandon_ai(self, ticket: AiTicket) -> None:
+        with self.lock:
+            self._gate.abandon(ticket)
+
+    def preview_hold(self, who: object) -> bool:
+        with self.lock:
+            return self._gate.preview_hold(who)
 
     def watch(self, who: object, changed: Callable[[], None]) -> None:
         """門が変わったときに呼ぶ関数(窓へ知らせて読み直させる)。who が変えたときは呼ばない。"""
@@ -305,7 +340,11 @@ class WebSession:
             self._watchers = [(owner, changed) for owner, changed in self._watchers if owner is not who]
 
     def gate_changed(self, who: object) -> None:
-        """who が門を取った・返した後に呼ぶ(ロックの外で)。ほかの窓へ知らせる。知らせの失敗は握りつぶす。"""
+        """who が門を取った・返した後に呼ぶ(ロックの外で)。番が来た窓を呼んでから、ほかの窓へ知らせる。知らせの失敗は握りつぶす。
+
+        番が来た窓が始められずに門を返したときも、次の番をここで続けて回す(ADR-0294 決定13)。
+        """
+        self._run_turns()
         with self.lock:
             others = [changed for owner, changed in self._watchers if owner is not who]
         for changed in others:
@@ -313,6 +352,19 @@ class WebSession:
                 changed()
             except Exception:  # noqa: BLE001 - 閉じた窓への知らせの失敗は捨てる
                 pass
+
+    def _run_turns(self) -> None:
+        """比較の順番が来た窓の関数を、ロックの外で順に呼ぶ(窓は今の状態で始め直し、始められなければ門を返す)。"""
+        while True:
+            with self.lock:
+                turns = self._gate.pending_turns()
+            if not turns:
+                return
+            for owner, turn in turns:
+                try:
+                    turn()
+                except Exception:  # noqa: BLE001 - 始め直しの失敗で門を持ったまま止まらないよう返す
+                    self.release(owner)
 
     # --- 比較の窓 ---
 
@@ -354,17 +406,21 @@ class WebSession:
             batch[1]._closed()  # 実行中なら中止を頼む。門はワーカーが戻ったときに返す
             _destroy(batch[0])
 
-    def handoff(self, handoff: Any, answer: Any = None) -> bool:
+    def handoff(self, handoff: Any, answer: Any = None) -> bool | str:
         """一括比較の「比較画面で開く」。比較の窓の入力欄と設定を埋めて比べ(答えの有無によらず。ADR-0216 決定3)、比較の窓を前に出す。
         比較の窓が無ければ False。
 
         answer はその組の AI の答え(batch_model.HandedAnswer。無ければ None)。比較の窓が比べ直して、差分が同じときだけ使う(ADR-0170)。
+        タブの上限で開けないときは、比較の窓は前に出さず、押した一括比較の窓に出す文を返す(REQ-448 §3)。
         """
         with self.lock:
             compare = self._compare if not self._compare_closed else None
         if compare is None:
             return False
-        if compare[1]._load_handoff(handoff, answer):
+        loaded = compare[1]._load_handoff(handoff, answer)
+        if isinstance(loaded, str):
+            return loaded
+        if loaded:
             _bring_to_front(compare[0])
         return True
 

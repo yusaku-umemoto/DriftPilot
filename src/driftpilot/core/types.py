@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     )
     from driftpilot.diff_engine.exposure_check import ExposureNotice, ExposureSide
     from driftpilot.diff_engine.normalization import ExclusionReason
-from driftpilot.llm_analyzer.types import LlmAnalysis
+from driftpilot.llm_analyzer.types import LlmAnalysis, SentCompare
 from driftpilot.raw_keys import DEFAULT_RAW_OPTIONS, RawOptions
 from driftpilot.segmentation import InputNote, Segment, SplitResult
 
@@ -152,6 +152,15 @@ class AutoPlatform:
 
 
 @dataclass(frozen=True)
+class AddedCompares:
+    """最初の送信で足した別の比較(REQ-449)。title は題、text は送った節の全部(伏せた後。repr に出さない)。"""
+
+    title: str
+    text: str = field(repr=False)
+    compares: tuple[SentCompare, ...] = ()
+
+
+@dataclass(frozen=True)
 class Conversation:
     """比較の窓での AI とのやり取り(ADR-0179 決定2)。保存の result.conversation に入る。差分の判定には使わない。
 
@@ -166,6 +175,10 @@ class Conversation:
     # 会話に足した差分(REQ-434 / ADR-0285 決定8)。(質問の位置, 題, 送った形の節の文)の並び。質問の位置は turns の番号で、その質問の直前に足した。
     # 足した差分が無い会話は空(保存のバイトは今と同じ)
     added: tuple[tuple[int, str, str], ...] = ()
+    # 足した差分のうち、別の比較を足した件(REQ-449)。(質問の位置, 足したタブの並び)。題と文は added の同じ位置の件が持つ
+    added_compares: tuple[tuple[int, tuple[SentCompare, ...]], ...] = ()
+    # 最初の送信で足した別の比較(REQ-449)。その文は AI に送った文(llm.payload)に入っている。吹き出しと保存にだけ使う
+    first_added: AddedCompares | None = None
 
 
 @dataclass(frozen=True)

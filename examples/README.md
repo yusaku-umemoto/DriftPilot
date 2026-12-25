@@ -38,7 +38,7 @@ driftpilot compare examples/fujitsu-sir/before.txt examples/fujitsu-sir/after.tx
 Compare every command in two terminal logs, reading `show` output as tables:
 
 ```bash
-driftpilot compare examples/logs/before.log examples/logs/after.log --all-segments --platform cisco_ios
+driftpilot compare examples/logs/before.log examples/logs/after.log --all-segments --platform cisco_ios --kind auto
 ```
 
 Preview the masked text that AI analysis would send. Nothing is sent and no API key is needed:
@@ -74,7 +74,7 @@ DriftPilot を試すための、変更前と変更後の小さな組です。値
 
 - `driftpilot compare examples/cisco/before.cfg examples/cisco/after.cfg` — 意味の比較と行の比較
 - `--platform auto` — 機種を中身から決めます（FortiGate・Si-R の例で使います）
-- `driftpilot compare examples/logs/before.log examples/logs/after.log --all-segments --platform cisco_ios` — 端末のログの全部のコマンドを比べます（show は表で）
+- `driftpilot compare examples/logs/before.log examples/logs/after.log --all-segments --platform cisco_ios --kind auto` — 端末のログの全部のコマンドを比べます（show は表で）
 - `--mode raw --llm-dry-run` — AI に送る文（マスキング後）を出します。送信はせず、API キーも要りません
 
 `driftpilot compare` は、差分があると終了コード 1 で終わります（`diff` と同じ）。

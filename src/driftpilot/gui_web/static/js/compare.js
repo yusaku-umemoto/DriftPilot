@@ -32,7 +32,23 @@ import { createStatusLine, createStatusProgress, PROGRESS_TEXT_KEYS } from "./st
 import { fillRawOptions, readRawOptions } from "./raw_options.js"; // 単純比較の設定の欄（REQ-227 / ADR-0166。設定の窓と同じ部品）
 import { openRuleAiWith } from "./raw_options.js"; // 右クリックから「AI に式を頼む…」の小さな窓を値を入れて開く（REQ-360）
 import { digitRule, escapeRegex, ignoreLineRule, ruleFits } from "./raw_rule_text.js"; // 右クリックから足すルールの式（REQ-366 §2〜§4）
+import { createRawFollow } from "./raw_follow.js"; // 「いつも効く設定」の帯とボタン（REQ-361・ADR-0294 の追記）
 import { createResultLoader } from "./result_load.js"; // 結果の受け取り方（表が変わっていなければ AI の答えだけ。REQ-439 / ADR-0289）
+import {
+  allTableCells,
+  allTableLayout,
+  buildMultiRows,
+  checkCall,
+  clickCall,
+  drawTreeState,
+  keepCursor,
+  keyCall,
+  placeDeviceColumn,
+  stateTableCells,
+  stateTableLayout,
+  treeItems,
+  treeKey,
+} from "./device_tree.js"; // 左の一覧の「機器 → コマンド」の 2 段（REQ-445 / ADR-0295 決定4）
 import "./drop.js"; // ファイルのドロップを印の要素へ送る（REQ-205 / ADR-0147）
 import { playSplash, replayOnce, revealCharacters } from "./character.js"; // キャラクターの絵（ADR-0174 / REQ-236）
 
@@ -54,6 +70,7 @@ const DIALOG_TEXTS = [
   "compare.multi.paired_by_hand", // 手で組にした組の印（REQ-269）
   "compare.multi.show_raw", // show を単純比較で出した組の印（REQ-282）
   "compare.multi.show_both", // show を表と単純比較の両方で出した組の印（REQ-282）
+  "compare.multi.col.device", // 複数の機器のログのときに足す「機器」の列の見出し（REQ-445）
   "log_view.find.count", // 「探す」の行の件数（ログビューアーの文を使い回す。REQ-396）
   "log_view.find.none",
   "compare.raw.prompt_row", // 単純比較の表の一番上の見出しの行（元の行）の読み上げの名前（REQ-380）
@@ -77,8 +94,6 @@ const DIALOG_TEXTS = [
   "compare.structured.detail.hide_same",
   "compare.structured.detail.only_same",
 ];
-// 一覧の行の show_method（Python が決める）から、印の文のキーを引く（REQ-282）
-const SHOW_METHOD_MARKS = { raw: "compare.multi.show_raw", both: "compare.multi.show_both" };
 // 列の幅の境目を付ける 5 つの表（REQ-224 / ADR-0163）。fill は残りを埋める列の番号（無ければ最後の列）、fillMin はその最低の幅（px）。
 // multi-table の fill は先頭の「AI に送る」のチェックの列を出しているときの番号（出していないときは 1 つ前。REQ-265）
 const COLUMN_TABLES = [
@@ -98,6 +113,9 @@ const AI_FORM_METHODS = new Set([
   "ask_follow_up",
   "answer_preview",
   "set_full_text",
+  "set_others_open",
+  "set_other_tab",
+  "set_other_full",
   "set_send_masked",
   "use_ai_profile",
   "use_prompt_profile",
@@ -131,6 +149,7 @@ const shown = {
   notice: null,
   multi: null,
   send: null, // 描いた一覧に「AI に送る」の列があったか（REQ-265）
+  selected: null, // 描いた一覧で Python が選んでいた行の番号（変わったら、矢印のキーで見出しに置いた印を消す。REQ-445）
   all: null, // 描いた「全部」のタブの行の番号
   state: null, // 描いた「状態の変化」のタブの行の番号（Python の view.multi.state_revision。REQ-407）
   tab: null, // 移したタブの番号（Python の tab_revision）
@@ -505,6 +524,17 @@ function renderCharacters(next) {
   }
 }
 
+// 「いつも効く設定」の帯。「読み込む」は「いつも効く設定に戻す」（REQ-361 §3）、「比べ直す」は「比較実行」と同じ処理
+// （Python が新しい設定を読み込んでから比べる。ADR-0294 の 2026-12-25 の追記）。帯は Python が消す
+const rawFollow = createRawFollow({
+  band: $("raw-follow"),
+  message: $("raw-follow-text"),
+  load: $("raw-follow-load"),
+  recompare: $("raw-follow-recompare"),
+  onLoad: async () => handle(await call("reset_raw_options")),
+  onRecompare: () => act("run"),
+});
+
 // 単純比較の設定（ADR-0166 / REQ-227 §11）。欄は番号が変わったときだけ入れ直す（打っている途中の文字を消さない）。
 // 誤りの文・見出しの横の要約・窓の下の行（全文は title にも）は文字として描く
 function renderRawOptions(next) {
@@ -517,11 +547,7 @@ function renderRawOptions(next) {
   problems.hidden = raw.problems.length === 0;
   text(problems, raw.problems.join("\n"));
   text($("raw-options-summary"), raw.summary);
-  // 設定の窓で保存した設定を受けたときの帯（REQ-361）。ボタンは load が真のときだけ（文は textContent）
-  const follow = next.raw_follow;
-  $("raw-follow").hidden = follow === null;
-  text($("raw-follow-text"), follow === null ? "" : follow.text);
-  $("raw-follow-load").hidden = follow === null || !follow.load;
+  rawFollow.render(next.raw_follow, next.can_run); // 設定の窓で保存した設定を受けたときの帯（REQ-361）
   const line = $("raw-settings-line");
   line.hidden = next.raw_settings_line === null;
   text(line, next.raw_settings_line);
@@ -673,6 +699,8 @@ function renderMulti(multi, resultRevision) {
   if (multi === null) {
     shown.multi = null;
     shown.send = null;
+    shown.selected = null;
+    treeCursor = null;
     shown.all = null;
     shown.state = null;
     shown.tab = null;
@@ -735,40 +763,32 @@ function renderMulti(multi, resultRevision) {
   // 「AI に送る」の列は、まとめて比べた結果のときだけ出す（開いた保存の結果では multi.send が null。REQ-265 §2）
   const withSend = multi.send !== null;
   setSendColumn(withSend);
-  if (multi.revision !== shown.multi || withSend !== shown.send) {
+  const rebuilt = multi.revision !== shown.multi || withSend !== shown.send;
+  if (rebuilt) {
     shown.multi = multi.revision;
     shown.send = withSend;
+    // 行は device_tree.js が作る（複数の機器のログは機器の見出しの行も。1 台以下は今と同じ行だけ。REQ-445）。文字は textContent だけ
     const fragment = document.createDocumentFragment();
-    for (const row of multi.rows) {
-      const tr = document.createElement("tr");
-      if (withSend) {
-        tr.append(sendCell(row));
-      }
-      const status = make("td", "", row.status);
-      if (row.manual) {
-        // 手で組にした印（REQ-269）。状態の文の後ろに足す。textContent だけで描く
-        status.append(" ", make("span", "pilot-manual-mark", texts["compare.multi.paired_by_hand"]));
-      }
-      if (Object.hasOwn(SHOW_METHOD_MARKS, row.show_method)) {
-        // show の比べ方の印（REQ-282）。「手で組にした」の印があればその後ろに足す。textContent だけで描く
-        status.append(" ", make("span", "pilot-show-method-mark", texts[SHOW_METHOD_MARKS[row.show_method]]));
-      }
-      tr.append(make("td", "", row.name), status, make("td", "pilot-num", row.diffs));
-      tr.title = row.name;
-      if (row.unpaired) {
-        tr.dataset.unpaired = "true";
-      }
-      fragment.append(tr);
-    }
+    fragment.append(...buildMultiRows(make, multi, withSend, texts));
     body.replaceChildren(fragment);
     closeRightMenu(false); // 行を作り直したので、一覧の右クリックのメニューは閉じる（REQ-367）
   }
-  Array.from(body.rows).forEach((tr, index) => {
-    tr.setAttribute("aria-selected", String(index === multi.selected));
-  });
-  drawSendChecks(multi, body);
+  // Python が選んでいる行を変えたとき・行を作り直したとき・見出しが無いときは、矢印のキーで見出しに置いた印を消す（描くための状態だけ。REQ-445 §2）
+  treeCursor = keepCursor(treeCursor, multi, multi.selected !== shown.selected, rebuilt);
+  shown.selected = multi.selected;
+  const trs = Array.from(body.children);
+  for (const tr of trs) {
+    if (tr.dataset.row !== undefined) {
+      tr.setAttribute("aria-selected", String(Number(tr.dataset.row) === multi.selected));
+    }
+  }
+  drawSendChecks(multi, trs);
+  drawTreeState(trs, multi, multi.send !== null && multi.send.enabled === true, treeCursor);
   renderExcluded(multi.excluded || [], multi.restore === true);
 }
+
+// 矢印のキーで見出しに来ている機器の見出しの番号（無ければ null）。描くための状態だけで、Python は知らない
+let treeCursor = null;
 
 // 比べる対象から外した区間（REQ-367 §4）。一覧の下の折りたたみ「外した区間 {n}」。中は名前と「戻す」。0 個なら隠す。
 // 中身が変わったときだけ作り直す。文字は make と textContent だけで入れる（外した順の番号 k を戻す口に渡す。戻せないときは押せない）
@@ -796,25 +816,24 @@ function renderExcluded(excluded, restorable) {
   );
 }
 
-// 行の先頭の「AI に送る」のチェックのセル。状態は描くたびに Python の値で入れる（drawSendChecks）。
-// チェックのセルの中のクリックでは行を選ばない（行の選びとチェックは別の操作）
-function sendCell(row) {
-  const td = make("td", "pilot-check-cell", null);
-  const check = make("input", "pilot-check", null);
-  check.type = "checkbox";
-  check.setAttribute("aria-label", `${texts["compare.multi.col.send"]}: ${row.name}`);
-  check.title = texts["compare.multi.col.send"];
-  check.addEventListener("change", () => {
-    const tr = check.closest("tr");
-    act("set_send_pair", tr.sectionRowIndex, check.checked);
-  });
-  td.append(check);
-  return td;
-}
+// 一覧の行の先頭の「AI に送る」のチェックの変化（行のチェックは set_send_pair、機器の見出しのチェックは set_send_device）。
+// 行はつど作り直すので、変化は tbody で受ける。番号は tr.dataset.row（一覧の行の番号）・tr.dataset.group（見出しの番号）
+$("multi-table").tBodies[0].addEventListener("change", (event) => {
+  const check = event.target;
+  const tr = check instanceof Element ? check.closest("tr") : null;
+  if (tr === null || !check.classList.contains("pilot-check")) {
+    return;
+  }
+  const call = checkCall(tr.dataset, check.checked); // 見出しなら set_send_device、行なら set_send_pair（番号は device_tree.js が決める）
+  if (call !== null) {
+    act(...call);
+  }
+});
 
 // チェックの状態を Python の値（multi.send）で描く。rows は行ごとに true・false・null（送れない組。押せない）。
-// 見出しは全部・一部（途中の印）・なし。押せる組の数とチェックの数から決める（batch.js の drawAllCheck と同じ決まり）
-function drawSendChecks(multi, body) {
+// 見出しは全部・一部（途中の印）・なし。押せる組の数とチェックの数から決める（batch.js の drawAllCheck と同じ決まり）。
+// 機器の見出しのチェックは drawTreeState（Python の値 tree.groups[].send）で描く。trs は tbody の行の並び
+function drawSendChecks(multi, trs) {
   const send = multi.send;
   const all = $("multi-send-all");
   if (send === null) {
@@ -825,15 +844,18 @@ function drawSendChecks(multi, body) {
   all.checked = targets.length > 0 && on === targets.length;
   all.indeterminate = on > 0 && on < targets.length;
   all.disabled = targets.length === 0 || !send.enabled;
-  Array.from(body.rows).forEach((tr, index) => {
+  for (const tr of trs) {
+    if (tr.dataset.row === undefined) {
+      continue;
+    }
     const check = tr.querySelector(".pilot-check-cell .pilot-check");
     if (check === null) {
-      return;
+      continue;
     }
-    const value = send.rows[index] ?? null;
+    const value = send.rows[Number(tr.dataset.row)] ?? null;
     check.checked = value === true;
     check.disabled = value === null || !send.enabled;
-  });
+  }
 }
 
 // 「全部」のタブの行を取って描く（ADR-0152 決定7）。行は result() とは別に取る（行を選ぶたびには取らない）。
@@ -856,15 +878,19 @@ async function loadAllRows() {
         break;
       }
       if (answer.all.revision === shown.all) {
+        // 複数の機器のログのときだけ、「機器」の列をコマンドの左に足す（REQ-445 §3。列の番号は 1 つずつ後ろにずれる）
+        const devices = answer.all.devices === true;
+        const layout = allTableLayout(devices);
+        setDeviceColumn("all-table", layout.deviceAt, devices);
         fillTable(
           "all-table",
           answer.all.rows,
-          (row) => [row.command, row.op, row.category, row.target, row.before, row.after],
-          // 操作の列（1 列目）は鍵から印にし、対象・変更前・変更後（3・4・5 列目）は折り返す（REQ-276）
-          opMarkDecorator(1, [3, 4, 5], answer.all.op_keys),
+          (row) => allTableCells(row, devices),
+          // 操作の列は鍵から印にし、対象・変更前・変更後は折り返す（REQ-276）
+          opMarkDecorator(layout.operation, layout.wrap, answer.all.op_keys),
         );
-        // 変更の行の違う文字に印を付ける（変更前は 5 列目、変更後は 6 列目。行を作ったときに 1 回だけ。REQ-226 §4.2）
-        paintTableMarks("all-table", answer.all.rows, answer.all.marks, 4, 5);
+        // 変更の行の違う文字に印を付ける（変更前・変更後の列。行を作ったときに 1 回だけ。REQ-226 §4.2）
+        paintTableMarks("all-table", answer.all.rows, answer.all.marks, layout.before, layout.after);
         findBar.refresh(); // 「探す」の行が開いていれば、描き直した表で同じ文字を探し直す（REQ-396）
       }
     } while (allAgain);
@@ -895,14 +921,18 @@ async function loadStateRows() {
       }
       if (answer.state.revision === shown.state) {
         const state = answer.state;
+        // 複数の機器のログのときだけ、「機器」の列をコマンドの左に足す（REQ-445 §3）
+        const devices = state.devices === true;
+        const layout = stateTableLayout(devices);
+        setDeviceColumn("state-table", layout.deviceAt, devices);
         fillTable(
           "state-table",
           state.rows,
-          (row) => [row.kind, row.target, row.before, row.after, row.command],
-          // 対象・変更前・変更後・コマンド（2〜5 列目）は折り返す（全コマンド比較結果と同じ形）
+          (row) => stateTableCells(row, devices),
+          // 対象・変更前・変更後・コマンド（機器の列があればそれも）は折り返す（全コマンド比較結果と同じ形）
           (tr) => {
             withTitles(tr);
-            for (const col of [1, 2, 3, 4]) {
+            for (const col of layout.wrap) {
               tr.cells[col].classList.add("pilot-cell-wrap");
             }
           },
@@ -2420,12 +2450,13 @@ function onMultiContextMenu(event) {
   const body = $("multi-table").tBodies[0];
   let tr = element === null ? null : element.closest("#multi-table tbody tr");
   if (tr === null && event.clientX === 0 && event.clientY === 0 && view.multi.selected >= 0) {
-    tr = body.rows[view.multi.selected] || null;
+    tr = Array.from(body.children).find((row) => row.dataset.row === String(view.multi.selected)) ?? null;
   }
-  if (tr === null) {
+  // 機器の見出しの行には右クリックのメニューを出さない（行の番号は tr.dataset.row。見出しは番号に数えない。REQ-445）
+  if (tr === null || tr.dataset.row === undefined) {
     return;
   }
-  const index = tr.sectionRowIndex;
+  const index = Number(tr.dataset.row);
   if (view.multi.exclude !== true || (view.multi.exclude_rows || [])[index] !== true) {
     return;
   }
@@ -2753,6 +2784,40 @@ function bindTableColumns(only = null) {
     const fill = item.fill === undefined ? undefined : item.fill - (1 - lead);
     columnBindings.set(item.id, bindColumnWidths(target, columns, { fill, fillMin: item.fillMin }));
   }
+}
+
+// 「全部」「状態の変化」の表の「機器」の列を足す・外す（複数の機器のログのときだけ。REQ-445 §3）。at は足す位置（列の番号）。
+// setSendColumn と同じく、列を足し引きしてから、幅の部品を止めて境目も作り直してつなぎ直す。幅は決め直す（動かした幅は覚えない）。
+// この 2 つの表には絞り込みも並べ替えも無いので、「探す」（セルの文字を探す）が機器の列にも効く
+const deviceColumns = new Map();
+
+function setDeviceColumn(id, at, visible) {
+  let state = deviceColumns.get(id);
+  if (state === undefined) {
+    const col = document.createElement("col");
+    col.className = "pilot-col-device";
+    const head = make("th", "", texts["compare.multi.col.device"]);
+    head.setAttribute("scope", "col");
+    state = { col, head, shown: false };
+    deviceColumns.set(id, state);
+  }
+  if (visible === state.shown) {
+    return;
+  }
+  const table = $(id);
+  const colgroup = table.querySelector("colgroup");
+  const headRow = table.tHead.rows[0];
+  columnBindings.get(id)?.disconnect();
+  for (const old of headRow.querySelectorAll(".pilot-col-resize")) {
+    old.remove();
+  }
+  placeDeviceColumn(colgroup, headRow, state.col, state.head, at, visible);
+  state.shown = visible;
+  for (const col of colgroup.querySelectorAll("col")) {
+    col.style.width = "";
+  }
+  table.style.width = "";
+  bindTableColumns(id);
 }
 
 // 一覧の「AI に送る」のチェックの列を出す・外す（REQ-265）。列の組み立てが変わるので、幅の部品を止めてから境目も作り直してつなぎ直す
@@ -3248,8 +3313,6 @@ bind("raw-set-aside", () => {
 // 単純比較の設定の欄が変わったら（打ち終わった change・例から足す・置き換えを外す）Python に渡す。値が変われば Python が比較を始める
 $("rawopt-fields").addEventListener("change", () => act("form_changed"));
 bind("rawopt-reset", async () => handle(await call("reset_raw_options")));
-// 帯の「いつも効く設定を読み込む」は「いつも効く設定に戻す」と同じ処理（REQ-361 §3）。帯は Python が消す
-bind("raw-follow-load", async () => handle(await call("reset_raw_options")));
 // 「いつも効く設定に足す」（REQ-361 §5b）。1 回目で Python が足す式の確認（raw_add_confirm）を返したら、dialog.js の confirm で聞き
 // （本文は textContent。既定は「やめる」）、「足す」のときだけ confirmed=true で呼び直す。足すものが無いときは知らせだけ
 bind("rawopt-add-defaults", async () => {
@@ -3273,10 +3336,20 @@ $("multi-table").tBodies[0].addEventListener("click", (event) => {
     return; // 「AI に送る」のチェックのセルでは行を選ばない（チェックは別の操作。REQ-265）
   }
   const tr = event.target.closest("tr");
-  if (tr) {
-    act("select_pair", tr.sectionRowIndex);
+  if (!tr) {
+    return;
   }
+  // 機器の見出しは開く・たたむ（Python が覚える。見出しは行の番号に数えない）、行は選ぶ（操作と番号は device_tree.js の clickCall が決める）
+  const call = clickCall(tr.dataset, treeGroups());
+  if (call === null) {
+    return;
+  }
+  treeCursor = tr.dataset.group !== undefined ? Number(tr.dataset.group) : null;
+  act(...call);
 });
+function treeGroups() {
+  return view !== null && view.multi !== null && view.multi.tree !== null ? view.multi.tree.groups : [];
+}
 // 見出しのチェック: すべて選ぶ・すべて外す（全部チェック済みなら外す。それ以外は選ぶ）。結果は Python の値で描き直す
 $("multi-send-all").addEventListener("change", () => {
   const rows = view !== null && view.multi !== null && view.multi.send !== null ? view.multi.send.rows : [];
@@ -3284,14 +3357,34 @@ $("multi-send-all").addEventListener("change", () => {
   const on = !(targets.length > 0 && targets.every((value) => value));
   act("set_send_all", on);
 });
+// 一覧のキー（REQ-445 §2-4）: 上下で見える行を移る（機器の見出しも通る）、左でたたむ、右で開く、Enter とスペースは押したのと同じ。
+// 次にすることは device_tree.js の treeKey が返す。1 台以下のログは、上下で今と同じように行を移る
 $("multi-wrap").addEventListener("keydown", (event) => {
-  if ((event.key === "ArrowDown" || event.key === "ArrowUp") && view !== null && view.multi !== null) {
-    event.preventDefault();
-    const next = view.multi.selected + (event.key === "ArrowDown" ? 1 : -1);
-    if (next >= 0 && next < view.multi.rows.length) {
-      act("select_pair", next);
-    }
+  const arrow = event.key === "ArrowDown" || event.key === "ArrowUp";
+  // 上下は中のチェックにフォーカスがあっても今まで通り動く。左右・Enter・スペースは一覧そのものにフォーカスがあるときだけ（チェックの操作を奪わない）
+  if (view === null || view.multi === null || (!arrow && event.target !== $("multi-wrap"))) {
+    return;
   }
+  const next = treeKey(treeItems(view.multi), treeCursor, view.multi.selected, event.key);
+  if (next === null) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault(); // 端では動かさない。表のスクロールにもしない（今と同じ）
+    }
+    return;
+  }
+  event.preventDefault();
+  if (next.action === "cursor") {
+    treeCursor = next.group;
+    renderMulti(view.multi, view.result_revision);
+    return;
+  }
+  // 行を選ぶ・見出しを開閉する操作と番号は device_tree.js の keyCall が決める（見出しの開閉では印をその見出しに置く）
+  const call = keyCall(next, treeGroups());
+  if (call === null) {
+    return;
+  }
+  treeCursor = next.action === "toggle" ? next.group : null;
+  act(...call);
 });
 // 組の手での選び直し（REQ-269）。押せるかと、組にして比べるかは Python が決める
 bind("choose-partner", () => choosePartner());

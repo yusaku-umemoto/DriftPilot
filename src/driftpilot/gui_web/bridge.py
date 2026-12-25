@@ -142,5 +142,50 @@ def receive_script(event: dict[str, Any]) -> str:
 
 
 def notify(window: Any, event: dict[str, Any]) -> Any:
-    """Python から画面へ知らせる(進み具合など)。window は pywebview の Window。evaluate_js の戻り値を返す。"""
+    """Python から画面へ知らせる(進み具合など)。window は pywebview の Window。evaluate_js の戻り値を返す。
+
+    window が TabWindow(比較の画面のタブ 1 つ分の窓)なら、タブの番号を付けて本物の窓へ送る。
+    """
+    if isinstance(window, TabWindow):
+        return window._send(event)
     return window.evaluate_js(receive_script(event))
+
+
+# タブの番号を付けた知らせの種類(窓のページと AI の窓が、そのタブの枠・表示へ渡す。REQ-447 §2-4)
+TAB_EVENT = "tab.event"
+
+
+class TabWindow:
+    """本物の窓を包む、比較の画面のタブ 1 つ分の窓(REQ-447 §2-4)。CompareApi には本物の窓の代わりにこれを渡す。
+
+    知らせ(notify)は {"type": "tab.event", "tab": 番号, "event": 元の知らせ} に包んで本物の窓へ送る。ファイルのダイアログと
+    窓を閉じる操作は、本物へそのまま渡す。閉じたタブ(_closed が真)の知らせは捨てる。sent を渡すと、知らせを送るたびに
+    (番号, 元の知らせ)で呼ぶ(タブの名前と印を見直すため)。
+    """
+
+    def __init__(self, window: Any, number: int, sent: Callable[[int, dict[str, Any]], None] | None = None) -> None:
+        self._window = window
+        self._number = number
+        self._sent = sent
+        self._closed = False
+
+    def create_file_dialog(self, *args: Any, **kwargs: Any) -> Any:
+        if self._closed:
+            return None
+        return self._window.create_file_dialog(*args, **kwargs)
+
+    def destroy(self) -> None:
+        self._window.destroy()
+
+    def _close_tab(self) -> None:
+        self._closed = True
+
+    def _send(self, event: dict[str, Any]) -> Any:
+        if self._closed:
+            return None
+        receive_script(event)  # 形の確かめ(type が文字の dict)
+        try:
+            return self._window.evaluate_js(receive_script({"type": TAB_EVENT, "tab": self._number, "event": event}))
+        finally:
+            if self._sent is not None:
+                self._sent(self._number, event)

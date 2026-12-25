@@ -33,6 +33,8 @@ from driftpilot.messages import (
     STRUCTURED_VALUE_NOT_SET,
     auto_platform_line,
     cli_render_applied,
+    cli_render_device_command,
+    cli_render_device_pair,
     cli_render_enabled_rules,
     cli_render_exposure,
     cli_render_pair_head,
@@ -55,7 +57,7 @@ from driftpilot.messages import (
     route_detail_note,
     warning_message,
 )
-from driftpilot.core import SCHEMA_VERSION, CompareOutcome, MultiCompareOutcome, PairResult, SideSegmentation
+from driftpilot.core import SCHEMA_VERSION, CompareOutcome, MultiCompareOutcome, PairResult, SideSegmentation, Unpaired
 from driftpilot.diff_engine import CompareResult, RawCompareResult, SafetyWarning, ShowCompareResult
 from driftpilot.segmentation import Segment
 from driftpilot.value_text import value_text
@@ -169,7 +171,29 @@ def _show_text(result: ShowCompareResult) -> list[str]:
 
 
 def _segment_json(seg: Segment) -> dict[str, Any]:
-    return {"number": seg.number, "command": seg.command, "line_count": seg.line_count, "preamble": list(seg.preamble)}
+    out: dict[str, Any] = {
+        "number": seg.number,
+        "command": seg.command,
+        "line_count": seg.line_count,
+        "preamble": list(seg.preamble),
+    }
+    if seg.device is not None:
+        # 複数の機器のログを機器ごとに分けたときだけ足す(ADR-0295 決定5。1 台以下のログの出力は変えない)
+        out["device"] = seg.device
+    return out
+
+
+def _loose_json(u: Unpaired, with_devices: bool) -> dict[str, Any]:
+    """相手なし・エラーの出力の区間の JSON。機器の名前を持つログのときは device(無い側は null)を足す。"""
+    out = {"side": u.side, **_segment_json(u.segment)}
+    if with_devices:
+        out["device"] = u.device
+    return out
+
+
+def _command_label(seg: Segment, command: str) -> str:
+    """区間の一覧の行に出すコマンド(機器の名前があれば「R1 / コマンド」)。"""
+    return command if seg.device is None else cli_render_device_command(seg.device, command)
 
 
 def _split_json(side: SideSegmentation) -> dict[str, Any]:
@@ -192,7 +216,7 @@ def _split_text(label: str, side: SideSegmentation) -> list[str]:
     for s in split.segments:
         mark = "*" if side.selected is not None and s.number == side.selected.number else " "
         command = s.command if s.command is not None else CLI_RENDER_UNKNOWN_COMMAND
-        lines.append(cli_render_segment_line(mark, s.number, command, s.line_count))
+        lines.append(cli_render_segment_line(mark, s.number, _command_label(s, command), s.line_count))
         if s.preamble:
             lines.append(cli_render_preamble(" | ".join(p.strip() for p in s.preamble)))
     return lines
@@ -291,26 +315,46 @@ def _payload(outcome: CompareOutcome) -> dict[str, Any]:
     return payload
 
 
+def _pair_json(pair: PairResult, with_devices: bool) -> dict[str, Any]:
+    """組 1 つの JSON(1 組の JSON と同じ形)。機器の名前を持つログのときは devices(前と後。名前が無い側は null)を足す。"""
+    out = _payload(pair.outcome)
+    if with_devices:
+        out["devices"] = {"before": pair.before_device, "after": pair.after_device}
+    return out
+
+
 def to_json_all(outcome: MultiCompareOutcome) -> str:
     """--all-segments の JSON。results の各要素は1組の JSON と同じ形、unpaired の各要素は候補の要素と同じ形。"""
+    with_devices = outcome.has_devices
     payload = {
         "schema_version": SCHEMA_VERSION,
         "status": outcome.status,
-        "results": [_payload(p.outcome) for p in outcome.pairs],
-        "unpaired": [{"side": u.side, **_segment_json(u.segment)} for u in outcome.unpaired],
+        "results": [_pair_json(p, with_devices) for p in outcome.pairs],
+        "unpaired": [_loose_json(u, with_devices) for u in outcome.unpaired],
     }
     if outcome.error_outputs:
         # 組から外したエラーの出力の区間があるときだけ足す(ADR-0195 決定1。unpaired と同じ項目だけで、本文は入れない)
-        payload["error_output"] = [{"side": u.side, **_segment_json(u.segment)} for u in outcome.error_outputs]
+        payload["error_output"] = [_loose_json(u, with_devices) for u in outcome.error_outputs]
     if outcome.single_log:
         # 1つのログの中で組にしたとき(ADR-0152 決定2)だけ足す。unpaired は1回だけのコマンドとコマンド不明の区間
         payload["single_log"] = True
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def _loose_label(u: Unpaired, with_devices: bool) -> str:
+    """相手なし・エラーの出力の行のコマンド(機器の名前を持つログのときは「R1 / コマンド」。名前が無い側は「（機器の名前なし）」)。"""
+    command = u.segment.command if u.segment.command is not None else CLI_RENDER_UNKNOWN_COMMAND
+    if not with_devices:
+        return command
+    return cli_render_device_command(cli_render_device_pair(u.device, u.device), command)
+
+
 def pair_label(index: int, pair: PairResult) -> str:
     """組の見出しの名前(「1. show version」)。標準エラーの文にも使う。"""
-    return f"{index}. {pair.command if pair.command is not None else CLI_RENDER_UNKNOWN_COMMAND}"
+    command = pair.command if pair.command is not None else CLI_RENDER_UNKNOWN_COMMAND
+    if pair.before_device is None and pair.after_device is None:
+        return f"{index}. {command}"
+    return f"{index}. {cli_render_device_command(cli_render_device_pair(pair.before_device, pair.after_device), command)}"
 
 
 def to_text_all(outcome: MultiCompareOutcome) -> str:
@@ -323,12 +367,12 @@ def to_text_all(outcome: MultiCompareOutcome) -> str:
     if outcome.unpaired:
         out.append(CLI_RENDER_UNPAIRED_HEAD)
         for u in outcome.unpaired:
-            command = u.segment.command if u.segment.command is not None else CLI_RENDER_UNKNOWN_COMMAND
+            command = _loose_label(u, outcome.has_devices)
             out.append(cli_render_unpaired_line(u.side == "before", u.segment.number, command, u.segment.line_count))
     if outcome.error_outputs:
         out.append(CLI_RENDER_ERROR_OUTPUT_HEAD)
         for u in outcome.error_outputs:
-            command = u.segment.command if u.segment.command is not None else CLI_RENDER_UNKNOWN_COMMAND
+            command = _loose_label(u, outcome.has_devices)
             out.append(cli_render_unpaired_line(u.side == "before", u.segment.number, command, u.segment.line_count))
     return visible("\n".join(out))
 

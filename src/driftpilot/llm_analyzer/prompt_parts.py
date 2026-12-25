@@ -21,10 +21,11 @@ DIFF = "diff"
 FULL = "full"
 FILE_NAMES = "file_names"  # 組の案を聞く文のファイル名の欄(REQ-313)
 ATTACHMENT = "attachment"  # 文字の添付の節 1 つ(伏せずに送る。ADR-0276 決定4・追記 2026-12-12。REQ-411・423。REQ-431 から添付ごと)
+OTHER = "other"  # ほかのタブの比較を足した節(読むだけ。REQ-449 / ADR-0294 決定7)
 EDITABLE_KINDS = (INSTRUCTION, QUESTION, DIFF, FULL)
-READ_ONLY_KINDS = (FILE_NAMES, ATTACHMENT)
+READ_ONLY_KINDS = (FILE_NAMES, ATTACHMENT, OTHER)
 # 位置で区切る範囲の種類(範囲の外は指示の部分になる)
-SPAN_KINDS = (QUESTION, DIFF, FULL, ATTACHMENT)
+SPAN_KINDS = (QUESTION, DIFF, FULL, ATTACHMENT, OTHER)
 # 空と長さの確かめ(check_typed_text。ADR-0287)に通す直せる部分の種類。差分・全文は通さない(打ったまま送る。ADR-0284 決定3)
 CHECKED_KINDS = (INSTRUCTION, QUESTION)
 _KINDS = (*EDITABLE_KINDS, *READ_ONLY_KINDS)
@@ -82,7 +83,7 @@ class PromptParts:
 
     @classmethod
     def from_spans(cls, text: str, spans: Sequence[tuple[int, int, str]]) -> "PromptParts":
-        """text を、範囲 spans((始まり, 終わり, 種類 QUESTION・DIFF・FULL・ATTACHMENT)。位置の順で重ならない)で区切る。
+        """text を、範囲 spans((始まり, 終わり, 種類 QUESTION・DIFF・FULL・ATTACHMENT・OTHER)。位置の順で重ならない)で区切る。
 
         範囲の外は指示の部分(空なら作らない)。差分・全文・添付の範囲どうしの間に挟まる文が空白と改行だけ(差分と全文の間の区切りの空行)のときは、
         後ろの範囲の中に入れる(後ろの範囲を前へ広げる)。質問の範囲の前は広げない。文があるとき(利用者のひな形で差分の後ろに書いた指示)は

@@ -15,9 +15,21 @@ from driftpilot.llm_analyzer.prompt_parts import InstructionEdit, PromptParts
 if TYPE_CHECKING:  # api_error は redact → payload → types を読む(循環を避けて型の注記だけ)
     from driftpilot.llm_analyzer.api_error import ApiErrorText
     from driftpilot.llm_analyzer.attachments import Attachment, AttachmentPlan
+    from driftpilot.llm_analyzer.other_compare import OtherBlock, OtherCompares
 
 # 値の元は driftpilot.llm_constants(画面のラベル「1 組あたり（既定 100 件）」も同じ値から作る。ADR-0167)
 from driftpilot.llm_constants import DEFAULT_MAX_DIFFS, DEFAULT_MAX_PROMPT_CHARS, is_prompt_chars
+
+
+
+@dataclass(frozen=True)
+class SentCompare:
+    """会話に足した別の比較 1 つ(REQ-449)。name は送った形の名前、diffs は送った差分の件数、full は全文も送ったか。"""
+
+    name: str
+    diffs: int
+    full: bool
+
 
 LlmStatus = Literal["done", "skipped"]
 # 未実施の理由。分岐には status を使い、reason は表示用(docs/notes/req-13-core.md の列挙の区分)
@@ -202,6 +214,10 @@ class LlmRequest:
     # 送る前の確認に出す材料(AttachmentPlan: 送るファイル・文字の添付・送らない添付の名前と理由の種類)を受け取る。
     # 添付があるときだけ、on_prompt_parts と同じ所で呼ぶ。比べるとき・表示するときには使わない。受け取り口の失敗は握りつぶす
     on_attachments: "Callable[[AttachmentPlan], None] | None" = field(default=None, compare=False, repr=False)
+    # ほかのタブの比較(REQ-449 / ADR-0294 決定4)。None なら今と同じ文。値・名前を repr に出さない
+    others: "OtherCompares | None" = field(default=None, repr=False)
+    # 組み立てた別の比較の節と集計を受け取る(送る前の確認と保存に使う)。受け取り口の失敗は握りつぶす
+    on_others: "Callable[[OtherBlock], None] | None" = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         from driftpilot.llm_analyzer.attachments import Attachment  # attachments が client を読むため、使うときに読む

@@ -24,7 +24,8 @@ from driftpilot.gui_web.attachment_list import item_view, pages_texts, reason_te
 from driftpilot.llm_analyzer import PromptParts
 from driftpilot.llm_analyzer.attachments import Attachment, AttachmentPlan, Refusal
 from driftpilot.llm_analyzer.prompt import LOOK_RULES
-from driftpilot.llm_analyzer.prompt_parts import ATTACHMENT, DIFF, EDITABLE_KINDS, FULL, INSTRUCTION, QUESTION
+from driftpilot.llm_analyzer.other_compare import OtherBlock
+from driftpilot.llm_analyzer.prompt_parts import ATTACHMENT, DIFF, EDITABLE_KINDS, FULL, INSTRUCTION, OTHER, QUESTION
 from driftpilot.llm_analyzer.types import LlmAnalysis
 from driftpilot.llm_settings import LlmSettings
 from driftpilot.messages import (
@@ -43,6 +44,9 @@ from driftpilot.messages import (
     LLM_PREVIEW_FULL,
     LLM_PREVIEW_INSTRUCTIONS_FOLD,
     LLM_PREVIEW_MASKED_MARK,
+    LLM_PREVIEW_OTHER,
+    LLM_PREVIEW_OTHERS_SAVED,
+    LLM_PREVIEW_OTHERS_TITLE,
     LLM_PREVIEW_PAYLOAD,
     LLM_PREVIEW_QUESTION,
     LLM_PREVIEW_RESET,
@@ -55,6 +59,9 @@ from driftpilot.messages import (
     LLM_PREVIEW_VIEW_AS_CARDS,
     llm_full_text_preview,
     llm_preview_attach_count,
+    llm_preview_other_omitted,
+    llm_preview_other_row,
+    llm_preview_other_unsent,
     llm_preview_diff_title,
     llm_preview_summary_line,
 )
@@ -64,6 +71,7 @@ _PART_TITLES = {
     INSTRUCTION: LLM_PREVIEW_INSTRUCTIONS_FOLD,  # 指示の部分は全部、たたんだ 1 つの枠「AI への指示」に並べる(画面がまとめる)
     QUESTION: LLM_PREVIEW_QUESTION,
     FULL: LLM_PREVIEW_FULL,
+    OTHER: LLM_PREVIEW_OTHER,
     ATTACHMENT: LLM_PREVIEW_ATTACHMENT,
 }
 
@@ -201,6 +209,36 @@ def preview_dict(
     }
 
 
+def others_view(block: OtherBlock) -> dict[str, Any]:
+    """確認の窓に出す、足すタブの一覧と添え書き(REQ-449 §5)。名前は送る形。"""
+    return {
+        "title": LLM_PREVIEW_OTHERS_TITLE,
+        "rows": [llm_preview_other_row(row.name, row.diffs, row.full) for row in block.rows],
+        "note": LLM_PREVIEW_OTHERS_SAVED,
+    }
+
+
+def _add_others(preview: dict[str, Any], held: tuple[int, OtherBlock] | None, number: int) -> None:
+    """確認の番号と組の足すタブがあれば、一覧と、省いた差分・送れない行の注記を足す(ADR-0294 の 2026-12-25 の追記)。
+
+    注記は自分のタブの注記の後ろに、タブの名前を付けて出す。省いた差分があれば、上限を変えられる場所も 1 回だけ添える。
+    """
+    if held is None or held[0] != number:
+        return
+    rows = held[1].rows
+    preview["others"] = others_view(held[1])
+    notes = list(preview["notes"])
+    notes += [llm_preview_other_omitted(row.name, row.omitted) for row in rows if row.omitted]
+    if any(row.omitted for row in rows) and LIMITS_SCREEN_HINT not in notes:
+        notes.append(LIMITS_SCREEN_HINT)
+    notes += [
+        llm_preview_other_unsent(row.name, row.unsent, row.context, row.full_unsent)
+        for row in rows
+        if row.unsent or row.context or row.full_unsent
+    ]
+    preview["notes"] = notes
+
+
 class PartsSink:
     """送らない1回目の要求の on_prompt_parts(REQ-266)。組み立てた送る文の部分を受け取って持つだけ(ワーカーのスレッドから呼ばれる)。"""
 
@@ -208,6 +246,11 @@ class PartsSink:
         self.parts: PromptParts | None = None
         # 同じ要求の on_attachments が受け取った、送る添付・送らない添付の分け方(選んだページだけの PDF を含む。REQ-438)
         self.attachments: AttachmentPlan | None = None
+        # 同じ要求の on_others が受け取った、ほかのタブの比較の節と集計(REQ-449)
+        self.others: OtherBlock | None = None
+
+    def on_others(self, block: OtherBlock) -> None:
+        self.others = block
 
     def __call__(self, parts: PromptParts) -> None:
         self.parts = parts
@@ -245,6 +288,8 @@ class AnalysisConfirm:
     workdir: tuple[str, str] | None
     # 確認で見せた、送る添付・送らない添付の分け方(REQ-412。添付が無い・渡されなかった確認では None)
     attachments: AttachmentPlan | None = None
+    # 確認で見せた、足すほかのタブの節と集計(REQ-449。足さない確認では None)
+    others: OtherBlock | None = None
 
     def __repr__(self) -> str:
         return f"AnalysisConfirm(number={self.number})"
@@ -293,6 +338,9 @@ class PendingConfirm:
         self._preview_base: Any = None
         # 確認と組で持つ注記 (確認の番号, 注記の行, 作業フォルダの設定の接続先)(ADR-0035 の追記 2026-12-09)
         self._preview_notes: tuple[int, list[str], tuple[str, str] | None] | None = None
+        # 確認と組で持つ、足すほかのタブの節と集計 (確認の番号, 節)(REQ-449。足さなければ持たない)
+        self._preview_others: tuple[int, OtherBlock] | None = None
+        self._follow_up_others: tuple[int, OtherBlock] | None = None
         # 確認と組で持つ送る文の部分 (確認の番号, 部分)(REQ-266)
         self._preview_parts: tuple[int, PromptParts] | None = None
         # 確認と組で持つ、送る添付・送らない添付の分け方 (確認の番号, 分け方)(REQ-412。添付が無ければ持たない)
@@ -330,6 +378,7 @@ class PendingConfirm:
         notes: list[str] | None = None,
         workdir: tuple[str, str] | None = None,
         attachments: AttachmentPlan | None = None,
+        others: OtherBlock | None = None,
     ) -> None:
         """最初の解析の確認を 1 つ持つ(前の確認と組の値は全部置き換える)。
 
@@ -350,12 +399,14 @@ class PendingConfirm:
         self._preview_notes = None if notes is None else (number, notes, workdir)
         shown = attachments is not None and bool(attachments.files or attachments.texts or attachments.refused)
         self._preview_attachments = (number, attachments) if shown and attachments is not None else None
+        self._preview_others = None if others is None else (number, others)
 
     def take_analysis(self) -> AnalysisConfirm | None:
         """待っている最初の解析の確認を 1 回だけ渡す。渡したら(無くても)組の値を全部消す。"""
         pending = self._preview
         basis, parts, notes = self._preview_basis, self._preview_parts, self._preview_notes
         attached = self._preview_attachments
+        others = self._preview_others
         first_request, ask = self._preview_first_request, self._preview_ask
         result, base = self._preview_result, self._preview_base
         self.clear_analysis()
@@ -380,6 +431,7 @@ class PendingConfirm:
             notes=kept_notes[1] if kept_notes is not None else None,
             workdir=kept_notes[2] if kept_notes is not None else None,
             attachments=attached[1] if attached is not None and attached[0] == number else None,
+            others=others[1] if others is not None and others[0] == number else None,
         )
 
     def clear_analysis(self) -> None:
@@ -393,6 +445,7 @@ class PendingConfirm:
         self._preview_notes = None
         self._preview_parts = None
         self._preview_attachments = None
+        self._preview_others = None
 
     @property
     def analysis_waiting(self) -> bool:
@@ -427,6 +480,7 @@ class PendingConfirm:
         full_text: bool = True,
         target: str | None = None,
         added: Any = None,
+        others: OtherBlock | None = None,
     ) -> None:
         """追加の質問で送る前の確認を 1 つ持つ(前の確認は置き換える)。設定が無ければ設定の値を持たない。
 
@@ -448,6 +502,7 @@ class PendingConfirm:
             target,
         )
         self._follow_up_added = None if added is None else (number, added)
+        self._follow_up_others = None if others is None else (number, others)
 
     def take_follow_up(self) -> FollowUpConfirm | None:
         """待っている追加の質問の全文の確認を 1 回だけ渡す。渡したら(無くても)消す。"""
@@ -482,6 +537,7 @@ class PendingConfirm:
         self._follow_up_basis = None
         self._follow_up_attachments = None
         self._follow_up_added = None
+        self._follow_up_others = None
 
     @property
     def follow_up_waiting(self) -> bool:
@@ -529,9 +585,11 @@ class PendingConfirm:
             )
             # 全文の帯は、全文が理由の確認だけに出す(添付だけが理由の確認には出さない。REQ-412)
             band = llm_full_text_preview(len(prompt)) if full else None
-            return preview_dict(
+            preview = preview_dict(
                 number, preview_view(first), prompt, band, unmasked=unmasked, attachments=attachments_view(files, refused)
             )
+            _add_others(preview, self._follow_up_others, number)
+            return preview
         if confirms_here and self._preview is not None:
             # まとめて比べたときも、全部の組をまとめた送る文の全文を見せる1件の確認(ADR-0152 決定3)
             number, plan, _inp, _request, llm, _destination, _total = self._preview
@@ -560,6 +618,7 @@ class PendingConfirm:
                 )
             )
             preview = preview_dict(number, shown, shown.payload, band, parts, unmasked, attachments, llm.sent_diffs)
+            _add_others(preview, self._preview_others, number)
             notes = self._preview_notes
             if notes is not None and notes[0] == number and notes[1]:
                 # 作業フォルダの設定の接続先の 1 行などを、注記の先頭に出す(ADR-0035 の追記)

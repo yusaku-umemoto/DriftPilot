@@ -904,6 +904,8 @@ def unsent_shape_lines(shapes: "list[UnsentShape] | tuple[UnsentShape, ...]") ->
     for s in shapes:
         if s.shape == "秘密の一覧のコマンド":
             lines.append(f"  [{s.scope}] 秘密の一覧のコマンドのため、この組の本文を送っていません ({s.count})")
+        elif s.shape == "端末で打ったコマンド":
+            lines.append(f"  [{s.scope}] 端末で打ったコマンドのため、この組の本文を送っていません ({s.count})")
         elif s.kind == "pem_block":
             lines.append(f"  {s.count:4d} ブロック({s.lines} 行)  [{s.scope}] {s.shape}")
         else:
@@ -2300,6 +2302,9 @@ COMPARE_BUTTON_SEND_LLM = "AI に送る"
 COMPARE_AUTO_SENDING = "AI に送っています"
 # 「定型の質問で解析」の送る前の確認を作っている間の AI の面の文(REQ-264。比較はやり直さないので比較の工程の名前は出さない)
 COMPARE_AI_PREPARING = "AI に送る内容を作っています"
+# ほかの比較の窓が比べている間・AI の送信の枠が空くまでの状態の行の文(ADR-0294 決定5・13。「中止」で外せる)
+COMPARE_QUEUED = "順番を待っています"
+COMPARE_AI_QUEUED = "AI の順番を待っています"
 COMPARE_LLM_PANE = "AI 解析"
 # 知らせ(wx の MessageBox)の題
 COMPARE_READ_FAILED_TITLE = "ファイルを読めません"
@@ -2429,6 +2434,7 @@ def opened_band(saved_at: str, before_name: str, after_name: str) -> str:
 # 要約・上限超え・送る内容が無いときの文は、一括比較の文(batch_llm_*)をそのまま使う
 COMPARE_MULTI_TITLE = "コマンドの組"
 COMPARE_MULTI_COL_COMMAND = "コマンド"
+COMPARE_MULTI_COL_DEVICE = "機器"  # 複数の機器のログのとき、「全部」「状態の変化」の表と左の一覧の読み上げに使う(ADR-0295 決定4・5。REQ-445)
 COMPARE_MULTI_COL_STATUS = "状態"
 COMPARE_MULTI_COL_DIFFS = "差分"
 COMPARE_MULTI_COL_SEND = "AI に送る"
@@ -3075,6 +3081,7 @@ GUI_WEB_TEXTS.update(
         "compare.button.settings": COMPARE_BUTTON_SETTINGS,
         "compare.multi.title": COMPARE_MULTI_TITLE,
         "compare.multi.col.command": COMPARE_MULTI_COL_COMMAND,
+        "compare.multi.col.device": COMPARE_MULTI_COL_DEVICE,
         "compare.multi.col.status": COMPARE_MULTI_COL_STATUS,
         "compare.multi.col.diffs": COMPARE_MULTI_COL_DIFFS,
         "compare.multi.col.send": COMPARE_MULTI_COL_SEND,
@@ -3867,13 +3874,28 @@ SETTINGS_NOTE_SAVE_RAW = "このタブの「保存」は raw-compare.json だけ
 
 # 保存したルールを開いている窓へ届ける(REQ-361 / ADR-0241)。文に式と置き換える文字は入れない(個数だけ)
 RAW_SETTINGS_TITLE = "いつも効く単純比較の設定"  # 設定の窓の「単純比較」タブの見出し(タブの名前 SETTINGS_TAB_RAW は変えない)
-SETTINGS_NOTE_RAW_FOLLOW = "保存すると、開いている比較の窓にもすぐ効きます"
+SETTINGS_NOTE_RAW_FOLLOW = "保存すると、比較の窓の今見ているタブにすぐ効きます。ほかのタブには「比べ直す」が出ます。"
 RAW_WINDOW_NOTE = "設定の窓の、いつも効く設定を読み込んでいます。ここで足した・変えたものはこの窓だけで使い、閉じると消えます"
 RAW_RESET_LABEL = "いつも効く設定に戻す"
 RAW_ADD_DEFAULTS_LABEL = "いつも効く設定に足す"
 RAW_FOLLOW_LOAD_LABEL = "いつも効く設定を読み込む"
 RAW_HANDOFF_DIFFERS = "一括比較の組の単純比較の設定と違います。この窓の設定で比べました"
 RAW_FOLLOW_LOADED = "いつも効く設定を読み込みました"
+RAW_FOLLOW_RECOMPARE_LABEL = "比べ直す"
+RAW_FOLLOW_CHANGED = "いつも効く設定が変わりました。"
+RAW_FOLLOW_OLD_RESULT = "このタブはまだ前の設定の結果です。"
+RAW_FOLLOW_LOSES_CHAT = "比べ直すと、このタブの AI の会話は消えます。"
+
+
+def raw_follow_pending(has_result: bool, has_conversation: bool) -> str:
+    """見ていないタブの帯(ADR-0294 の 2026-12-25 の追記)。結果・AI の会話があるときだけ、その文を添える。"""
+    return (
+        RAW_FOLLOW_CHANGED
+        + (RAW_FOLLOW_OLD_RESULT if has_result else "")
+        + (RAW_FOLLOW_LOSES_CHAT if has_conversation else "")
+    )
+
+
 RAW_FOLLOW_KEPT = "いつも効く設定が保存されました。この窓では、この窓だけの設定で比べています"
 BATCH_RAW_FOLLOW_LOADED = "いつも効く設定を読み込みました。もう一度「実行」すると新しい設定で比べます"
 BATCH_RAW_FOLLOW_FILE = "いつも効く設定が保存されました。開いている組のファイルの設定はそのままです"
@@ -4204,6 +4226,7 @@ GUI_WEB_TEXTS.update(
         "raw_options.window_note": RAW_WINDOW_NOTE,
         "raw_options.add_defaults": RAW_ADD_DEFAULTS_LABEL,
         "raw_follow.load": RAW_FOLLOW_LOAD_LABEL,
+        "raw_follow.recompare": RAW_FOLLOW_RECOMPARE_LABEL,
         "settings.raw.title": RAW_SETTINGS_TITLE,
         "settings.note.raw_follow": SETTINGS_NOTE_RAW_FOLLOW,
         "settings.tab.raw": SETTINGS_TAB_RAW,
@@ -5317,6 +5340,37 @@ def cli_render_unpaired_line(before: bool, number: int, command: str, line_count
     return f"{label} 区間 {number}: {command}  {line_count} 行"
 
 
+def cli_render_device_pair(before: str | None, after: str | None) -> str:
+    """機器の名前の表示(ADR-0295 決定5)。両側が同じ名前ならその名前、違えば「前 → 後」。名前が無い側は LOG_VIEW_NO_DEVICE の文。"""
+    left = before if before is not None else LOG_VIEW_NO_DEVICE
+    right = after if after is not None else LOG_VIEW_NO_DEVICE
+    return left if before == after else f"{left} → {right}"
+
+
+def cli_render_device_command(device: str, command: str) -> str:
+    """機器の名前を付けたコマンドの名前(「R1 / show version」)。"""
+    return f"{device} / {command}"
+
+
+DEVICE_ONLY_BEFORE = "変更前だけ"  # 左の一覧の機器の見出しの印: 変更前のログにだけある機器(ADR-0295 決定4。REQ-445)
+DEVICE_ONLY_AFTER = "変更後だけ"
+
+
+def device_only_label(side: str) -> str:
+    """機器の見出しの印の文。side は before・after。"""
+    return DEVICE_ONLY_BEFORE if side == "before" else DEVICE_ONLY_AFTER
+
+
+def device_after_note(device: str | None) -> str:
+    """手で組にして前と後の機器が違う組の行に添える、変更後の機器の名前(「（変更後: R2）」)。名前が無い側は LOG_VIEW_NO_DEVICE の文。"""
+    return f"（変更後: {device if device is not None else LOG_VIEW_NO_DEVICE}）"
+
+
+def device_send_label(device: str | None) -> str:
+    """機器の見出しの「AI に送る」のチェックの読み上げの名前。"""
+    return f"{COMPARE_MULTI_COL_SEND}: {device if device is not None else LOG_VIEW_NO_DEVICE}"
+
+
 def cli_render_exposure(before_state: str, after_state: str) -> str:
     """既定値込みの判定の行。状態は normal・exposed・unknown(ほかは「不明」)。"""
     states = {"normal": "通常版", "exposed": "既定値込み版", "unknown": "不明"}
@@ -5642,8 +5696,18 @@ def _device_names(names: Sequence[str]) -> str:
 
 
 def device_notice_text(before: Sequence[str], after: Sequence[str]) -> str:
-    """比較の窓の、複数の機器の知らせ。機器の無い側は「なし」。"""
-    return f"このログには複数の機器があります（変更前: {_device_names(before)}／変更後: {_device_names(after)}）。"
+    """比較の窓の、複数の機器の知らせ(ADR-0295 決定5。REQ-445)。「N 台の機器があります。」。
+
+    N は前と後の機器の名前を合わせて重ならないように数えた数。前と後で名前の集まりが違うときだけ、片側にしか無い名前を足す
+    （機器の無い側は「なし」。名前が多いときは「ほか N 台」で縮める）。
+    """
+    count = len(dict.fromkeys([*before, *after]))
+    head = f"{count} 台の機器があります"
+    if set(before) == set(after):
+        return f"{head}。"
+    only_before = [name for name in before if name not in after]
+    only_after = [name for name in after if name not in before]
+    return f"{head}（変更前だけ: {_device_names(only_before)}／変更後だけ: {_device_names(only_after)}）。"
 
 
 def device_split_confirm_body() -> str:
@@ -6417,6 +6481,152 @@ def attach_pages_sent(pages: "Sequence[int]", auto: bool) -> str:
 def attach_pages_truncated(limit: int) -> str:
     """上限で後ろを落としたときの文(REQ-438 §6.3)。"""
     return ATTACH_PAGES_TRUNCATED.format(limit=limit)
+
+# --- 比較の画面のタブ(ADR-0294 決定1・2・4・9〜11 / REQ-447) ---
+COMPARE_TABS_LABEL = "比較のタブ"
+COMPARE_TABS_ADD = "新しいタブ"
+COMPARE_TABS_FRAME = "比較の画面"
+COMPARE_TAB_NEW_NAME = "新しい比較"
+COMPARE_TAB_DEVICES = "{name} ほか {rest} 台"
+COMPARE_TAB_SAME_NAME = "{name}（{file}）"
+COMPARE_TAB_NUMBERED_NAME = "{name} ({number})"
+COMPARE_TAB_CLOSE_LABEL = "{name} を閉じる"
+COMPARE_TAB_AI_HEADING = "タブ: {name}"
+COMPARE_TAB_TITLE_BEFORE = "変更前: {name}"
+COMPARE_TAB_TITLE_AFTER = "変更後: {name}"
+COMPARE_TAB_MARK_ERROR = "誤り"
+COMPARE_TAB_MARK_COMPARING = "比較中"
+COMPARE_TAB_MARK_QUEUED = "順番待ち"
+COMPARE_TAB_MARK_AI = "AI の返事待ち"
+COMPARE_TAB_MARK_NEW = "新しい返事"
+COMPARE_TAB_MARK_DIFFS = "差分 {count}"
+COMPARE_TAB_CONFIRM_WAITING = "送る前の確認を待っています"
+COMPARE_TAB_CLOSE_CONFIRM_TITLE = "タブを閉じる"
+COMPARE_TAB_CLOSE_CONFIRM_BODY = "「{name}」の比較の結果と AI の会話は消えます。閉じますか？保存していない結果は元に戻せません。"
+COMPARE_TAB_CLOSE_CONFIRM_YES = "閉じる"
+COMPARE_TAB_CLOSE_CONFIRM_NO = "やめる"
+COMPARE_TABS_LIMIT = "タブは {limit} までです。多くの組は一括比較で比べられます"
+# フォルダー 2 つのドロップ・保存した結果をタブで開く(REQ-448 / ADR-0294 決定3)
+COMPARE_TAB_SAVED_NAME = "保存: {name}"
+COMPARE_FOLDERS_TITLE = "フォルダーを開く"
+COMPARE_FOLDERS_OVER = "{count} 組あります。タブは {limit} までなので、一括比較で開きますか"
+COMPARE_FOLDERS_BATCH_FAILED = (
+    "一括比較の窓にフォルダーを入れられませんでした。一括比較が実行中でないか、組を直している途中でないかを確かめて、もう一度ドロップしてください"
+)
+COMPARE_FOLDERS_SKIPPED_TITLE = "開かなかったファイルがあります"
+COMPARE_FOLDERS_UNPAIRED = "相手の無いファイルは開いていません。一括比較にフォルダーを入れると、一覧で確かめられます"
+COMPARE_FOLDERS_UNREADABLE = "読めないファイルがある組は開いていません"
+COMPARE_FOLDER_NO_AUTO_SEND = "フォルダーからまとめて開いたため、自動では AI に送りません"
+GUI_WEB_TEXTS.update(
+    {
+        "compare.tabs.label": COMPARE_TABS_LABEL,
+        "compare.tabs.add": COMPARE_TABS_ADD,
+        "compare.tabs.frame": COMPARE_TABS_FRAME,
+    }
+)
+
+
+# --- AI の欄の「ほかのタブも送る」(REQ-449 / ADR-0294 決定4・6〜8) ---
+COMPARE_OTHERS_BUTTON = "ほかのタブも送る ▾"
+COMPARE_OTHERS_NOTICE_TITLE = "ほかのタブを足せません"
+COMPARE_OTHERS_REASON_NOT_COMPARED = "比べていません"
+COMPARE_OTHERS_REASON_COMPARING = "比較中です"
+COMPARE_OTHERS_REASON_NO_DIFF = "差分がありません"
+COMPARE_OTHERS_REASON_NO_PAIRS = "そのタブで AI に送る組が 1 つも選ばれていません"
+COMPARE_OTHERS_REASON_OPENED = "保存した結果を開いているタブです"
+COMPARE_OTHERS_REASON_ERROR = "比較が誤りのため送れません"
+COMPARE_OTHERS_REASON_SELF_OPENED = "保存した結果を開いているタブからは足せません"
+COMPARE_OTHERS_FULL_UNPAIRED = "相手の無い行のため、全文は送れません"
+COMPARE_OTHERS_FULL_NOT_CONFIG = "config か show と決まらないため、全文は送れません"
+COMPARE_OTHERS_FULL_NOT_SENDABLE = "AI に送らない組のため、全文は送れません"
+COMPARE_OTHERS_SENT = "送信済み"
+COMPARE_OTHERS_SENT_TITLE = (
+    f"送信済みです。外すときは「{COMPARE_BUTTON_CLEAR}」を押して新しい会話にしてください"
+    f"（このタブの入力と結果も消えます。「{COMPARE_BUTTON_RUN}」で比べ直しても新しい会話になります）"
+)
+COMPARE_OTHERS_CHANGED = "変更あり"
+LLM_PREVIEW_OTHER = "別の比較"
+LLM_PREVIEW_OTHERS_TITLE = "ほかのタブの比較も送ります"
+LLM_PREVIEW_OTHERS_SAVED = "保存すると、足した比較の差分も保存に入ります"
+
+
+def compare_others_count(count: int) -> str:
+    return f"差分 {count} 件"
+
+
+def compare_others_full(name: str | None) -> str:
+    """「全文も送る」のチェックの文。name は送るコマンドの名前(分からなければ None)。"""
+    return "全文も送る" if name is None else f"全文も送る（{name}）"
+
+
+def compare_others_device_command(before: str | None, after: str | None, command: str | None) -> str:
+    """2 台以上の機器のログの、送るコマンドの名前。"""
+    device = before if before == after else f"{before or '(機器の名前なし)'} → {after or '(機器の名前なし)'}"
+    return f"{device or '(機器の名前なし)'} / {command or '(コマンド不明)'}"
+
+
+def compare_others_with_full(name: str) -> str:
+    return f"{name}（全文）"
+
+
+def compare_others_summary(names: list[str]) -> str | None:
+    """閉じていても出す「＋ DIST-01、FGT-01（全文）」。付けた物が無ければ None。"""
+    if not names:
+        return None
+    shown = "、".join(names[:3])  # 名前は 3 つまで出し、残りは「ほか N」
+    rest = len(names) - 3
+    return f"＋ {shown}" if rest <= 0 else f"＋ {shown}、ほか {rest}"
+
+
+def llm_preview_other_row(name: str, diffs: int, full: bool) -> str:
+    """送る前の確認の、足すタブ 1 つの行。"""
+    parts = ([f"差分 {diffs} 件"] if diffs else []) + (["全文"] if full else [])
+    return f"{name}（{'・'.join(parts)}）"
+
+
+def llm_preview_other_omitted(name: str, omitted: int) -> str:
+    """送る前の確認の上の注記: 足すタブの、1 組の上限で省いた差分の件数。"""
+    return f"{name}: 1 組の上限を超えた差分 {omitted:,} 件は AI に送りません"
+
+
+def llm_preview_other_unsent(name: str, unsent: int, context: int, full: int) -> str:
+    """送る前の確認の上の注記: 足すタブの、送れない行の数(差分・前後の文脈・変更後の全文)。0 の物は書かない。"""
+    parts = [f"{head} {count:,} 行" for head, count in (("差分の", unsent), ("前後の文脈の", context), ("全文の", full)) if count]
+    return f"{name}: {'、'.join(parts)}は、秘密かどうか判定できないため AI に送りません"
+
+
+def compare_others_bubble_title(names: list[str]) -> str:
+    return f"別の比較（{'、'.join(names)}）"
+
+
+def compare_others_unavailable(names: list[str]) -> str:
+    return f"次のタブは今は足せないので、送っていません: {'、'.join(names)}。チェックを外すか、そのタブを比べ直してください"
+
+
+def compare_others_empty(names: list[str]) -> str:
+    return f"次のタブには送れる行が無いので、送っていません: {'、'.join(names)}。チェックを外してください"
+
+
+def compare_others_over_head(kind: str) -> str:
+    """足すと上限を超えるときの 1 行目。kind は "diffs"(差分の件数)・"full"(全文の文字数)・ほかは送る文の長さ。"""
+    if kind == "diffs":
+        return "ほかのタブを足すと、送る差分の合計が全体の上限を超えるので、送っていません。チェックを減らしてください"
+    if kind == "full":
+        return "ほかのタブを足すと、全文の合計が上限を超えるので、送っていません。チェックを減らしてください"
+    return "ほかのタブを足すと、送る文が上限を超えるので、送っていません。チェックを減らしてください"
+
+
+def compare_others_own_line(diffs: int, chars: int) -> str:
+    return f"このタブ: 差分 {diffs:,} 件・全文 {chars:,} 文字"
+
+
+def compare_others_tab_line(name: str, diffs: int, chars: int) -> str:
+    return f"{name}: 差分 {diffs:,} 件・全文 {chars:,} 文字"
+
+
+def compare_others_added_title(shown: str, others: str) -> str:
+    """表示中の差分と別の比較を一緒に足した吹き出しの題。"""
+    return f"{shown} ＋ {others}"
 
 
 # --- 英語の版(ADR-0190 決定2)。言語が "en" のとき、messages_en.py の同じ名前の値でこのモジュールの名前を置き換える ---

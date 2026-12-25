@@ -16,7 +16,7 @@ from driftpilot.core.batch import STATUSES
 from driftpilot.core.types import SIDES
 from driftpilot.messages import BATCHIO_TEXTS as _T
 from driftpilot.messages import multi_pair_name
-from driftpilot.storage import JOB_KEY, PAIRED_BY_HAND_KEY, build_record, default_filename
+from driftpilot.storage import DEVICES_KEY, JOB_KEY, PAIRED_BY_HAND_KEY, build_record, default_filename
 from driftpilot.storage.files import write_new_atomic
 
 # まとめての比較の保存の拡張子(JSON Lines)
@@ -71,6 +71,7 @@ def job_records(result: JobResult, *, saved_at: datetime | None = None) -> list[
             "index": job.index,
             "selection_source": dict.fromkeys(SIDES),
         }
+        _add_devices(record[JOB_KEY], pair)
         records.append(record)
     return records
 
@@ -97,7 +98,14 @@ def pair_record(
     if pair.manual:
         # 比較の窓で手で組にした行だけ印を足す(自動の組の行は今と1字も変えない。REQ-269 §4)
         record[JOB_KEY][PAIRED_BY_HAND_KEY] = True
+    _add_devices(record[JOB_KEY], pair)
     return record
+
+
+def _add_devices(job: dict[str, Any], pair: PairResult) -> None:
+    """複数の機器のログの組だけ、job に機器の名前(前と後。名前が無い側は null)を足す(ADR-0295 決定6。REQ-444)。"""
+    if pair.before_device is not None or pair.after_device is not None:
+        job[DEVICES_KEY] = {"before": pair.before_device, "after": pair.after_device}
 
 
 def multi_filename(record: Mapping[str, Any]) -> str:

@@ -42,8 +42,22 @@ export function ready() {
   });
 }
 
+// 比較の窓のタブの枠の中（REQ-447）なら、窓のページが枠の要素に付けた口。枠の外（ほかの窓）は null。
+// 枠は pywebview の口を持たないので、窓のページを通して呼ぶ。どのタブかは口を付けた窓のページが決めていて、枠は番号を渡せない。
+function frameLink() {
+  try {
+    return window.frameElement?.driftpilotLink ?? null;
+  } catch {
+    return null;
+  }
+}
+
 // js_api のメソッド name を呼ぶ。
 export async function call(name, ...args) {
+  const link = frameLink();
+  if (link !== null) {
+    return link.call(name, args);
+  }
   const api = await ready();
   if (typeof api[name] !== "function") {
     throw new Error(`js_api has no method: ${name}`);

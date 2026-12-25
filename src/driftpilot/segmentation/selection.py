@@ -1,5 +1,6 @@
 """区間の選択(ADR-0012 決定5・7)。黙って選ばない。"""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from driftpilot import i18n
@@ -32,6 +33,15 @@ class Candidates:
     segments: tuple[Segment, ...]
 
 
+def counted_segments(segments: Sequence[Segment]) -> tuple[Segment, ...]:
+    """区間の数を数えるときの区間。同じ機器にほかの区間があるときの、出力の無いコマンドを集めた区間(Segment.typed)は数えない。
+
+    その区間しか無い機器の物は数える(1 つに自動で決めて、その機器を黙って落とさないため。ADR-0295 の 2026-12-24 の追記)。
+    """
+    devices = {s.device for s in segments if not s.typed}
+    return tuple(s for s in segments if not s.typed or s.device not in devices)
+
+
 def select(
     segments: tuple[Segment, ...], *, command: str | None = None, number: int | None = None
 ) -> Segment | Candidates:
@@ -44,8 +54,9 @@ def select(
             raise SelectionError(_T["out_of_range"].format(number=number, count=len(segments)))
         return segments[number - 1]
     if command is not None:
-        hits = tuple(s for s in segments if s.command is not None and command in s.command)
+        hits = tuple(s for s in segments if s.command is not None and (s.command == command if s.typed else command in s.command))
         if not hits:
             raise SelectionError(_T["no_match"].format(command=repr(command)))
         return hits[0] if len(hits) == 1 else Candidates(hits)
-    return segments[0] if len(segments) == 1 else Candidates(segments)
+    counted = counted_segments(segments)
+    return counted[0] if len(counted) == 1 else Candidates(segments)

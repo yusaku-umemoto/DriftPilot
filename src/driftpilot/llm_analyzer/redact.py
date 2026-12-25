@@ -271,6 +271,34 @@ def redact_result(
     return RedactedResult(diffs, rows, rec.lines + rec.context_lines)
 
 
+def is_typed_section(commands: Iterable[str | None]) -> bool:
+    """両側の区間のコマンドのどちらかが、出力の無いコマンドを集めた区間か、秘密の一覧を出すコマンドの区間か
+    (後ろは ADR-0202 の 2026-12-25 の追記。AI に本文を送らない区間は、マスキングした書き出しにも本文を書かない)。"""
+    from driftpilot.llm_analyzer.mask_patterns import secret_show_command
+    from driftpilot.segmentation import is_typed_command
+
+    return any(is_typed_command(command) or secret_show_command(command) is not None for command in commands)
+
+
+def omitted_result(
+    *, structured: "CompareResult | None", show: "ShowCompareResult | None", raw_rows: Sequence[_RawRowLike]
+) -> RedactedResult:
+    """行の文字を 1 つも出さず、全部を省いた行にした 1 組の結果。出力の無いコマンドを集めた区間に使う
+    (AI に本文を送らないのと同じ。ADR-0295 の 2026-12-24 の追記)。"""
+    diffs = [_omitted_diff(diff["op"], diff["category"]) for diff in structured.diffs] if structured is not None else []
+    if show is not None and show.method in ("structured", "both"):
+        diffs += [_omitted_diff(diff["op"], _SHOW_CATEGORY) for diff in show.diffs]
+    rows = [
+        RedactedRawRow(
+            row.mark, row.before_no, OMITTED if row.before_no is not None else "",
+            row.after_no, OMITTED if row.after_no is not None else "", row.is_diff,
+        )
+        for row in (raw_rows[k] for k in _shown_rows(raw_rows))
+    ]
+    omitted = len(diffs) + sum((row.before_no is not None) + (row.after_no is not None) for row in rows)
+    return RedactedResult(diffs, rows, omitted)
+
+
 def plain_result(
     *,
     structured: CompareResult | None,

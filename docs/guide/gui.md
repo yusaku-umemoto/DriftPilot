@@ -168,6 +168,8 @@ When a file is a terminal log with several commands (for example a saved SSH ses
 - When the next command was typed before the prompt came back and two commands ended up on one line (`edge-rtr-01#ter len 0 show run`), DriftPilot reads it as the output of `show run` and tells you so. This applies only when a command that sets the terminal output (such as `terminal length`) is followed by a command such as `show`.
 - The checkboxes on the left choose which pairs are sent to the AI (the checkbox in the header selects or clears all); the count appears as **Pairs to send: 3 / 3**.
 - Right-click a pair and choose **Exclude this section from the comparison** to leave it out.
+- When a log has two or more devices, DriftPilot splits it by device first and pairs commands only between devices with the same name. The left list shows each device with its commands under it.
+- When either log has two or more devices, commands that printed no output (such as settings typed at the terminal) are collected per device into one section named **(commands with no output)**. `exit`, `end`, `terminal length` and similar commands are left out, unless the device has nothing else to compare. Its body is not sent to the AI.
 - A log that contains several devices can be split into one file per device with **Split by device and open in Batch compare…**. You choose the output folder; the batch window opens with the pairs, and the comparison starts when you click **Run**.
 
 ## 5. AI analysis
@@ -195,6 +197,7 @@ What DriftPilot does before sending:
 - Values on lines with secret words (passwords, keys, community strings and so on) are replaced with `<secret:N>`. The same value gets the same number, so the AI can still say "the password changed".
 - A line where only a password or key value changed also appears in the structured comparison (`secret_values`). On screen you see the original values. The AI gets the masked form, and for lines that cannot be masked safely it is only told that the value changed.
 - Lines it cannot mask safely (unknown secret formats, PEM blocks, lines with invisible characters) are not sent at all.
+- The body of the **(commands with no output)** section (see [section 4](#4-terminal-logs-with-several-commands)) is never sent, even when secret words are not masked. Settings typed at the terminal have no indentation, so a secret can be missed. It is also left out of the masked HTML and CSV export. You still see it on screen.
 - IP addresses, host names, interface names and descriptions are not hidden.
 - Questions and prompts you write yourself are sent as written (not masked). Do not put secret values in them.
 - You can add your own words to mask in **Settings… → Settings file → Extra masked words**.
@@ -337,7 +340,7 @@ Automatic compare when both files are set, automatic sending to the AI after com
 
 <img src="../images/guide-settings-raw-en.png" alt="The Simple comparison tab with the always-applied settings: lines to ignore, replacements, spaces and so on" width="800">
 
-The **always-applied simple comparison settings**: lines to ignore, replacements, spaces, blank lines, case, moved lines and the algorithm. Saving applies them to open compare windows at once. The command line does not read them.
+The **always-applied simple comparison settings**: lines to ignore, replacements, spaces, blank lines, case, moved lines and the algorithm. Saving applies them at once to the tab in front in the compare window. Other tabs keep their results and AI conversations, and show a **Compare again** button. They keep the previous settings until you press it and the comparison finishes. The command line does not read them.
 
 - **Add from an example…** has common expressions for times, elapsed times, uptime and so on.
 - With **Ask AI for a rule…**, you paste the lines you want to make equal and the AI writes the regular expression. The lines are masked, and you confirm before they are sent. You see the result on your lines before you add it.

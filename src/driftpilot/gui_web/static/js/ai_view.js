@@ -25,6 +25,7 @@ import { bubble, copyButton, copyIcon, copyText } from "./answer_copy.js";
 import { revealCharacters } from "./character.js"; // キャラクターの絵（ADR-0174 / REQ-236）
 import { createVoice } from "./voice.js"; // 入力欄の横のマイクのボタン（ADR-0233 / REQ-341）
 import { createPlusMenu, fitInputHeight, foldedRounds } from "./ai_compose.js"; // 入力の面の部品（REQ-434）
+import { renderOtherTabs } from "./other_tabs.js"; // 「ほかのタブも送る ▾」（REQ-449）
 
 let $ = null;
 let call = null;
@@ -141,6 +142,7 @@ function render(next) {
   }
   syncAvatar();
   renderFirstRequest(next.follow_up);
+  renderFirstAdded(next.follow_up);
   renderFollowUp(next.follow_up);
   renderFold(next.follow_up);
   renderApiError(next.api_error ?? null);
@@ -172,6 +174,14 @@ function renderFirstRequest(followUp) {
   const value = followUp === null ? null : (followUp.first_request ?? null);
   $("first-request").hidden = value === null;
   text($("first-request-text"), value);
+}
+
+// 最初の送信で足した別の比較の吹き出し（follow_up.first_added。REQ-449 §6）。最初の依頼の吹き出しの下に出す。無ければ隠す
+function renderFirstAdded(followUp) {
+  const added = followUp === null ? null : (followUp.first_added ?? null);
+  const box = $("first-added");
+  box.hidden = added === null;
+  box.replaceChildren(...(added === null ? [] : [addedBubble(added)]));
 }
 
 // AI の答えへの追加の質問（ADR-0081）。やり取りは番号が変わったときだけ描き直し、質問は右・回答は左の吹き出しで、
@@ -227,7 +237,14 @@ function renderFollowUp(followUp) {
 function addedBubble(turn) {
   const item = bubble("me", turn.label);
   item.className += " pilot-bubble--added";
-  item.append(make("p", "pilot-added-title pilot-lines", turn.title), make("pre", "pilot-added-lines pilot-mono", turn.text));
+  item.append(make("p", "pilot-added-title pilot-lines", turn.title));
+  // 別の比較は、足したタブの名前と件数の行だけを出す（長い全文は入れない。REQ-449）。表示中の差分も一緒に足したときは、その行も出す
+  for (const line of turn.compares ?? []) {
+    item.append(make("p", "pilot-added-compare pilot-lines", line));
+  }
+  if (turn.text) {
+    item.append(make("pre", "pilot-added-lines pilot-mono", turn.text));
+  }
   return item;
 }
 
@@ -250,6 +267,7 @@ function renderFold(followUp) {
   }
   const items = [
     [0, $("first-request")],
+    [0, $("first-added")],
     [0, $("llm-avatar")],
     [0, $("llm-bubble")],
     ...Array.from($("follow-up-turns").children).map((el) => [Number(el.dataset.round), el]),
@@ -586,6 +604,7 @@ function renderAi(ai) {
     }
   }
   renderAttachments(ai.attachments ?? null);
+  renderOthers(ai.others ?? null);
   renderAsk();
 }
 
@@ -616,6 +635,15 @@ function renderTarget(ai) {
   if (holder) {
     holder.hidden = name === null && row === null;
   }
+}
+
+// 「ほかのタブも送る ▾」（REQ-449）。開け閉めとチェックは Python に渡すだけで、状態は次の view で描き直す
+function renderOthers(others) {
+  renderOtherTabs($, others, {
+    onOpen: (open) => act("set_others_open", open),
+    onCheck: (number, checked) => act("set_other_tab", number, checked),
+    onFull: (number, checked) => act("set_other_full", number, checked),
+  });
 }
 
 // 添付の一覧（REQ-412 / ADR-0276 決定1）。一覧は Python が渡した値（名前・大きさ・種類・状態の文・外すボタンの名前）を
@@ -890,6 +918,66 @@ async function showPreview(preview) {
   const edits = yes ? built.collect() : null;
   // 答えた確認の番号も渡す（待っている確認と違えば Python は送らない。送り先の確認・伏せる語の確認と同じ照合）
   await afterPreview(await call("answer_preview", yes, edits, preview.id));
+}
+
+// --- 対象を替える（AI の窓が、比較の窓の別のタブに替わる。REQ-447 §5-1） ---
+
+// 前の対象の打ちかけの文・カーソル・「欄を空にした番号」などを返し、next（前に返した値。初めての対象は null）を戻す。
+// 前の対象の描いた文字は全部消す（次の render と drawResult が描き直す）。文は画面の中だけに控える（Python へは渡さない）。
+// 戻した番号と違う番号が次の view にあれば、今の決まりで欄を空にする（待つ間に返事が届いていた）。
+export function switchAiDraft(next) {
+  const previous = {
+    value: question.value,
+    start: question.selectionStart ?? null,
+    end: question.selectionEnd ?? null,
+    turns: shown.turns,
+    clear: shown.clear,
+    prefill: shown.prefill,
+    voice: voice.switchTarget(next?.voice ?? null),
+  };
+  view = null;
+  shown.followUp = null;
+  shown.turns = next?.turns ?? 0;
+  shown.clear = next?.clear ?? null;
+  shown.prefill = next?.prefill ?? null;
+  shown.preview = null;
+  shown.result = 0;
+  dropPartial();
+  dropThinking();
+  lastPartial = null;
+  partialRevision = 0;
+  llmCopy = null;
+  fold = { rounds: [], open: false, revision: null };
+  aiBusy = null;
+  aiPending = false;
+  plus.close();
+  $("follow-up-turns").replaceChildren();
+  renderFirstRequest(null);
+  renderFirstAdded(null);
+  renderOthers(null);
+  renderFold(null);
+  note("follow-up-note", null);
+  renderApiError(null);
+  $("llm-bubble").hidden = true;
+  syncAvatar();
+  renderAnswer($("llm-view"), null);
+  $("llm-copy").hidden = true;
+  paintBusy();
+  renderAttachments(null);
+  renderTarget({ target_name: null, target_row: null });
+  for (const id of ["ai-note", "ai-send-pairs", "ai-send-reason", "ai-band", "send-full-text-reason"]) {
+    note(id, null);
+  }
+  $("ai-mark-full").hidden = true;
+  $("ai-mark-unmasked").hidden = true;
+  $("ai-ask").disabled = true;
+  $("ai-ask").title = "";
+  $("send-full-text").checked = false;
+  question.value = next?.value ?? "";
+  if (next !== null && next !== undefined && next.start !== null) {
+    question.setSelectionRange?.(next.start, next.end);
+  }
+  return previous;
 }
 
 // --- 作る ---

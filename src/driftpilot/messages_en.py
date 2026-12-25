@@ -919,7 +919,7 @@ def llm_unsent_shape_lines(llm: LlmAnalysis) -> list[str]:
 
 def unsent_shape_lines(shapes: "list[UnsentShape] | tuple[UnsentShape, ...]") -> list[str]:
     """Lines listing shapes of lines not sent. Same form for a single comparison and Batch compare (all pairs combined)."""
-    from driftpilot.llm_analyzer.payload import SECRET_SHOW_REASON
+    from driftpilot.llm_analyzer.payload import SECRET_SHOW_REASON, TYPED_REASON
 
     if not shapes:
         return []
@@ -927,6 +927,8 @@ def unsent_shape_lines(shapes: "list[UnsentShape] | tuple[UnsentShape, ...]") ->
     for s in shapes:
         if s.shape == SECRET_SHOW_REASON:
             lines.append(f"  [{s.scope}] The body of this pair was not sent because the command lists secrets ({s.count})")
+        elif s.shape == TYPED_REASON:
+            lines.append(f"  [{s.scope}] The body of this pair was not sent because it contains commands typed at the terminal ({s.count})")
         elif s.kind == "pem_block":
             lines.append(f"  {s.count:4d} {_plural(s.count, 'block', 'blocks')} ({s.lines} {_plural(s.lines, 'line', 'lines')})  [{s.scope}] {s.shape}")
         else:
@@ -2325,6 +2327,9 @@ COMPARE_BUTTON_SEND_LLM = "Send to AI"
 COMPARE_AUTO_SENDING = "Sending to AI"
 # Shown in the AI pane while the pre-send confirmation is being built (REQ-264. The comparison is not redone, so no comparison stage name is shown)
 COMPARE_AI_PREPARING = "Preparing what to send to AI"
+# Status line while another comparison window is comparing, or until an AI send slot is free (ADR-0294. Can be cancelled)
+COMPARE_QUEUED = "Waiting for its turn"
+COMPARE_AI_QUEUED = "Waiting for a turn to send to the AI"
 COMPARE_LLM_PANE = "AI analysis"
 # Titles of notices (wx MessageBox)
 COMPARE_READ_FAILED_TITLE = "Cannot read the file"
@@ -2454,6 +2459,7 @@ def opened_band(saved_at: str, before_name: str, after_name: str) -> str:
 # Summary, over-limit and nothing-to-send texts reuse the batch compare texts (batch_llm_*)
 COMPARE_MULTI_TITLE = "Command pairs"
 COMPARE_MULTI_COL_COMMAND = "Command"
+COMPARE_MULTI_COL_DEVICE = "Device"  # Column of the All and State changes tables and the screen reader name of the left list when the log has several devices (ADR-0295 decisions 4-5; REQ-445)
 COMPARE_MULTI_COL_STATUS = "Status"
 COMPARE_MULTI_COL_DIFFS = "Differences"
 COMPARE_MULTI_COL_SEND = "Send to AI"
@@ -3109,6 +3115,7 @@ GUI_WEB_TEXTS.update(
         "compare.button.settings": COMPARE_BUTTON_SETTINGS,
         "compare.multi.title": COMPARE_MULTI_TITLE,
         "compare.multi.col.command": COMPARE_MULTI_COL_COMMAND,
+        "compare.multi.col.device": COMPARE_MULTI_COL_DEVICE,
         "compare.multi.col.status": COMPARE_MULTI_COL_STATUS,
         "compare.multi.col.diffs": COMPARE_MULTI_COL_DIFFS,
         "compare.multi.col.send": COMPARE_MULTI_COL_SEND,
@@ -3906,7 +3913,7 @@ SETTINGS_NOTE_SAVE_RAW = 'Save on this tab writes only raw-compare.json (fields 
 
 # Delivering saved rules to open windows (REQ-361 / ADR-0241). Sentences never include patterns or replacement text (counts only)
 RAW_SETTINGS_TITLE = "Always-applied simple comparison settings"  # Heading of the Simple comparison tab (the tab name SETTINGS_TAB_RAW is unchanged)
-SETTINGS_NOTE_RAW_FOLLOW = "Saving applies the settings right away to open compare windows as well."
+SETTINGS_NOTE_RAW_FOLLOW = "Saving applies the settings right away to the tab in front in the compare window. Other tabs show \"Compare again\"."
 RAW_WINDOW_NOTE = (
     "The always-applied settings from the settings window are loaded. "
     "Anything you add or change here is used only in this window and is discarded when it closes."
@@ -3916,6 +3923,22 @@ RAW_ADD_DEFAULTS_LABEL = "Add to the always-applied settings"
 RAW_FOLLOW_LOAD_LABEL = "Load the always-applied settings"
 RAW_HANDOFF_DIFFERS = "This differs from the simple comparison settings of the Batch compare set. Compared with this window's settings."
 RAW_FOLLOW_LOADED = "Loaded the always-applied settings."
+RAW_FOLLOW_RECOMPARE_LABEL = "Compare again"
+RAW_FOLLOW_CHANGED = "The always-applied settings have changed."
+RAW_FOLLOW_OLD_RESULT = "This tab still shows the result with the previous settings."
+RAW_FOLLOW_LOSES_CHAT = "Comparing again clears this tab's AI conversation."
+
+
+def raw_follow_pending(has_result: bool, has_conversation: bool) -> str:
+    """The band of a tab that is not in front. Adds a sentence only when there is a result / an AI conversation."""
+    parts = [RAW_FOLLOW_CHANGED]
+    if has_result:
+        parts.append(RAW_FOLLOW_OLD_RESULT)
+    if has_conversation:
+        parts.append(RAW_FOLLOW_LOSES_CHAT)
+    return " ".join(parts)
+
+
 RAW_FOLLOW_KEPT = "The always-applied settings were saved. This window is still comparing with its own settings for this window only."
 BATCH_RAW_FOLLOW_LOADED = 'Loaded the always-applied settings. Press "Run" again to compare with the new settings.'
 BATCH_RAW_FOLLOW_FILE = "The always-applied settings were saved. The settings in the open set file are unchanged."
@@ -4266,6 +4289,7 @@ GUI_WEB_TEXTS.update(
         "raw_options.window_note": RAW_WINDOW_NOTE,
         "raw_options.add_defaults": RAW_ADD_DEFAULTS_LABEL,
         "raw_follow.load": RAW_FOLLOW_LOAD_LABEL,
+        "raw_follow.recompare": RAW_FOLLOW_RECOMPARE_LABEL,
         "settings.raw.title": RAW_SETTINGS_TITLE,
         "settings.note.raw_follow": SETTINGS_NOTE_RAW_FOLLOW,
         "settings.tab.raw": SETTINGS_TAB_RAW,
@@ -5404,6 +5428,37 @@ def cli_render_unpaired_line(before: bool, number: int, command: str, line_count
     return f"{label} segment {number}: {command}  {line_count} {_plural(line_count, 'line', 'lines')}"
 
 
+def cli_render_device_pair(before: str | None, after: str | None) -> str:
+    """Display of the device name (ADR-0295). The name when both sides are the same, otherwise "before → after". A side without a name uses the LOG_VIEW_NO_DEVICE text."""
+    left = before if before is not None else LOG_VIEW_NO_DEVICE
+    right = after if after is not None else LOG_VIEW_NO_DEVICE
+    return left if before == after else f"{left} → {right}"
+
+
+def cli_render_device_command(device: str, command: str) -> str:
+    """Command name with the device name in front ("R1 / show version")."""
+    return f"{device} / {command}"
+
+
+DEVICE_ONLY_BEFORE = "Before only"  # Mark on a device heading of the left list: a device only in the Before log (ADR-0295 decision 4; REQ-445)
+DEVICE_ONLY_AFTER = "After only"
+
+
+def device_only_label(side: str) -> str:
+    """Text of the mark on a device heading. side is before or after."""
+    return DEVICE_ONLY_BEFORE if side == "before" else DEVICE_ONLY_AFTER
+
+
+def device_after_note(device: str | None) -> str:
+    """The After device added to the row of a hand-made pair whose devices differ ("(After: R2)"). A side without a name uses the LOG_VIEW_NO_DEVICE text."""
+    return f"(After: {device if device is not None else LOG_VIEW_NO_DEVICE})"
+
+
+def device_send_label(device: str | None) -> str:
+    """Screen reader name of the "Send to AI" check on a device heading."""
+    return f"{COMPARE_MULTI_COL_SEND}: {device if device is not None else LOG_VIEW_NO_DEVICE}"
+
+
 def cli_render_exposure(before_state: str, after_state: str) -> str:
     """Line for the check of the version with defaults. The states are normal, exposed and unknown (others are "Unknown")."""
     states = {"normal": "Normal version", "exposed": "Version with defaults", "unknown": "Unknown"}
@@ -5729,8 +5784,17 @@ def _device_names(names: Sequence[str]) -> str:
 
 
 def device_notice_text(before: Sequence[str], after: Sequence[str]) -> str:
-    """Notice of the compare window that the log has several devices. A side without devices shows "none"."""
-    return f"This log contains more than one device (Before: {_device_names(before)} / After: {_device_names(after)})."
+    """Notice of the compare window that the log has several devices (ADR-0295 decision 5; REQ-445): "N devices found.".
+
+    N counts the device names of Before and After together without overlap. Only when the sets of names differ, the names that are on
+    one side only follow (a side without names shows "none"; many names are shortened with "and N more")."""
+    count = len(dict.fromkeys([*before, *after]))
+    head = f"{count} {_plural(count, 'device', 'devices')} found"
+    if set(before) == set(after):
+        return f"{head}."
+    only_before = [name for name in before if name not in after]
+    only_after = [name for name in after if name not in before]
+    return f"{head} (Before only: {_device_names(only_before)} / After only: {_device_names(only_after)})."
 
 
 def device_split_confirm_body() -> str:
@@ -6399,6 +6463,52 @@ LLM_PREVIEW_ATTACH_NOT_SENT = "Attachments not sent"
 FOLLOW_UP_ATTACH_CHANGED = "The attachments changed after the confirmation, so nothing was sent. Ask again"
 GUI_WEB_TEXTS.update({"compare.ai.attach": ATTACH_BUTTON, "compare.ai.attachments": ATTACH_LIST_TITLE})
 
+# --- Tabs of the comparison window (ADR-0294 decisions 1, 2, 4, 9-11 / REQ-447) ---
+COMPARE_TABS_LABEL = "Comparison tabs"
+COMPARE_TABS_ADD = "New tab"
+COMPARE_TABS_FRAME = "Comparison"
+COMPARE_TAB_NEW_NAME = "New comparison"
+COMPARE_TAB_DEVICES = "{name} and {rest} more"
+COMPARE_TAB_SAME_NAME = "{name} ({file})"
+COMPARE_TAB_NUMBERED_NAME = "{name} ({number})"
+COMPARE_TAB_CLOSE_LABEL = "Close {name}"
+COMPARE_TAB_AI_HEADING = "Tab: {name}"
+COMPARE_TAB_TITLE_BEFORE = "Before: {name}"
+COMPARE_TAB_TITLE_AFTER = "After: {name}"
+COMPARE_TAB_MARK_ERROR = "Error"
+COMPARE_TAB_MARK_COMPARING = "Comparing"
+COMPARE_TAB_MARK_QUEUED = "Waiting"
+COMPARE_TAB_MARK_AI = "Waiting for AI"
+COMPARE_TAB_MARK_NEW = "New reply"
+COMPARE_TAB_MARK_DIFFS = "{count} diffs"
+COMPARE_TAB_CONFIRM_WAITING = "Waiting for the confirmation before sending"
+COMPARE_TAB_CLOSE_CONFIRM_TITLE = "Close tab"
+COMPARE_TAB_CLOSE_CONFIRM_BODY = (
+    'The comparison results and the AI conversation of "{name}" will be lost. Close it? Unsaved results cannot be restored.'
+)
+COMPARE_TAB_CLOSE_CONFIRM_YES = "Close"
+COMPARE_TAB_CLOSE_CONFIRM_NO = "Cancel"
+COMPARE_TABS_LIMIT = "You can open up to {limit} tabs. To compare many pairs, use batch comparison"
+# Dropping two folders and opening saved results in tabs (REQ-448 / ADR-0294 decision 3)
+COMPARE_TAB_SAVED_NAME = "Saved: {name}"
+COMPARE_FOLDERS_TITLE = "Open folders"
+COMPARE_FOLDERS_OVER = "There are {count} pairs. You can open up to {limit} tabs. Open them in batch comparison?"
+COMPARE_FOLDERS_BATCH_FAILED = (
+    "The folders could not be put into the batch comparison window. Check that batch comparison is not running "
+    "and that you are not in the middle of editing pairs, then drop the folders again."
+)
+COMPARE_FOLDERS_SKIPPED_TITLE = "Some files were not opened"
+COMPARE_FOLDERS_UNPAIRED = "Files without a counterpart were not opened. Put the folders into batch comparison to see them in the list."
+COMPARE_FOLDERS_UNREADABLE = "Pairs with a file that cannot be read were not opened"
+COMPARE_FOLDER_NO_AUTO_SEND = "Opened from folders, so nothing is sent to the AI automatically"
+GUI_WEB_TEXTS.update(
+    {
+        "compare.tabs.label": COMPARE_TABS_LABEL,
+        "compare.tabs.add": COMPARE_TABS_ADD,
+        "compare.tabs.frame": COMPARE_TABS_FRAME,
+    }
+)
+
 
 def attach_remove_label(name: str) -> str:
     """Name (aria-label) of an attachment's remove button."""
@@ -6428,3 +6538,107 @@ def attach_pages_sent(pages: "Sequence[int]", auto: bool) -> str:
 def attach_pages_truncated(limit: int) -> str:
     """Text shown when the pages after the limit were dropped (REQ-438 section 6.3)."""
     return ATTACH_PAGES_TRUNCATED.format(limit=limit)
+
+
+# --- "Also send other tabs" in the AI pane (REQ-449 / ADR-0294 decisions 4 and 6-8) ---
+COMPARE_OTHERS_BUTTON = "Also send other tabs ▾"
+COMPARE_OTHERS_NOTICE_TITLE = "Cannot add other tabs"
+COMPARE_OTHERS_REASON_NOT_COMPARED = "Not compared"
+COMPARE_OTHERS_REASON_COMPARING = "Comparing"
+COMPARE_OTHERS_REASON_NO_DIFF = "No differences"
+COMPARE_OTHERS_REASON_NO_PAIRS = "No pair is selected to send to the AI in that tab"
+COMPARE_OTHERS_REASON_OPENED = "That tab shows a saved result"
+COMPARE_OTHERS_REASON_ERROR = "Cannot be sent because the comparison failed"
+COMPARE_OTHERS_REASON_SELF_OPENED = "Tabs cannot be added from a tab that shows a saved result"
+COMPARE_OTHERS_FULL_UNPAIRED = "The full text cannot be sent for a row with no partner"
+COMPARE_OTHERS_FULL_NOT_CONFIG = "The full text cannot be sent because the kind (config or show) is not decided"
+COMPARE_OTHERS_FULL_NOT_SENDABLE = "The full text cannot be sent for a pair that is not sent to the AI"
+COMPARE_OTHERS_SENT = "Sent"
+COMPARE_OTHERS_SENT_TITLE = (
+    f'Already sent. To remove it, press "{COMPARE_BUTTON_CLEAR}" to start a new conversation '
+    f'(this also clears the inputs and results of this tab; comparing again with "{COMPARE_BUTTON_RUN}" also starts a new conversation)'
+)
+COMPARE_OTHERS_CHANGED = "Changed"
+LLM_PREVIEW_OTHER = "Another comparison"
+LLM_PREVIEW_OTHERS_TITLE = "Comparisons of other tabs are also sent"
+LLM_PREVIEW_OTHERS_SAVED = "If you save, the added comparisons are also stored in the saved file"
+
+
+def compare_others_count(count: int) -> str:
+    return f"Differences: {count}"
+
+
+def compare_others_full(name: str | None) -> str:
+    """Label of the "also send the full text" box. name is the command to send (None if unknown)."""
+    return "Also send the full text" if name is None else f"Also send the full text ({name})"
+
+
+def compare_others_device_command(before: str | None, after: str | None, command: str | None) -> str:
+    """The command to send in a log with two or more devices."""
+    device = before if before == after else f"{before or '(no device name)'} → {after or '(no device name)'}"
+    return f"{device or '(no device name)'} / {command or '(unknown command)'}"
+
+
+def compare_others_with_full(name: str) -> str:
+    return f"{name} (full text)"
+
+
+def compare_others_summary(names: list[str]) -> str | None:
+    """Shown even while closed, as "+ DIST-01, FGT-01 (full text)". None when nothing is attached."""
+    if not names:
+        return None
+    shown = ", ".join(names[:3])
+    rest = len(names) - 3
+    return f"+ {shown}" if rest <= 0 else f"+ {shown}, and {rest} more"
+
+
+def llm_preview_other_row(name: str, diffs: int, full: bool) -> str:
+    """One added tab in the confirmation before sending."""
+    parts = ([f"differences: {diffs}"] if diffs else []) + (["full text"] if full else [])
+    return f"{name} ({', '.join(parts)})"
+
+
+def llm_preview_other_omitted(name: str, omitted: int) -> str:
+    """Note at the top of the confirmation: differences of an added tab left out by the per-pair limit."""
+    return f"{name}: {omitted:,} {_plural(omitted, 'difference', 'differences')} over the per-pair limit will not be sent to the AI"
+
+
+def llm_preview_other_unsent(name: str, unsent: int, context: int, full: int) -> str:
+    """Note at the top of the confirmation: lines of an added tab that cannot be sent. Zero counts are left out."""
+    kinds = (("in the differences", unsent), ("in the surrounding context", context), ("in the full text", full))
+    parts = [f"{count:,} {_plural(count, 'line', 'lines')} {where}" for where, count in kinds if count]
+    return f"{name}: {', '.join(parts)} will not be sent to the AI because it could not be judged whether they are secret"
+
+
+def compare_others_bubble_title(names: list[str]) -> str:
+    return f"Other comparisons ({', '.join(names)})"
+
+
+def compare_others_unavailable(names: list[str]) -> str:
+    return f"Not sent, because these tabs cannot be added now: {', '.join(names)}. Clear their check boxes or compare them again"
+
+
+def compare_others_empty(names: list[str]) -> str:
+    return f"Not sent, because these tabs have no lines that can be sent: {', '.join(names)}. Clear their check boxes"
+
+
+def compare_others_over_head(kind: str) -> str:
+    """First line when adding the tabs exceeds a limit. kind is "diffs" (differences), "full" (full text) or else the text length."""
+    if kind == "diffs":
+        return "Not sent, because with the other tabs the total differences exceed the overall limit. Select fewer tabs"
+    if kind == "full":
+        return "Not sent, because with the other tabs the total full text exceeds the limit. Select fewer tabs"
+    return "Not sent, because with the other tabs the text to send exceeds the limit. Select fewer tabs"
+
+
+def compare_others_own_line(diffs: int, chars: int) -> str:
+    return f"This tab: {diffs:,} differences, {chars:,} characters of full text"
+
+
+def compare_others_tab_line(name: str, diffs: int, chars: int) -> str:
+    return f"{name}: {diffs:,} differences, {chars:,} characters of full text"
+
+
+def compare_others_added_title(shown: str, others: str) -> str:
+    """Title of the bubble when the shown differences and other comparisons are added together."""
+    return f"{shown} + {others}"

@@ -37,14 +37,26 @@ from driftpilot.batch_io.records import (
     write_records,
     write_text_file,
 )
-from driftpilot.segmentation import DeviceText, device_filenames, find_devices, is_multi_device, split_by_device
+from driftpilot.segmentation import (
+    DeviceText,
+    counted_devices,
+    counted_segments,
+    device_filenames,
+    device_pair_name,
+    find_devices,
+    is_multi_device,
+    split_by_device,
+)
 
 __all__ = [
+    "counted_devices",
     "DeviceSplitError",
     "DeviceSplitSingleWritten",
     "DeviceSplitWritten",
     "DeviceText",
+    "counted_segments",
     "device_filenames",
+    "device_pair_name",
     "find_devices",
     "is_multi_device",
     "split_by_device",
